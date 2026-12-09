@@ -12,7 +12,7 @@ It combines bare-metal **MemTest86+** with a minimal Linux stress suite and a pe
   1. `stressapptest -W` across 90% of available RAM
   2. Optional `y-cruncher` VT3 (runs automatically when injected into `/extras/y-cruncher`)
   3. `stress-ng --vm --vm-method all --verify` across 90% of available RAM
-  4. `stress-ng --cpu 0 --cpu-method matrixprod,fft,ackermann --verify`
+  4. `stress-ng --cpu 0 --cpu-method all --verify`
   5. Per-core sequential sweep (`taskset -c <core>`) to isolate a single weak CPU core
 - **Continuous hardware monitoring**: Records `dmesg -wT`, EDAC correctable/uncorrectable counters, and a 10-second `heartbeat.log` flushed to USB with `sync`.
 - **Cross-platform Rust CLI**: Lists removable USB drives, flashes images, patches `BURNLOG` directly in pure Rust without mounting, injects optional `y-cruncher` locally, inspects images, and parses burn-in logs.

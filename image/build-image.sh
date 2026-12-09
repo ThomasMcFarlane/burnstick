@@ -69,24 +69,22 @@ test -x "$APK_BIN"
     procps \
     stress-ng
 
-# Install stressapptest from Alpine testing or build statically on host if absent.
-if ! "$APK_BIN" \
-    --arch x86_64 \
-    -X "${ALPINE_MIRROR}/${ALPINE_BRANCH}/main" \
-    -X "${ALPINE_MIRROR}/${ALPINE_BRANCH}/community" \
-    -X "${ALPINE_MIRROR}/edge/testing" \
-    --allow-untrusted --root "$ROOTFS" add stressapptest 2>/dev/null; then
-    echo "==> Building static stressapptest ${STRESSAPPTEST_VERSION} from source..."
-    mkdir -p "${WORK_DIR}/stressapptest"
-    curl -fsSL "https://github.com/stressapptest/stressapptest/archive/refs/tags/${STRESSAPPTEST_VERSION}.tar.gz" \
-        | tar -xz --strip-components=1 -C "${WORK_DIR}/stressapptest"
-    (
-        cd "${WORK_DIR}/stressapptest"
-        ./configure --disable-default-optimizations CXXFLAGS="-O2 -static" LDFLAGS="-static -pthread"
-        make -j"$(nproc)"
-    )
-    install -m 0755 "${WORK_DIR}/stressapptest/src/stressapptest" "${ROOTFS}/usr/local/bin/stressapptest"
-fi
+# Build portable static stressapptest targeting baseline x86-64 so it runs on every x86-64 CPU.
+echo "==> Building static stressapptest ${STRESSAPPTEST_VERSION} from source..."
+mkdir -p "${WORK_DIR}/stressapptest"
+curl -fsSL "https://github.com/stressapptest/stressapptest/archive/refs/tags/${STRESSAPPTEST_VERSION}.tar.gz" \
+    | tar -xz --strip-components=1 -C "${WORK_DIR}/stressapptest"
+(
+    cd "${WORK_DIR}/stressapptest"
+    ./configure \
+        --disable-default-optimizations \
+        CFLAGS="-O2 -march=x86-64" \
+        CXXFLAGS="-O2 -march=x86-64 -static" \
+        LDFLAGS="-static -pthread"
+    make -j"$(nproc)"
+)
+mkdir -p "${ROOTFS}/usr/local/bin"
+install -m 0755 "${WORK_DIR}/stressapptest/src/stressapptest" "${ROOTFS}/usr/local/bin/stressapptest"
 
 # Extract kernel from rootfs and trim unnecessary files and modules to keep RAM footprint tiny.
 VMLINUZ="${WORK_DIR}/vmlinuz-lts"

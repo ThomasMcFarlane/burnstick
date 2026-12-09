@@ -527,8 +527,8 @@ run_main() {
     set_stage "cpu-stress"
     t0="$(date +%s)"
     if command -v stress-ng >/dev/null 2>&1; then
-        log_msg "Running stress-ng --cpu 0 --cpu-method matrixprod,fft,ackermann --verify --timeout ${CPU_STRESS_SECS}s"
-        stress-ng --cpu 0 --cpu-method matrixprod,fft,ackermann --verify --timeout "${CPU_STRESS_SECS}s" \
+        log_msg "Running stress-ng --cpu 0 --cpu-method all --verify --timeout ${CPU_STRESS_SECS}s"
+        stress-ng --cpu 0 --cpu-method all --verify --timeout "${CPU_STRESS_SECS}s" \
             > "${RUN_DIR}/stage4-cpu-stress.log" 2>&1
         rc=$?
         t1="$(date +%s)"
@@ -551,7 +551,7 @@ run_main() {
     local core=0
     while [ "$core" -lt "$ncpus" ]; do
         log_msg "Testing logical CPU core ${core}/${ncpus} for ${PER_CORE_SECS}s"
-        taskset -c "$core" stress-ng --cpu 1 --cpu-method matrixprod,fft --verify --timeout "${PER_CORE_SECS}s" \
+        taskset -c "$core" stress-ng --cpu 1 --cpu-method matrixprod --verify --timeout "${PER_CORE_SECS}s" \
             >> "${RUN_DIR}/stage5-per-core.log" 2>&1
         rc=$?
         if [ "$rc" -ne 0 ]; then

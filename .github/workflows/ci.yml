@@ -102,6 +102,7 @@ jobs:
           echo "Using OVMF pflash: ${OVMF_CODE} + ${OVMF_VARS}"
           timeout 300 qemu-system-x86_64 \
             -machine q35 \
+            -cpu max \
             -m 1024 \
             -smp 2 \
             -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
