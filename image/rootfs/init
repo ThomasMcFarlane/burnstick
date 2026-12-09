@@ -1,0 +1,53 @@
+#!/bin/sh
+set -u
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+mkdir -p /proc /sys /dev /dev/pts /dev/shm /run /tmp /mnt/burnlog /mnt/burnboot
+
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs -o size=95% tmpfs /dev/shm 2>/dev/null || true
+mount -t tmpfs tmpfs /run 2>/dev/null || true
+mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+
+# Quiet kernel console noise while keeping dmesg intact.
+echo 3 > /proc/sys/kernel/printk 2>/dev/null || true
+
+# Load storage, USB, FAT32, EDAC, and thermal sensor modules.
+for mod in \
+    usb-common usbcore xhci-hcd xhci-pci ehci-hcd ehci-pci ohci-hcd uhci-hcd \
+    scsi_mod sd_mod usb-storage uas \
+    libata ahci nvme \
+    virtio virtio_ring virtio_pci virtio_blk virtio_scsi \
+    fat vfat nls_cp437 nls_iso8859-1 nls_utf8 \
+    edac_core coretemp k10temp nct6775; do
+    modprobe "$mod" 2>/dev/null || true
+done
+
+if command -v mdev >/dev/null 2>&1; then
+    mdev -s 2>/dev/null || true
+fi
+
+# Wait up to 15 seconds for the USB or virtual disk exposing LABEL=BURNLOG.
+i=0
+while [ "$i" -lt 30 ]; do
+    if blkid -L BURNLOG >/dev/null 2>&1; then
+        break
+    fi
+    if command -v mdev >/dev/null 2>&1; then
+        mdev -s 2>/dev/null || true
+    fi
+    sleep 0.5
+    i=$((i + 1))
+done
+
+if [ -x /usr/local/bin/burnstick-runner ]; then
+    exec /usr/local/bin/burnstick-runner
+fi
+
+echo "ERROR: /usr/local/bin/burnstick-runner not found. Dropping to shell."
+exec /bin/sh
