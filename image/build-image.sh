@@ -78,9 +78,9 @@ curl -fsSL "https://github.com/stressapptest/stressapptest/archive/refs/tags/${S
     cd "${WORK_DIR}/stressapptest"
     ./configure \
         --disable-default-optimizations \
-        CFLAGS="-O2 -DNDEBUG -march=x86-64" \
-        CXXFLAGS="-O2 -DNDEBUG -march=x86-64 -static" \
-        LDFLAGS="-static -pthread"
+        CFLAGS="-O2 -DNDEBUG -DCHECKOPTS -march=x86-64" \
+        CXXFLAGS="-O2 -DNDEBUG -DCHECKOPTS -march=x86-64" \
+        LDFLAGS="-static"
     make -j"$(nproc)"
 )
 mkdir -p "${ROOTFS}/usr/local/bin"
