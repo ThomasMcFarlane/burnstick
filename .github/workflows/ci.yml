@@ -83,29 +83,33 @@ jobs:
           ./target/release/burnstick doctor burnstick-smoke.img
       - name: Boot image in QEMU/OVMF and verify BURNLOG
         run: |
-          OVMF_BIN=""
-          for candidate in \
-            /usr/share/OVMF/OVMF_CODE_4M.fd \
-            /usr/share/OVMF/OVMF_CODE.fd \
-            /usr/share/ovmf/OVMF.fd; do
-            if [ -f "$candidate" ]; then
-              OVMF_BIN="$candidate"
-              break
-            fi
-          done
-          if [ -z "$OVMF_BIN" ]; then
-            echo "ERROR: OVMF firmware not found."
+          set -euo pipefail
+          OVMF_CODE=""
+          OVMF_VARS=""
+          if [ -f /usr/share/OVMF/OVMF_CODE_4M.fd ] && [ -f /usr/share/OVMF/OVMF_VARS_4M.fd ]; then
+            OVMF_CODE="/usr/share/OVMF/OVMF_CODE_4M.fd"
+            OVMF_VARS="/usr/share/OVMF/OVMF_VARS_4M.fd"
+          elif [ -f /usr/share/OVMF/OVMF_CODE.fd ] && [ -f /usr/share/OVMF/OVMF_VARS.fd ]; then
+            OVMF_CODE="/usr/share/OVMF/OVMF_CODE.fd"
+            OVMF_VARS="/usr/share/OVMF/OVMF_VARS.fd"
+          else
+            echo "ERROR: Matching OVMF CODE and VARS firmware files not found."
+            ls -la /usr/share/OVMF /usr/share/ovmf 2>&1 || true
             exit 1
           fi
 
-          echo "Using OVMF firmware: ${OVMF_BIN}"
+          cp "${OVMF_VARS}" ovmf_vars.fd
+          echo "Using OVMF pflash: ${OVMF_CODE} + ${OVMF_VARS}"
           timeout 300 qemu-system-x86_64 \
             -machine q35 \
             -m 1024 \
             -smp 2 \
-            -bios "$OVMF_BIN" \
-            -drive file=burnstick-smoke.img,format=raw,if=virtio \
-            -nographic \
+            -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
+            -drive "if=pflash,format=raw,file=ovmf_vars.fd" \
+            -drive "file=burnstick-smoke.img,format=raw,if=virtio" \
+            -display none \
+            -serial stdio \
+            -monitor none \
             -no-reboot | tee qemu-serial.log
 
           echo "==> Checking BURNLOG contents with burnstick logs..."
