@@ -78,8 +78,8 @@ curl -fsSL "https://github.com/stressapptest/stressapptest/archive/refs/tags/${S
     cd "${WORK_DIR}/stressapptest"
     ./configure \
         --disable-default-optimizations \
-        CFLAGS="-O2 -march=x86-64" \
-        CXXFLAGS="-O2 -march=x86-64 -static" \
+        CFLAGS="-O2 -DNDEBUG -march=x86-64" \
+        CXXFLAGS="-O2 -DNDEBUG -march=x86-64 -static" \
         LDFLAGS="-static -pthread"
     make -j"$(nproc)"
 )
