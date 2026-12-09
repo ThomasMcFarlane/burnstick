@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run unit tests
+        run: cargo test --verbose
+
+  scripts:
+    name: Shellcheck and runner tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run shellcheck
+        run: |
+          shellcheck -x \
+            image/build-image.sh \
+            image/rootfs/init \
+            image/rootfs/usr/local/bin/burnstick-runner \
+            image/tests/test-runner.sh
+      - name: Run runner unit tests
+        run: bash image/tests/test-runner.sh
+
+  image-qemu-smoke:
+    name: Image build and QEMU/OVMF smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build and QEMU dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cpio \
+            curl \
+            dosfstools \
+            gdisk \
+            grub-common \
+            grub-efi-amd64-bin \
+            gzip \
+            mtools \
+            ovmf \
+            qemu-system-x86 \
+            zstd
+      - name: Build burnstick CLI
+        run: cargo build --release
+      - name: Build appliance image
+        run: bash image/build-image.sh burnstick-x86_64.img
+      - name: Validate image with burnstick doctor
+        run: ./target/release/burnstick doctor burnstick-x86_64.img
+      - name: Patch image for QEMU smoke test
+        run: |
+          ./target/release/burnstick flash \
+            --device burnstick-smoke.img \
+            --image burnstick-x86_64.img \
+            --profile smoke \
+            --allow-non-removable \
+            --yes
+          ./target/release/burnstick doctor burnstick-smoke.img
+      - name: Boot image in QEMU/OVMF and verify BURNLOG
+        run: |
+          OVMF_BIN=""
+          for candidate in \
+            /usr/share/OVMF/OVMF_CODE_4M.fd \
+            /usr/share/OVMF/OVMF_CODE.fd \
+            /usr/share/ovmf/OVMF.fd; do
+            if [ -f "$candidate" ]; then
+              OVMF_BIN="$candidate"
+              break
+            fi
+          done
+          if [ -z "$OVMF_BIN" ]; then
+            echo "ERROR: OVMF firmware not found."
+            exit 1
+          fi
+
+          echo "Using OVMF firmware: ${OVMF_BIN}"
+          timeout 300 qemu-system-x86_64 \
+            -machine q35 \
+            -m 1024 \
+            -smp 2 \
+            -bios "$OVMF_BIN" \
+            -drive file=burnstick-smoke.img,format=raw,if=virtio \
+            -nographic \
+            -no-reboot | tee qemu-serial.log
+
+          echo "==> Checking BURNLOG contents with burnstick logs..."
+          ./target/release/burnstick logs --path burnstick-smoke.img
+
+          echo "==> Verifying hardware.txt, heartbeat.log, and summary.json exist in BURNLOG..."
+          python3 - <<'PY'
+          import json, subprocess, sys, tempfile, os
+
+          # Extract BURNLOG partition (offset 526336 sectors, 256 MiB)
+          with tempfile.TemporaryDirectory() as td:
+              part = os.path.join(td, "burnlog.img")
+              subprocess.run(
+                  ["dd", "if=burnstick-smoke.img", f"of={part}", "bs=512", "skip=526336", "count=524288", "status=none"],
+                  check=True,
+              )
+              runs = subprocess.check_output(["mdir", "-b", "-i", part, "::/runs"], text=True).splitlines()
+              run_dirs = [r.strip().rstrip("/") for r in runs if r.strip().startswith("::/runs/")]
+              assert run_dirs, f"No run directories found in BURNLOG: {runs}"
+              latest = sorted(run_dirs)[-1]
+              files = subprocess.check_output(["mdir", "-b", "-i", part, latest], text=True)
+              for required in ("hardware.txt", "heartbeat.log", "summary.json"):
+                  assert required in files, f"Missing {required} in {latest}: {files}"
+              summary_raw = subprocess.check_output(["mtype", "-i", part, f"{latest}/summary.json"], text=True)
+              summary = json.loads(summary_raw)
+              assert summary["status"] == "PASS", f"Expected PASS, got: {summary}"
+              print("Verified BURNLOG run:", latest, "status:", summary["status"])
+          PY
