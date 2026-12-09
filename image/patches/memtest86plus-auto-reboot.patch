@@ -1,17 +1,8 @@
---- a/app/config.h
-+++ b/app/config.h
-@@ -80,6 +80,8 @@ extern bool         enable_numa;
- 
- extern bool         pause_at_start;
- 
-+extern int          max_passes;
-+
- extern power_save_t power_save;
- 
- extern uintptr_t    tty_address;
+diff --git a/app/config.c b/app/config.c
+index a182b75..ded968e 100644
 --- a/app/config.c
 +++ b/app/config.c
-@@ -102,6 +102,8 @@ bool            enable_ecc_polling = false;
+@@ -104,6 +104,8 @@ bool            enable_ecc_polling = false;
  
  bool            pause_at_start     = true;
  
@@ -20,7 +11,7 @@
  power_save_t    power_save         = POWER_SAVE_HIGH;
  
  bool            enable_tty         = false;
-@@ -267,6 +269,16 @@ static void parse_option(const char *option, const char *params)
+@@ -270,6 +272,14 @@ static void parse_option(const char *option, const char *params)
          } else if (strncmp(params, "3", 2) == 0) {
              usb_init_options |= USB_2_STEP_INIT|USB_EXTRA_RESET;
          }
@@ -35,9 +26,24 @@
      }
  }
  
+diff --git a/app/config.h b/app/config.h
+index 755b4cd..92bffa6 100644
+--- a/app/config.h
++++ b/app/config.h
+@@ -64,6 +64,8 @@ extern bool         enable_numa;
+ 
+ extern bool         pause_at_start;
+ 
++extern int          max_passes;
++
+ extern power_save_t power_save;
+ 
+ extern uintptr_t    tty_address;
+diff --git a/app/main.c b/app/main.c
+index 7a2634f..21db5c7 100644
 --- a/app/main.c
 +++ b/app/main.c
-@@ -743,6 +743,9 @@ void main(void)
+@@ -729,6 +729,9 @@ void main(void)
              if (error_count == 0) {
                  display_status("Pass   ");
                  display_big_status(true);
