@@ -89,7 +89,7 @@ fi
 # Extract kernel from rootfs and trim unnecessary files to keep RAM footprint tiny.
 VMLINUZ="${WORK_DIR}/vmlinuz-lts"
 cp "${ROOTFS}/boot/vmlinuz-lts" "$VMLINUZ"
-rm -rf "${ROOTFS}/boot" "${ROOTFS}/var/cache/apk" "${ROOTFS}/usr/share/doc" "${ROOTFS}/usr/share/man"
+rm -rf "${ROOTFS:?}/boot" "${ROOTFS:?}/var/cache/apk" "${ROOTFS:?}/usr/share/doc" "${ROOTFS:?}/usr/share/man"
 
 # Install burnstick /init and /usr/local/bin/burnstick-runner.
 install -m 0755 "${SCRIPT_DIR}/rootfs/init" "${ROOTFS}/init"

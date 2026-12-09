@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNNER="${SCRIPT_DIR}/../rootfs/usr/local/bin/burnstick-runner"
 
 export BURNSTICK_TEST_MODE=1
-# shellcheck source=../rootfs/usr/local/bin/burnstick-runner
+# shellcheck disable=SC1090,SC1091
 source "$RUNNER"
 
 TMP_DIR="$(mktemp -d)"
@@ -38,8 +38,11 @@ test "$(classify_fault_domain FAIL 0 0 0 1 0 0)" = "Single CPU Core"
 test "$(classify_fault_domain FAIL 0 1 0 0 0 1)" = "CPU IMC / Motherboard / Power"
 
 # 3. Test summary.json and REPORT.txt generation
+# shellcheck disable=SC2034
 STAGE_JSON_ITEMS=()
+# shellcheck disable=SC2034
 FAILED_CORES=()
+# shellcheck disable=SC2034
 ANY_STAGE_FAILED=0
 record_stage "stressapptest" "PASS" 0 5 "512 MiB tested"
 record_stage "y-cruncher-vt3" "SKIPPED" 0 0 "optional binary absent"

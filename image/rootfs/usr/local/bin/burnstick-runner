@@ -26,7 +26,8 @@ FAILED_CORES=()
 ANY_STAGE_FAILED=0
 
 log_msg() {
-    local msg="[burnstick $(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"
+    local msg
+    msg="[burnstick $(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"
     echo "$msg"
     if [ -n "${RUN_DIR:-}" ] && [ -d "${RUN_DIR:-}" ]; then
         echo "$msg" >> "${RUN_DIR}/runner.log"
@@ -210,6 +211,7 @@ BURNSTICK HARDWARE BURN-IN REPORT
 ============================================================
 Run ID:          ${run_id}
 Profile:         ${PROFILE}
+MemTest86+ Cfg:  passes=${MEMTEST_PASSES}, auto_reboot=${AUTO_REBOOT_AFTER_MEMTEST}
 After MemTest86+: ${after_memtest_bool}
 Overall Status:  ${status}
 Fault Isolation: ${fault_domain}
