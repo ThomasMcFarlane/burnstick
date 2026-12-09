@@ -142,8 +142,16 @@ echo "==> Building UEFI GRUB2 bootloader..."
 BOOTX64_EFI="${WORK_DIR}/BOOTX64.EFI"
 EMBED_CFG="${WORK_DIR}/embed.cfg"
 cat > "$EMBED_CFG" <<'EOF'
-search --no-floppy --label --set=root BURNBOOT
-set prefix=($root)/EFI/BOOT
+insmod part_gpt
+insmod part_msdos
+insmod fat
+insmod search
+insmod search_fs_file
+insmod search_label
+insmod configfile
+if ! search --no-floppy --file --set=root /EFI/BOOT/grub.cfg; then
+    search --no-floppy --label --set=root BURNBOOT
+fi
 configfile ($root)/EFI/BOOT/grub.cfg
 EOF
 
