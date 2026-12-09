@@ -1,0 +1,612 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+# Burnstick Linux appliance runner.
+# Invoked automatically by /init on boot.
+# Set BURNSTICK_TEST_MODE=1 to source helper functions in unit tests.
+
+BURNLOG_MNT="${BURNLOG_MNT:-/mnt/burnlog}"
+BURNBOOT_MNT="${BURNBOOT_MNT:-/mnt/burnboot}"
+CURRENT_STAGE="init"
+WATCHER_PIDS=()
+
+# Default configuration (overridden by BURNLOG/burnstick.conf).
+PROFILE="standard"
+MEMTEST_PASSES=4
+STRESSAPPTEST_SECS=1800
+YCRUNCHER_SECS=1800
+STRESS_NG_MEM_SECS=1800
+CPU_STRESS_SECS=1200
+PER_CORE_SECS=60
+AUTO_REBOOT_AFTER_MEMTEST=1
+POWEROFF_ON_COMPLETE=0
+
+STAGE_JSON_ITEMS=()
+FAILED_CORES=()
+ANY_STAGE_FAILED=0
+
+log_msg() {
+    local msg="[burnstick $(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"
+    echo "$msg"
+    if [ -n "${RUN_DIR:-}" ] && [ -d "${RUN_DIR:-}" ]; then
+        echo "$msg" >> "${RUN_DIR}/runner.log"
+    fi
+}
+
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/ }"
+    s="${s//$'\r'/ }"
+    printf '%s' "$s"
+}
+
+load_burnstick_conf() {
+    local conf_file="$1"
+    if [ ! -f "$conf_file" ]; then
+        return 0
+    fi
+    while IFS='=' read -r raw_key raw_val; do
+        local key val
+        key="$(printf '%s' "$raw_key" | tr -d '[:space:]')"
+        val="$(printf '%s' "${raw_val:-}" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//')"
+        case "$key" in
+            ""|\#*) continue ;;
+            PROFILE) PROFILE="$val" ;;
+            MEMTEST_PASSES) MEMTEST_PASSES="$val" ;;
+            STRESSAPPTEST_SECS) STRESSAPPTEST_SECS="$val" ;;
+            YCRUNCHER_SECS) YCRUNCHER_SECS="$val" ;;
+            STRESS_NG_MEM_SECS) STRESS_NG_MEM_SECS="$val" ;;
+            CPU_STRESS_SECS) CPU_STRESS_SECS="$val" ;;
+            PER_CORE_SECS) PER_CORE_SECS="$val" ;;
+            AUTO_REBOOT_AFTER_MEMTEST) AUTO_REBOOT_AFTER_MEMTEST="$val" ;;
+            POWEROFF_ON_COMPLETE) POWEROFF_ON_COMPLETE="$val" ;;
+        esac
+    done < "$conf_file"
+}
+
+apply_profile_override() {
+    local prof="$1"
+    case "$prof" in
+        quick)
+            PROFILE="quick"
+            STRESSAPPTEST_SECS=60
+            YCRUNCHER_SECS=60
+            STRESS_NG_MEM_SECS=60
+            CPU_STRESS_SECS=60
+            PER_CORE_SECS=15
+            ;;
+        smoke)
+            PROFILE="smoke"
+            STRESSAPPTEST_SECS=5
+            YCRUNCHER_SECS=5
+            STRESS_NG_MEM_SECS=5
+            CPU_STRESS_SECS=5
+            PER_CORE_SECS=2
+            POWEROFF_ON_COMPLETE=1
+            ;;
+        thorough)
+            PROFILE="thorough"
+            STRESSAPPTEST_SECS=7200
+            YCRUNCHER_SECS=7200
+            STRESS_NG_MEM_SECS=7200
+            CPU_STRESS_SECS=3600
+            PER_CORE_SECS=180
+            ;;
+    esac
+}
+
+record_stage() {
+    local name="$1"
+    local status="$2"
+    local exit_code="$3"
+    local duration="$4"
+    local detail="$5"
+    local esc_detail
+    esc_detail="$(json_escape "$detail")"
+    STAGE_JSON_ITEMS+=("{\"name\":\"${name}\",\"status\":\"${status}\",\"exit_code\":${exit_code},\"duration_secs\":${duration},\"detail\":\"${esc_detail}\"}")
+    if [ "$status" = "FAIL" ]; then
+        ANY_STAGE_FAILED=1
+    fi
+}
+
+read_edac_counters() {
+    local kind="$1" # ce_count or ue_count
+    local total=0
+    local f val
+    for f in /sys/devices/system/edac/mc/mc*/"${kind}"; do
+        if [ -r "$f" ]; then
+            val="$(cat "$f" 2>/dev/null || echo 0)"
+            if [[ "$val" =~ ^[0-9]+$ ]]; then
+                total=$((total + val))
+            fi
+        fi
+    done
+    echo "$total"
+}
+
+count_dmesg_matches() {
+    local pattern="$1"
+    local log_text="$2"
+    local count
+    count="$(printf '%s\n' "$log_text" | grep -Eic "$pattern" || true)"
+    echo "${count:-0}"
+}
+
+classify_fault_domain() {
+    local status="$1"
+    local ram_failed="$2"
+    local yc_failed="$3"
+    local cpu_failed="$4"
+    local per_core_failed="$5"
+    local edac_ue="$6"
+    local mce="$7"
+
+    if [ "$status" = "PASS" ]; then
+        echo "NONE (Hardware Healthy)"
+        return
+    fi
+    if { [ "$ram_failed" -eq 1 ] || [ "$edac_ue" -gt 0 ]; } && [ "$cpu_failed" -eq 0 ] && [ "$per_core_failed" -eq 0 ] && [ "$yc_failed" -eq 0 ]; then
+        echo "RAM DIMM / Memory Stick"
+    elif [ "$per_core_failed" -eq 1 ] && [ "$ram_failed" -eq 0 ] && [ "$edac_ue" -eq 0 ]; then
+        echo "Single CPU Core"
+    elif [ "$yc_failed" -eq 1 ] || { [ "$ram_failed" -eq 1 ] && { [ "$cpu_failed" -eq 1 ] || [ "$mce" -gt 0 ]; }; } || { [ "$cpu_failed" -eq 1 ] && [ "$mce" -gt 0 ]; }; then
+        echo "CPU IMC / Motherboard / Power"
+    elif [ "$cpu_failed" -eq 1 ]; then
+        echo "Single CPU Core"
+    else
+        echo "Unclassified Hardware Failure"
+    fi
+}
+
+write_summary_files() {
+    local out_dir="$1"
+    local run_id="$2"
+    local status="$3"
+    local after_memtest_bool="$4"
+    local edac_ce="$5"
+    local edac_ue="$6"
+    local mce_err="$7"
+    local hw_err="$8"
+    local fault_domain="$9"
+
+    local stages_json=""
+    local item
+    for item in "${STAGE_JSON_ITEMS[@]}"; do
+        if [ -n "$stages_json" ]; then
+            stages_json="${stages_json},"
+        fi
+        stages_json="${stages_json}${item}"
+    done
+
+    local cores_json=""
+    local c
+    for c in "${FAILED_CORES[@]}"; do
+        if [ -n "$cores_json" ]; then
+            cores_json="${cores_json},"
+        fi
+        cores_json="${cores_json}${c}"
+    done
+
+    cat > "${out_dir}/summary.json" <<EOF
+{
+  "run_id": "${run_id}",
+  "status": "${status}",
+  "profile": "${PROFILE}",
+  "after_memtest": ${after_memtest_bool},
+  "stages": [${stages_json}],
+  "failed_cores": [${cores_json}],
+  "edac_ce_count": ${edac_ce},
+  "edac_ue_count": ${edac_ue},
+  "mce_errors": ${mce_err},
+  "kernel_hw_errors": ${hw_err}
+}
+EOF
+
+    cat > "${out_dir}/REPORT.txt" <<EOF
+============================================================
+BURNSTICK HARDWARE BURN-IN REPORT
+============================================================
+Run ID:          ${run_id}
+Profile:         ${PROFILE}
+After MemTest86+: ${after_memtest_bool}
+Overall Status:  ${status}
+Fault Isolation: ${fault_domain}
+EDAC CE / UE:    ${edac_ce} / ${edac_ue}
+Kernel MCE:      ${mce_err}
+Kernel HW Errs:  ${hw_err}
+Failed Cores:    ${cores_json:-none}
+============================================================
+EOF
+}
+
+mount_burnlog() {
+    mkdir -p "$BURNLOG_MNT"
+    local dev
+    dev="$(blkid -L BURNLOG 2>/dev/null || true)"
+    if [ -z "$dev" ]; then
+        echo "ERROR: Could not locate partition with label BURNLOG."
+        return 1
+    fi
+    if ! mount -t vfat -o sync,flush,utf8 "$dev" "$BURNLOG_MNT" 2>/dev/null; then
+        mount -t vfat -o sync "$dev" "$BURNLOG_MNT"
+    fi
+}
+
+reset_grub_saved_entry() {
+    mkdir -p "$BURNBOOT_MNT"
+    local dev
+    dev="$(blkid -L BURNBOOT 2>/dev/null || true)"
+    if [ -z "$dev" ]; then
+        return 0
+    fi
+    if mount -t vfat -o sync "$dev" "$BURNBOOT_MNT" 2>/dev/null; then
+        local env_file="${BURNBOOT_MNT}/EFI/BOOT/grubenv"
+        if [ -f "$env_file" ]; then
+            if command -v grub-editenv >/dev/null 2>&1; then
+                grub-editenv "$env_file" set saved_entry=auto after_memtest=0 2>/dev/null || true
+            else
+                # Write a valid 1024-byte GRUB environment block directly.
+                local header="# GRUB Environment Block\nsaved_entry=auto\nafter_memtest=0\n"
+                printf '%b' "$header" > "$env_file"
+                local sz
+                sz="$(wc -c < "$env_file")"
+                if [ "$sz" -lt 1024 ]; then
+                    local pad=$((1024 - sz))
+                    dd if=/dev/zero bs=1 count="$pad" 2>/dev/null | tr '\0' '#' >> "$env_file"
+                fi
+            fi
+            sync
+        fi
+        umount "$BURNBOOT_MNT" 2>/dev/null || true
+    fi
+}
+
+capture_hardware_info() {
+    local hw_file="${RUN_DIR}/hardware.txt"
+    {
+        echo "=== UNAME ==="
+        uname -a 2>&1 || true
+        echo ""
+        echo "=== CPU ==="
+        lscpu 2>&1 || true
+        echo ""
+        echo "=== MEMORY (free -m) ==="
+        free -m 2>&1 || true
+        echo ""
+        echo "=== DMI: BASEBOARD / BIOS / PROCESSOR / MEMORY ==="
+        if command -v dmidecode >/dev/null 2>&1; then
+            dmidecode -t baseboard,bios,processor,memory 2>&1 || true
+        else
+            echo "dmidecode not available"
+        fi
+        echo ""
+        echo "=== PCI DEVICES ==="
+        if command -v lspci >/dev/null 2>&1; then
+            lspci 2>&1 || true
+        fi
+    } > "$hw_file"
+    sync
+}
+
+read_max_temp() {
+    local max_t="N/A"
+    local f raw t
+    for f in /sys/class/thermal/thermal_zone*/temp /sys/class/hwmon/hwmon*/temp*_input; do
+        if [ -r "$f" ]; then
+            raw="$(cat "$f" 2>/dev/null || echo 0)"
+            if [[ "$raw" =~ ^[0-9]+$ ]] && [ "$raw" -gt 1000 ]; then
+                t=$((raw / 1000))
+                if [ "$max_t" = "N/A" ] || [ "$t" -gt "$max_t" ]; then
+                    max_t="$t"
+                fi
+            fi
+        fi
+    done
+    if [ "$max_t" = "N/A" ]; then
+        echo "N/A"
+    else
+        echo "${max_t}C"
+    fi
+}
+
+start_watchers() {
+    local mce_log="${RUN_DIR}/kernel-mce-edac.log"
+    local hb_log="${RUN_DIR}/heartbeat.log"
+    local stage_file="/run/burnstick-stage"
+    echo "$CURRENT_STAGE" > "$stage_file"
+
+    # Continuous kernel dmesg watcher
+    if command -v dmesg >/dev/null 2>&1; then
+        (
+            dmesg -wT 2>/dev/null || dmesg -w 2>/dev/null
+        ) >> "$mce_log" &
+        WATCHER_PIDS+=("$!")
+    fi
+
+    # Periodic 10-second heartbeat + EDAC + thermal flush to USB
+    (
+        while true; do
+            local st temp ce ue ts
+            st="$(cat "$stage_file" 2>/dev/null || echo unknown)"
+            temp="$(read_max_temp)"
+            ce="$(read_edac_counters ce_count)"
+            ue="$(read_edac_counters ue_count)"
+            ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "${ts} stage=${st} max_temp=${temp} edac_ce=${ce} edac_ue=${ue}" >> "$hb_log"
+            sync
+            sleep 10
+        done
+    ) &
+    WATCHER_PIDS+=("$!")
+}
+
+stop_watchers() {
+    local pid
+    for pid in "${WATCHER_PIDS[@]}"; do
+        kill "$pid" 2>/dev/null || true
+    done
+    wait 2>/dev/null || true
+}
+
+set_stage() {
+    CURRENT_STAGE="$1"
+    echo "$CURRENT_STAGE" > /run/burnstick-stage
+    log_msg "Starting stage: ${CURRENT_STAGE}"
+}
+
+compute_target_ram_mb() {
+    local avail_kb avail_mb target_mb
+    avail_kb="$(awk '/MemAvailable:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)"
+    if [ -z "$avail_kb" ] || [ "$avail_kb" -eq 0 ]; then
+        avail_kb="$(awk '/MemFree:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 262144)"
+    fi
+    avail_mb=$((avail_kb / 1024))
+    # Target 90% of available RAM, keeping at least 128 MiB free for the OS.
+    target_mb=$(( (avail_mb * 90) / 100 ))
+    local max_safe=$((avail_mb - 128))
+    if [ "$max_safe" -lt 64 ]; then
+        max_safe=64
+    fi
+    if [ "$target_mb" -gt "$max_safe" ]; then
+        target_mb="$max_safe"
+    fi
+    if [ "$target_mb" -lt 64 ]; then
+        target_mb=64
+    fi
+    echo "$target_mb"
+}
+
+print_banner() {
+    local status="$1"
+    local fault_domain="$2"
+    local colour reset
+    reset=$'\033[0m'
+    if [ "$status" = "PASS" ]; then
+        colour=$'\033[1;42;37m'
+    else
+        colour=$'\033[1;41;37m'
+    fi
+
+    local banner
+    banner=$(cat <<EOF
+
+${colour}============================================================${reset}
+${colour}   BURNSTICK RESULT: ${status}                                    ${reset}
+${colour}   FAULT ISOLATION:  ${fault_domain}
+${colour}   LOGS SAVED TO:    BURNLOG/runs/${RUN_ID}
+${colour}============================================================${reset}
+
+EOF
+)
+    printf '%s\n' "$banner"
+    if [ -w /dev/tty1 ]; then
+        printf '%s\n' "$banner" > /dev/tty1 2>/dev/null || true
+    fi
+    if [ -w /dev/ttyS0 ]; then
+        printf '%s\n' "$banner" > /dev/ttyS0 2>/dev/null || true
+    fi
+}
+
+run_main() {
+    if ! mount_burnlog; then
+        echo "FATAL: Failed to mount BURNLOG. Dropping to shell."
+        exec /bin/sh
+    fi
+
+    local after_memtest="false"
+    if grep -q "burnstick.after_memtest=1" /proc/cmdline 2>/dev/null; then
+        after_memtest="true"
+    fi
+
+    # Reset GRUB saved_entry back to auto after recording after_memtest.
+    reset_grub_saved_entry
+
+    load_burnstick_conf "${BURNLOG_MNT}/burnstick.conf"
+
+    # Allow GRUB menuentry kernel parameter override (for example burnstick.profile=quick).
+    local cmd_profile
+    cmd_profile="$(sed -n 's/.*burnstick\.profile=\([^ ]*\).*/\1/p' /proc/cmdline 2>/dev/null || true)"
+    if [ -n "$cmd_profile" ]; then
+        apply_profile_override "$cmd_profile"
+    fi
+
+    RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
+    RUN_DIR="${BURNLOG_MNT}/runs/${RUN_ID}"
+    mkdir -p "$RUN_DIR"
+    sync
+
+    log_msg "Burnstick run ${RUN_ID} started (profile=${PROFILE}, after_memtest=${after_memtest})"
+    capture_hardware_info
+    start_watchers
+
+    local ram_stage_failed=0
+    local yc_stage_failed=0
+    local cpu_stage_failed=0
+    local per_core_stage_failed=0
+    local ncpus
+    ncpus="$(nproc 2>/dev/null || echo 1)"
+
+    # Stage 1: stressapptest -W
+    set_stage "stressapptest"
+    local t0 t1 dur rc
+    t0="$(date +%s)"
+    if command -v stressapptest >/dev/null 2>&1; then
+        local target_mb
+        target_mb="$(compute_target_ram_mb)"
+        log_msg "Running stressapptest -W -s ${STRESSAPPTEST_SECS} -M ${target_mb}"
+        stressapptest -W -s "$STRESSAPPTEST_SECS" -M "$target_mb" > "${RUN_DIR}/stage1-stressapptest.log" 2>&1
+        rc=$?
+        t1="$(date +%s)"
+        dur=$((t1 - t0))
+        if [ "$rc" -eq 0 ]; then
+            record_stage "stressapptest" "PASS" "$rc" "$dur" "${target_mb} MiB tested"
+        else
+            ram_stage_failed=1
+            record_stage "stressapptest" "FAIL" "$rc" "$dur" "see stage1-stressapptest.log"
+        fi
+    else
+        t1="$(date +%s)"
+        record_stage "stressapptest" "SKIPPED" 0 $((t1 - t0)) "stressapptest binary absent"
+    fi
+    sync
+
+    # Stage 2: optional y-cruncher VT3
+    set_stage "y-cruncher-vt3"
+    t0="$(date +%s)"
+    if [ -f "${BURNLOG_MNT}/extras/y-cruncher" ]; then
+        cp "${BURNLOG_MNT}/extras/y-cruncher" /run/y-cruncher
+        chmod +x /run/y-cruncher
+        log_msg "Running y-cruncher VT3 for ${YCRUNCHER_SECS}s"
+        timeout "$((YCRUNCHER_SECS + 60))" /run/y-cruncher skip-warnings stress "-TL:${YCRUNCHER_SECS}" VT3 \
+            > "${RUN_DIR}/stage2-ycruncher.log" 2>&1
+        rc=$?
+        t1="$(date +%s)"
+        dur=$((t1 - t0))
+        if [ "$rc" -eq 0 ]; then
+            record_stage "y-cruncher-vt3" "PASS" "$rc" "$dur" "VT3 completed"
+        else
+            yc_stage_failed=1
+            record_stage "y-cruncher-vt3" "FAIL" "$rc" "$dur" "see stage2-ycruncher.log"
+        fi
+        rm -f /run/y-cruncher
+    else
+        t1="$(date +%s)"
+        record_stage "y-cruncher-vt3" "SKIPPED" 0 $((t1 - t0)) "optional binary absent"
+    fi
+    sync
+
+    # Stage 3: stress-ng verified memory pattern sweep
+    set_stage "stress-ng-mem"
+    t0="$(date +%s)"
+    if command -v stress-ng >/dev/null 2>&1; then
+        local vm_mb
+        vm_mb="$(compute_target_ram_mb)"
+        log_msg "Running stress-ng --vm ${ncpus} --vm-bytes ${vm_mb}M --vm-method all --verify --timeout ${STRESS_NG_MEM_SECS}s"
+        stress-ng --vm "$ncpus" --vm-bytes "${vm_mb}M" --vm-method all --verify --timeout "${STRESS_NG_MEM_SECS}s" \
+            > "${RUN_DIR}/stage3-stress-ng-mem.log" 2>&1
+        rc=$?
+        t1="$(date +%s)"
+        dur=$((t1 - t0))
+        if [ "$rc" -eq 0 ]; then
+            record_stage "stress-ng-mem" "PASS" "$rc" "$dur" "${vm_mb} MiB verified"
+        else
+            ram_stage_failed=1
+            record_stage "stress-ng-mem" "FAIL" "$rc" "$dur" "see stage3-stress-ng-mem.log"
+        fi
+    else
+        t1="$(date +%s)"
+        record_stage "stress-ng-mem" "FAIL" 127 $((t1 - t0)) "stress-ng binary missing"
+    fi
+    sync
+
+    # Stage 4: CPU all-core stress
+    set_stage "cpu-stress"
+    t0="$(date +%s)"
+    if command -v stress-ng >/dev/null 2>&1; then
+        log_msg "Running stress-ng --cpu 0 --cpu-method matrixprod,fft,ackermann --verify --timeout ${CPU_STRESS_SECS}s"
+        stress-ng --cpu 0 --cpu-method matrixprod,fft,ackermann --verify --timeout "${CPU_STRESS_SECS}s" \
+            > "${RUN_DIR}/stage4-cpu-stress.log" 2>&1
+        rc=$?
+        t1="$(date +%s)"
+        dur=$((t1 - t0))
+        if [ "$rc" -eq 0 ]; then
+            record_stage "cpu-stress" "PASS" "$rc" "$dur" "all ${ncpus} logical cores verified"
+        else
+            cpu_stage_failed=1
+            record_stage "cpu-stress" "FAIL" "$rc" "$dur" "see stage4-cpu-stress.log"
+        fi
+    else
+        t1="$(date +%s)"
+        record_stage "cpu-stress" "FAIL" 127 $((t1 - t0)) "stress-ng binary missing"
+    fi
+    sync
+
+    # Stage 5: Per-core sequential sweep
+    set_stage "per-core-sweep"
+    t0="$(date +%s)"
+    local core=0
+    while [ "$core" -lt "$ncpus" ]; do
+        log_msg "Testing logical CPU core ${core}/${ncpus} for ${PER_CORE_SECS}s"
+        taskset -c "$core" stress-ng --cpu 1 --cpu-method matrixprod,fft --verify --timeout "${PER_CORE_SECS}s" \
+            >> "${RUN_DIR}/stage5-per-core.log" 2>&1
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            FAILED_CORES+=("$core")
+            per_core_stage_failed=1
+        fi
+        core=$((core + 1))
+    done
+    t1="$(date +%s)"
+    dur=$((t1 - t0))
+    if [ "$per_core_stage_failed" -eq 0 ]; then
+        record_stage "per-core-sweep" "PASS" 0 "$dur" "${ncpus} cores tested individually"
+    else
+        record_stage "per-core-sweep" "FAIL" 1 "$dur" "failed cores: ${FAILED_CORES[*]}"
+    fi
+    sync
+
+    # Stage 6: Inspect kernel MCE, EDAC, and hardware error logs
+    set_stage "kernel-audit"
+    stop_watchers
+    local dmesg_all
+    dmesg_all="$(dmesg 2>/dev/null || true)"
+    printf '%s\n' "$dmesg_all" > "${RUN_DIR}/dmesg-final.log"
+
+    local edac_ce edac_ue mce_err hw_err
+    edac_ce="$(read_edac_counters ce_count)"
+    edac_ue="$(read_edac_counters ue_count)"
+    mce_err="$(count_dmesg_matches 'Machine check events logged|mce: \[Hardware Error\]' "$dmesg_all")"
+    hw_err="$(count_dmesg_matches 'Bad page state|Hardware Error|Kernel panic|EDAC .* UE' "$dmesg_all")"
+
+    local overall_status="PASS"
+    if [ "$ANY_STAGE_FAILED" -ne 0 ] || [ "$edac_ue" -gt 0 ] || [ "$mce_err" -gt 0 ] || [ "$hw_err" -gt 0 ]; then
+        overall_status="FAIL"
+    fi
+
+    local fault_domain
+    fault_domain="$(classify_fault_domain "$overall_status" "$ram_stage_failed" "$yc_stage_failed" "$cpu_stage_failed" "$per_core_stage_failed" "$edac_ue" "$mce_err")"
+
+    write_summary_files "$RUN_DIR" "$RUN_ID" "$overall_status" "$after_memtest" "$edac_ce" "$edac_ue" "$mce_err" "$hw_err" "$fault_domain"
+    sync
+
+    print_banner "$overall_status" "$fault_domain"
+    cat "${RUN_DIR}/REPORT.txt"
+    sync
+
+    if [ "$POWEROFF_ON_COMPLETE" = "1" ]; then
+        log_msg "POWEROFF_ON_COMPLETE=1: unmounting BURNLOG and powering off..."
+        umount "$BURNLOG_MNT" 2>/dev/null || true
+        sync
+        poweroff -f 2>/dev/null || echo o > /proc/sysrq-trigger 2>/dev/null || true
+        sleep 5
+    fi
+
+    log_msg "Burn-in complete. Dropping to interactive shell."
+    exec /bin/sh
+}
+
+if [ "${BURNSTICK_TEST_MODE:-0}" != "1" ]; then
+    run_main "$@"
+fi
