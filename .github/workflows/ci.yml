@@ -69,7 +69,7 @@ jobs:
       - name: Build burnstick CLI
         run: cargo build --release
       - name: Build appliance image
-        run: bash image/build-image.sh burnstick-x86_64.img
+        run: sudo bash image/build-image.sh burnstick-x86_64.img
       - name: Validate image with burnstick doctor
         run: ./target/release/burnstick doctor burnstick-x86_64.img
       - name: Patch image for QEMU smoke test

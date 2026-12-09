@@ -82,7 +82,7 @@ jobs:
             mtools \
             zstd
       - name: Build and compress burnstick-x86_64.img.zst
-        run: COMPRESS=1 bash image/build-image.sh burnstick-x86_64.img
+        run: sudo COMPRESS=1 bash image/build-image.sh burnstick-x86_64.img
       - uses: actions/upload-artifact@v4
         with:
           name: appliance-image

@@ -53,7 +53,9 @@ test -x "$APK_BIN"
     -X "${ALPINE_MIRROR}/${ALPINE_BRANCH}/community" \
     -U --allow-untrusted --root "$ROOTFS" --initdb add \
     alpine-base \
+    linux-firmware-none \
     linux-lts \
+    kmod \
     busybox \
     bash \
     coreutils \
@@ -86,10 +88,41 @@ if ! "$APK_BIN" \
     install -m 0755 "${WORK_DIR}/stressapptest/src/stressapptest" "${ROOTFS}/usr/local/bin/stressapptest"
 fi
 
-# Extract kernel from rootfs and trim unnecessary files to keep RAM footprint tiny.
+# Extract kernel from rootfs and trim unnecessary files and modules to keep RAM footprint tiny.
 VMLINUZ="${WORK_DIR}/vmlinuz-lts"
 cp "${ROOTFS}/boot/vmlinuz-lts" "$VMLINUZ"
-rm -rf "${ROOTFS:?}/boot" "${ROOTFS:?}/var/cache/apk" "${ROOTFS:?}/usr/share/doc" "${ROOTFS:?}/usr/share/man"
+rm -rf \
+    "${ROOTFS:?}/boot" \
+    "${ROOTFS:?}/lib/firmware" \
+    "${ROOTFS:?}/usr/lib/firmware" \
+    "${ROOTFS:?}/var/cache/apk" \
+    "${ROOTFS:?}/usr/share/doc" \
+    "${ROOTFS:?}/usr/share/man"
+
+# Prune non-essential kernel module trees (GPU, sound, wireless, cluster filesystems)
+# while keeping all storage, USB, virtio, FAT/NLS, EDAC, and thermal/hwmon drivers.
+for kmod_dir in "${ROOTFS}/lib/modules"/*; do
+    if [ -d "${kmod_dir}/kernel" ]; then
+        rm -rf \
+            "${kmod_dir:?}/kernel/drivers/gpu" \
+            "${kmod_dir:?}/kernel/drivers/media" \
+            "${kmod_dir:?}/kernel/drivers/net/wireless" \
+            "${kmod_dir:?}/kernel/drivers/bluetooth" \
+            "${kmod_dir:?}/kernel/drivers/infiniband" \
+            "${kmod_dir:?}/kernel/drivers/isdn" \
+            "${kmod_dir:?}/kernel/drivers/staging" \
+            "${kmod_dir:?}/kernel/sound" \
+            "${kmod_dir:?}/kernel/fs/btrfs" \
+            "${kmod_dir:?}/kernel/fs/xfs" \
+            "${kmod_dir:?}/kernel/fs/ocfs2" \
+            "${kmod_dir:?}/kernel/fs/ceph" \
+            "${kmod_dir:?}/kernel/fs/nfs" \
+            "${kmod_dir:?}/kernel/fs/nfsd" \
+            "${kmod_dir:?}/kernel/fs/smb"
+        kver="$(basename "$kmod_dir")"
+        chroot "$ROOTFS" depmod -a "$kver" 2>/dev/null || depmod -b "$ROOTFS" "$kver" 2>/dev/null || true
+    fi
+done
 
 # Install burnstick /init and /usr/local/bin/burnstick-runner.
 install -m 0755 "${SCRIPT_DIR}/rootfs/init" "${ROOTFS}/init"
@@ -102,6 +135,7 @@ echo "==> Packing initramfs..."
     cd "$ROOTFS"
     find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > "$INITRAMFS"
 )
+ls -lh "$INITRAMFS"
 
 # 3. Build UEFI GRUB2 bootloader (BOOTX64.EFI) + grubenv.
 echo "==> Building UEFI GRUB2 bootloader..."
@@ -174,6 +208,13 @@ dd if="$BURNLOG_IMG" of="$OUT_IMG" bs=512 seek=526336 conv=notrunc status=none
 if [ "$COMPRESS" = "1" ]; then
     echo "==> Compressing ${OUT_IMG} with zstd..."
     zstd -T0 -19 -f "$OUT_IMG" -o "${OUT_IMG}.zst"
+fi
+
+if [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
+    chown "${SUDO_UID}:${SUDO_GID}" "$OUT_IMG"
+    if [ "$COMPRESS" = "1" ] && [ -f "${OUT_IMG}.zst" ]; then
+        chown "${SUDO_UID}:${SUDO_GID}" "${OUT_IMG}.zst"
+    fi
 fi
 
 echo "==> Done: ${OUT_IMG}"
