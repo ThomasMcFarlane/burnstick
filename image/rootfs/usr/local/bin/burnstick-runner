@@ -107,11 +107,23 @@ apply_profile_override() {
     case "$prof" in
         quick)
             PROFILE="quick"
+            MEMTEST_PASSES=1
             STRESSAPPTEST_SECS=60
             YCRUNCHER_SECS=60
             STRESS_NG_MEM_SECS=60
             CPU_STRESS_SECS=60
             PER_CORE_SECS=15
+            AUTO_REBOOT_AFTER_MEMTEST=1
+            ;;
+        standard)
+            PROFILE="standard"
+            MEMTEST_PASSES=4
+            STRESSAPPTEST_SECS=1800
+            YCRUNCHER_SECS=1800
+            STRESS_NG_MEM_SECS=1800
+            CPU_STRESS_SECS=1200
+            PER_CORE_SECS=60
+            AUTO_REBOOT_AFTER_MEMTEST=1
             ;;
         smoke)
             PROFILE="smoke"
@@ -125,13 +137,112 @@ apply_profile_override() {
             ;;
         thorough)
             PROFILE="thorough"
+            MEMTEST_PASSES=8
             STRESSAPPTEST_SECS=7200
             YCRUNCHER_SECS=7200
             STRESS_NG_MEM_SECS=7200
             CPU_STRESS_SECS=3600
             PER_CORE_SECS=180
+            AUTO_REBOOT_AFTER_MEMTEST=1
             ;;
     esac
+}
+
+PROMPT_RESULT=""
+
+prompt_non_negative_int() {
+    local label="$1"
+    local current="$2"
+    local input
+    while true; do
+        printf '  %s [%s]: ' "$label" "$current"
+        if ! read -r input; then
+            echo ""
+            PROMPT_RESULT="$current"
+            return 0
+        fi
+        input="$(printf '%s' "$input" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        if [ -z "$input" ]; then
+            PROMPT_RESULT="$current"
+            return 0
+        fi
+        if [[ "$input" =~ ^[0-9]+$ ]]; then
+            PROMPT_RESULT="$input"
+            return 0
+        fi
+        echo "  Invalid value '${input}': enter a non-negative integer."
+    done
+}
+
+edit_custom_parameters() {
+    PROFILE="custom"
+    echo ""
+    echo "=== burnstick: Custom Burn-In Parameters ==="
+    echo "Press Enter to keep the default value shown in brackets."
+    prompt_non_negative_int "MEMTEST_PASSES (0 to skip MemTest86+)" "$MEMTEST_PASSES"
+    MEMTEST_PASSES="$PROMPT_RESULT"
+    prompt_non_negative_int "STRESSAPPTEST_SECS" "$STRESSAPPTEST_SECS"
+    STRESSAPPTEST_SECS="$PROMPT_RESULT"
+    prompt_non_negative_int "YCRUNCHER_SECS" "$YCRUNCHER_SECS"
+    YCRUNCHER_SECS="$PROMPT_RESULT"
+    prompt_non_negative_int "STRESS_NG_MEM_SECS" "$STRESS_NG_MEM_SECS"
+    STRESS_NG_MEM_SECS="$PROMPT_RESULT"
+    prompt_non_negative_int "CPU_STRESS_SECS" "$CPU_STRESS_SECS"
+    CPU_STRESS_SECS="$PROMPT_RESULT"
+    prompt_non_negative_int "PER_CORE_SECS" "$PER_CORE_SECS"
+    PER_CORE_SECS="$PROMPT_RESULT"
+    AUTO_REBOOT_AFTER_MEMTEST=1
+}
+
+select_boot_profile() {
+    local timeout_secs="${BURNSTICK_MENU_TIMEOUT:-15}"
+    local choice=""
+
+    echo ""
+    echo "=== burnstick: Select Burn-In Profile ==="
+    echo "  [1] Quick    (1 MemTest86+ pass, 60s stages, 15s per-core)"
+    echo "  [2] Standard (4 MemTest86+ passes, 30m RAM / 20m CPU, 60s per-core) [default]"
+    echo "  [3] Thorough (8 MemTest86+ passes, 2h RAM / 1h CPU, 3m per-core)"
+    echo "  [4] Custom   (edit stage durations and MemTest86+ passes)"
+    printf 'Select [1-4] (auto-starts Standard in %ss): ' "$timeout_secs"
+
+    if ! read -r -t "$timeout_secs" choice; then
+        echo ""
+        choice=""
+    fi
+    choice="$(printf '%s' "$choice" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+
+    case "$choice" in
+        1)
+            apply_profile_override "quick"
+            echo "Selected profile: Quick"
+            ;;
+        ""|2)
+            apply_profile_override "standard"
+            echo "Selected profile: Standard"
+            ;;
+        3)
+            apply_profile_override "thorough"
+            echo "Selected profile: Thorough"
+            ;;
+        4)
+            edit_custom_parameters
+            echo "Selected profile: Custom"
+            ;;
+        *)
+            echo "Invalid selection '${choice}'; defaulting to Standard."
+            apply_profile_override "standard"
+            ;;
+    esac
+}
+
+write_grub_override_cfg() {
+    local override_file="$1"
+    cat > "$override_file" <<EOF
+set MEMTEST_PASSES=${MEMTEST_PASSES}
+set AUTO_REBOOT_AFTER_MEMTEST=${AUTO_REBOOT_AFTER_MEMTEST}
+EOF
+    sync
 }
 
 read_dmi_field() {
@@ -906,6 +1017,14 @@ run_main() {
         return 0
     fi
 
+    # Interactive boot-time profile selector (skipped for headless CI smoke runs).
+    if [ "$PROFILE" != "smoke" ]; then
+        select_boot_profile
+    fi
+
+    # Persist selected MemTest86+ pass count and auto-reboot flag for GRUB before running stages.
+    write_grub_override_cfg "${BURNLOG_MNT}/grub-override.cfg"
+
     # Ensure GRUB defaults to linux unless we explicitly arm memtest below.
     write_grubenv_next_boot "${BURNLOG_MNT}/grubenv" "linux"
 
@@ -932,7 +1051,9 @@ run_main() {
     set_stage "stressapptest"
     local t0 t1 dur rc
     t0="$(date +%s)"
-    if command -v stressapptest >/dev/null 2>&1; then
+    if [ "${STRESSAPPTEST_SECS:-0}" -eq 0 ]; then
+        record_stage "stressapptest" "SKIPPED" 0 0 "duration set to 0s"
+    elif command -v stressapptest >/dev/null 2>&1; then
         local target_mb
         target_mb="$(compute_target_ram_mb)"
         ulimit -l unlimited 2>/dev/null || true
@@ -957,7 +1078,9 @@ run_main() {
     # Stage 2: optional y-cruncher VT3
     set_stage "y-cruncher-vt3"
     t0="$(date +%s)"
-    if [ -f "${BURNLOG_MNT}/extras/y-cruncher" ]; then
+    if [ "${YCRUNCHER_SECS:-0}" -eq 0 ]; then
+        record_stage "y-cruncher-vt3" "SKIPPED" 0 0 "duration set to 0s"
+    elif [ -f "${BURNLOG_MNT}/extras/y-cruncher" ]; then
         cp "${BURNLOG_MNT}/extras/y-cruncher" /run/y-cruncher
         chmod +x /run/y-cruncher
         log_msg "Running y-cruncher VT3 for ${YCRUNCHER_SECS}s"
@@ -983,7 +1106,9 @@ run_main() {
     # Stage 3: stress-ng verified memory pattern sweep
     set_stage "stress-ng-mem"
     t0="$(date +%s)"
-    if command -v stress-ng >/dev/null 2>&1; then
+    if [ "${STRESS_NG_MEM_SECS:-0}" -eq 0 ]; then
+        record_stage "stress-ng-mem" "SKIPPED" 0 0 "duration set to 0s"
+    elif command -v stress-ng >/dev/null 2>&1; then
         local vm_mb
         vm_mb="$(compute_target_ram_mb)"
         log_msg "Running stress-ng --vm ${ncpus} --vm-bytes ${vm_mb}M --vm-method all --verify --timeout ${STRESS_NG_MEM_SECS}s"
@@ -1008,7 +1133,9 @@ run_main() {
     # Stage 4: CPU all-core stress
     set_stage "cpu-stress"
     t0="$(date +%s)"
-    if command -v stress-ng >/dev/null 2>&1; then
+    if [ "${CPU_STRESS_SECS:-0}" -eq 0 ]; then
+        record_stage "cpu-stress" "SKIPPED" 0 0 "duration set to 0s"
+    elif command -v stress-ng >/dev/null 2>&1; then
         log_msg "Running stress-ng --cpu 0 --cpu-method all --verify --timeout ${CPU_STRESS_SECS}s"
         stress-ng --cpu 0 --cpu-method all --verify --timeout "${CPU_STRESS_SECS}s" \
             > "${RUN_DIR}/stage4-cpu-stress.log" 2>&1
@@ -1031,25 +1158,29 @@ run_main() {
     # Stage 5: Per-core sequential sweep
     set_stage "per-core-sweep"
     t0="$(date +%s)"
-    local core=0
-    while [ "$core" -lt "$ncpus" ]; do
-        log_msg "Testing logical CPU core ${core}/${ncpus} for ${PER_CORE_SECS}s"
-        taskset -c "$core" stress-ng --cpu 1 --cpu-method matrixprod --verify --timeout "${PER_CORE_SECS}s" \
-            >> "${RUN_DIR}/stage5-per-core.log" 2>&1
-        rc=$?
-        if [ "$rc" -ne 0 ]; then
-            FAILED_CORES+=("$core")
-            per_core_stage_failed=1
-        fi
-        core=$((core + 1))
-    done
-    t1="$(date +%s)"
-    dur=$((t1 - t0))
-    if [ "$per_core_stage_failed" -eq 0 ]; then
-        record_stage "per-core-sweep" "PASS" 0 "$dur" "${ncpus} cores tested individually"
+    if [ "${PER_CORE_SECS:-0}" -eq 0 ]; then
+        record_stage "per-core-sweep" "SKIPPED" 0 0 "duration set to 0s"
     else
-        record_stage "per-core-sweep" "FAIL" 1 "$dur" "failed cores: ${FAILED_CORES[*]}"
-        dump_stage_failure_log "per-core-sweep" "${RUN_DIR}/stage5-per-core.log"
+        local core=0
+        while [ "$core" -lt "$ncpus" ]; do
+            log_msg "Testing logical CPU core ${core}/${ncpus} for ${PER_CORE_SECS}s"
+            taskset -c "$core" stress-ng --cpu 1 --cpu-method matrixprod --verify --timeout "${PER_CORE_SECS}s" \
+                >> "${RUN_DIR}/stage5-per-core.log" 2>&1
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+                FAILED_CORES+=("$core")
+                per_core_stage_failed=1
+            fi
+            core=$((core + 1))
+        done
+        t1="$(date +%s)"
+        dur=$((t1 - t0))
+        if [ "$per_core_stage_failed" -eq 0 ]; then
+            record_stage "per-core-sweep" "PASS" 0 "$dur" "${ncpus} cores tested individually"
+        else
+            record_stage "per-core-sweep" "FAIL" 1 "$dur" "failed cores: ${FAILED_CORES[*]}"
+            dump_stage_failure_log "per-core-sweep" "${RUN_DIR}/stage5-per-core.log"
+        fi
     fi
     sync
 

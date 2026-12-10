@@ -1,5 +1,3 @@
-use crate::config::Profile;
-use crate::flash::DEFAULT_YCRUNCHER_URL;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -19,19 +17,15 @@ pub enum Commands {
     /// List removable USB block devices on this host.
     List,
 
-    /// Flash a burnstick image to a USB device and patch BURNLOG configuration.
+    /// Flash a burnstick image to a USB device, or append into free trailing GPT space.
     Flash {
         /// Target block device path (for example /dev/sdX, /dev/diskN, or \\.\PhysicalDriveN).
         #[arg(long)]
         device: PathBuf,
 
-        /// Local .img/.img.zst file or HTTP(S) URL. Downloads the GitHub release if omitted.
+        /// Local .img/.img.zst file or HTTP(S) URL. Downloads the latest GitHub release if omitted.
         #[arg(long)]
         image: Option<String>,
-
-        /// GitHub release tag to download (defaults to latest).
-        #[arg(long, default_value = "latest")]
-        release: String,
 
         /// Download y-cruncher locally and inject it into BURNLOG (/extras/y-cruncher).
         #[arg(long)]
@@ -41,17 +35,9 @@ pub enum Commands {
         #[arg(long)]
         ycruncher_path: Option<PathBuf>,
 
-        /// Custom download URL for y-cruncher when --with-ycruncher is set.
-        #[arg(long, default_value = DEFAULT_YCRUNCHER_URL)]
-        ycruncher_url: String,
-
-        /// Burn-in duration profile to write into /burnstick.conf.
-        #[arg(long, value_enum, default_value_t = Profile::Standard)]
-        profile: Profile,
-
-        /// Override the number of MemTest86+ passes before auto-reboot.
+        /// Force whole-disk overwrite even if the drive has existing GPT partitions with free trailing space.
         #[arg(long)]
-        memtest_passes: Option<u32>,
+        wipe: bool,
 
         /// Allow writing to a non-removable drive or regular file.
         #[arg(long)]
@@ -60,49 +46,10 @@ pub enum Commands {
         /// Skip the interactive confirmation prompt.
         #[arg(long, short = 'y')]
         yes: bool,
-    },
 
-    /// Install BURNBOOT and BURNLOG into a Ventoy USB drive's trailing reserved space without touching Ventoy partitions.
-    InstallVentoy {
-        /// Target Ventoy block device path (for example /dev/sdX, /dev/diskN, or \\.\PhysicalDriveN).
-        #[arg(long)]
-        device: PathBuf,
-
-        /// Local .img/.img.zst file or HTTP(S) URL. Downloads the GitHub release if omitted.
-        #[arg(long)]
-        image: Option<String>,
-
-        /// GitHub release tag to download (defaults to latest).
-        #[arg(long, default_value = "latest")]
-        release: String,
-
-        /// Download y-cruncher locally and inject it into BURNLOG (/extras/y-cruncher).
-        #[arg(long)]
-        with_ycruncher: bool,
-
-        /// Local y-cruncher .tar.xz archive or Linux x86_64 ELF binary to inject into BURNLOG.
-        #[arg(long)]
-        ycruncher_path: Option<PathBuf>,
-
-        /// Custom download URL for y-cruncher when --with-ycruncher is set.
-        #[arg(long, default_value = DEFAULT_YCRUNCHER_URL)]
-        ycruncher_url: String,
-
-        /// Burn-in duration profile to write into /burnstick.conf.
-        #[arg(long, value_enum, default_value_t = Profile::Standard)]
-        profile: Profile,
-
-        /// Override the number of MemTest86+ passes before auto-reboot.
-        #[arg(long)]
-        memtest_passes: Option<u32>,
-
-        /// Allow writing to a non-removable drive or regular file.
-        #[arg(long)]
-        allow_non_removable: bool,
-
-        /// Skip the interactive confirmation prompt.
-        #[arg(long, short = 'y')]
-        yes: bool,
+        /// Write the headless CI smoke profile into BURNLOG/burnstick.conf.
+        #[arg(long, hide = true)]
+        smoke: bool,
     },
 
     /// Inspect a burnstick .img file and validate GPT, BURNBOOT, and BURNLOG.
@@ -121,4 +68,93 @@ pub enum Commands {
         #[arg(long)]
         machine: Option<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_simplified_flash_flags() {
+        let cli = Cli::try_parse_from([
+            "burnstick",
+            "flash",
+            "--device",
+            "/dev/sdb",
+            "--image",
+            "burnstick.img",
+            "--with-ycruncher",
+            "--wipe",
+            "--allow-non-removable",
+            "-y",
+            "--smoke",
+        ])
+        .expect("parse flash flags");
+
+        match cli.command {
+            Commands::Flash {
+                device,
+                image,
+                with_ycruncher,
+                ycruncher_path,
+                wipe,
+                allow_non_removable,
+                yes,
+                smoke,
+            } => {
+                assert_eq!(device, PathBuf::from("/dev/sdb"));
+                assert_eq!(image.as_deref(), Some("burnstick.img"));
+                assert!(with_ycruncher);
+                assert!(ycruncher_path.is_none());
+                assert!(wipe);
+                assert!(allow_non_removable);
+                assert!(yes);
+                assert!(smoke);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_removed_flags_and_subcommands() {
+        assert!(
+            Cli::try_parse_from(["burnstick", "install-ventoy", "--device", "/dev/sdb"]).is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "burnstick",
+            "flash",
+            "--device",
+            "/dev/sdb",
+            "--profile",
+            "quick"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "burnstick",
+            "flash",
+            "--device",
+            "/dev/sdb",
+            "--memtest-passes",
+            "2"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "burnstick",
+            "flash",
+            "--device",
+            "/dev/sdb",
+            "--release",
+            "v0.2.0"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "burnstick",
+            "flash",
+            "--device",
+            "/dev/sdb",
+            "--ycruncher-url",
+            "https://example.com/yc.tar.xz"
+        ])
+        .is_err());
+    }
 }
