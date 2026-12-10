@@ -40,7 +40,7 @@ index 755b4cd..92bffa6 100644
  
  extern uintptr_t    tty_address;
 diff --git a/app/display.c b/app/display.c
-index 1d44b48..3266d02 100644
+index 5f0246f..29aef18 100644
 --- a/app/display.c
 +++ b/app/display.c
 @@ -621,3 +621,11 @@ void do_trace(int my_cpu, const char *fmt, ...)
@@ -56,7 +56,7 @@ index 1d44b48..3266d02 100644
 +    return 0;
 +}
 diff --git a/app/display.h b/app/display.h
-index 5556e35..22f6c1c 100644
+index 111840f..7b643ec 100644
 --- a/app/display.h
 +++ b/app/display.h
 @@ -273,4 +273,6 @@ void do_tick(int my_cpu);
@@ -67,7 +67,7 @@ index 5556e35..22f6c1c 100644
 +
  #endif // DISPLAY_H
 diff --git a/app/error.c b/app/error.c
-index 7c34813..e30b190 100644
+index 2da2b33..11da5a8 100644
 --- a/app/error.c
 +++ b/app/error.c
 @@ -78,6 +78,8 @@ static error_info_t     error_info;
@@ -100,7 +100,7 @@ index 7c34813..e30b190 100644
  
  void addr_error(testword_t *addr1, testword_t *addr2, testword_t good, testword_t bad)
 diff --git a/app/error.h b/app/error.h
-index 246f389..3e93079 100644
+index 7662518..259760e 100644
 --- a/app/error.h
 +++ b/app/error.h
 @@ -25,6 +25,16 @@ extern uint64_t error_count;
@@ -121,7 +121,7 @@ index 246f389..3e93079 100644
   * Initialises the error records.
   */
 diff --git a/app/main.c b/app/main.c
-index 7a2634f..5c28d70 100644
+index 7a2634f..585ded6 100644
 --- a/app/main.c
 +++ b/app/main.c
 @@ -732,6 +732,16 @@ void main(void)
@@ -142,7 +142,7 @@ index 7a2634f..5c28d70 100644
      }
  }
 diff --git a/boot/efi.h b/boot/efi.h
-index a1b2c3d..f4e5d6c 100644
+index 8cacd76..5035811 100644
 --- a/boot/efi.h
 +++ b/boot/efi.h
 @@ -58,6 +58,13 @@
@@ -172,10 +172,18 @@ index a1b2c3d..f4e5d6c 100644
      efi_status_t        (efiapi *reset_system)(int, int, int);
      unsigned long       update_capsule;
 diff --git a/system/hwctrl.c b/system/hwctrl.c
-index 1f2e3d4..8a7b6c5 100644
+index f04da50..c4da76e 100644
 --- a/system/hwctrl.c
 +++ b/system/hwctrl.c
-@@ -30,6 +30,19 @@ static efi_runtime_services_t   *efi_rs_table = NULL;
+@@ -18,6 +18,7 @@
+ 
+ #include "unistd.h"
+ 
++#include "vmem.h"
+ #include "hwctrl.h"
+ 
+ //------------------------------------------------------------------------------
+@@ -30,6 +31,19 @@ static efi_runtime_services_t   *efi_rs_table = NULL;
  // Public Functions
  //------------------------------------------------------------------------------
  
@@ -195,11 +203,35 @@ index 1f2e3d4..8a7b6c5 100644
  void hwctrl_init(void)
  {
      boot_params_t *boot_params = (boot_params_t *)boot_params_addr;
-@@ -51,7 +64,55 @@ void hwctrl_init(void)
+@@ -37,21 +51,92 @@ void hwctrl_init(void)
+     if (boot_params->efi_info.loader_signature == EFI64_LOADER_SIGNATURE) {
+         uintptr_t system_table_addr = (uintptr_t)boot_params->efi_info.sys_tab_hi << 32 | boot_params->efi_info.sys_tab;
+         if (system_table_addr != 0) {
+-            efi64_system_table_t *sys_table = (efi64_system_table_t *)system_table_addr;
+-            efi_rs_table = (efi_runtime_services_t *)sys_table->runtime_services;
++            system_table_addr = map_region(system_table_addr, sizeof(efi64_system_table_t), true);
++            if (system_table_addr != 0) {
++                efi64_system_table_t *sys_table = (efi64_system_table_t *)system_table_addr;
++                efi_rs_table = (efi_runtime_services_t *)(uintptr_t)sys_table->runtime_services;
++            }
+         }
+     }
+ #else
+     if (boot_params->efi_info.loader_signature == EFI32_LOADER_SIGNATURE) {
+         uintptr_t system_table_addr = boot_params->efi_info.sys_tab;
+         if (system_table_addr != 0) {
+-            efi32_system_table_t *sys_table = (efi32_system_table_t *)system_table_addr;
+-            efi_rs_table = (efi_runtime_services_t *)(uintptr_t)sys_table->runtime_services;
++            system_table_addr = map_region(system_table_addr, sizeof(efi32_system_table_t), true);
++            if (system_table_addr != 0) {
++                efi32_system_table_t *sys_table = (efi32_system_table_t *)system_table_addr;
++                efi_rs_table = (efi_runtime_services_t *)(uintptr_t)sys_table->runtime_services;
++            }
+         }
      }
  #endif
  }
-+
+ 
 +void efi_save_burnstick_result_and_bootnext(
 +    uint32_t passes,
 +    uint64_t errors,
@@ -208,7 +240,24 @@ index 1f2e3d4..8a7b6c5 100644
 +    uint64_t last_addr
 +)
 +{
-+    if (efi_rs_table == NULL || efi_rs_table->header.signature != EFI_RUNTIME_SERVICES_SIGNATURE) {
++    if (efi_rs_table == NULL) {
++        return;
++    }
++
++#if (ARCH_BITS == 64)
++    if ((uintptr_t)efi_rs_table >= (UINT64_C(4) << 30)) {
++        return;
++    }
++#endif
++
++    // Disable interrupts and restore the 0..4GB identity map so UEFI Runtime
++    // Services tables, code, data, and MMIO in 2..4GB are reachable.
++#if defined(__x86_64__) || defined(__i386__)
++    __asm__ __volatile__("cli" ::: "memory");
++#endif
++    vmem_restore_identity_map();
++
++    if (efi_rs_table->header.signature != EFI_RUNTIME_SERVICES_SIGNATURE) {
 +        return;
 +    }
 +
@@ -247,15 +296,15 @@ index 1f2e3d4..8a7b6c5 100644
 +        }
 +    }
 +}
- 
++
  void reboot(void)
  {
      // Use cf9 method as first try
 diff --git a/system/hwctrl.h b/system/hwctrl.h
-index 2e3f4a5..9c8d7e6 100644
+index 7fc2f97..427d74e 100644
 --- a/system/hwctrl.h
 +++ b/system/hwctrl.h
-@@ -13,12 +13,26 @@
+@@ -10,11 +10,25 @@
   * Copyright (C) 2020-2022 Martin Whitaker.
   */
  
@@ -281,3 +330,47 @@ index 2e3f4a5..9c8d7e6 100644
  /**
   * Reboots the machine.
   */
+diff --git a/system/vmem.c b/system/vmem.c
+index 58d6694..cc6249b 100644
+--- a/system/vmem.c
++++ b/system/vmem.c
+@@ -140,6 +140,21 @@ bool map_window(uintptr_t start_page)
+     return true;
+ }
+ 
++void vmem_restore_identity_map(void)
++{
++    if (cpuid_info.flags.pae == 0) {
++        mapped_window = 2;
++        return;
++    }
++    for (uintptr_t i = 0; i < 512; i++) {
++        pd2[i] = ((uint64_t)2 << 30) + (i << VM_PAGE_SHIFT) + 0x83;
++        pd3[i] = ((uint64_t)3 << 30) + (i << VM_PAGE_SHIFT) + 0x83;
++    }
++    device_pages_used = 0;
++    mapped_window = 2;
++    load_pdbr();
++}
++
+ void *first_word_mapping(uintptr_t page)
+ {
+     void *result;
+diff --git a/system/vmem.h b/system/vmem.h
+index f24b5be..90a8e48 100644
+--- a/system/vmem.h
++++ b/system/vmem.h
+@@ -63,6 +63,13 @@ uintptr_t map_region(uintptr_t base_addr, size_t size, bool only_for_startup);
+  */
+ bool map_window(uintptr_t start_page);
+ 
++/**
++ * Restores 1:1 identity mapping across the full 0..4GB virtual address space
++ * (including the 2GB..4GB window and device-region area) before invoking UEFI
++ * runtime services prior to reboot.
++ */
++void vmem_restore_identity_map(void);
++
+ /**
+  * Returns a virtual memory pointer to the first word of the specified physical
+  * memory page. Physical memory pages above \ref VM_PINNED_SIZE must have been
