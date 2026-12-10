@@ -11,6 +11,10 @@ if [ -d /sys/firmware/efi/efivars ]; then
     mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null || true
 fi
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+ln -sf /proc/self/fd /dev/fd
+ln -sf /proc/self/fd/0 /dev/stdin
+ln -sf /proc/self/fd/1 /dev/stdout
+ln -sf /proc/self/fd/2 /dev/stderr
 mkdir -p /dev/pts /dev/shm
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t tmpfs -o size=95% tmpfs /dev/shm 2>/dev/null || true

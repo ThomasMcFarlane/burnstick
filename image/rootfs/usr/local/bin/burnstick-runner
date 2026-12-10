@@ -462,11 +462,31 @@ set_uefi_bootnext_to_current() {
     fi
 }
 
+ensure_efivarfs_mounted() {
+    if [ "${BURNSTICK_TEST_MODE:-0}" = "1" ]; then
+        return 0
+    fi
+    if [ "$EFIVARS_DIR" = "/sys/firmware/efi/efivars" ] && [ -d "$EFIVARS_DIR" ]; then
+        if ! grep -qs " ${EFIVARS_DIR} efivarfs " /proc/mounts 2>/dev/null; then
+            mount -t efivarfs efivarfs "$EFIVARS_DIR" 2>/dev/null || true
+        fi
+    fi
+}
+
 parse_memtest_nvram_var() {
     local var_path="${EFIVARS_DIR}/${MEMTEST_RESULT_VAR_NAME}"
     local out_json="$1"
 
+    if [ ! -d "$EFIVARS_DIR" ]; then
+        log_msg "WARNING: UEFI efivars directory ${EFIVARS_DIR} does not exist."
+        return 1
+    fi
+    if [ ! -e "$var_path" ]; then
+        log_msg "WARNING: UEFI NVRAM variable ${var_path} does not exist."
+        return 1
+    fi
     if [ ! -r "$var_path" ]; then
+        log_msg "WARNING: UEFI NVRAM variable ${var_path} is not readable."
         return 1
     fi
 
@@ -919,11 +939,26 @@ ${colour}============================================================${reset}
 EOF
 )
     printf '%s\n' "$banner"
-    if [ -w /dev/tty1 ]; then
-        printf '%s\n' "$banner" > /dev/tty1 2>/dev/null || true
-    fi
-    if [ -w /dev/ttyS0 ]; then
-        printf '%s\n' "$banner" > /dev/ttyS0 2>/dev/null || true
+    if [ "${BURNSTICK_TEST_MODE:-0}" != "1" ]; then
+        local stdout_target
+        stdout_target="$(readlink /proc/self/fd/1 2>/dev/null || true)"
+        case "$stdout_target" in
+            /dev/tty1|/dev/tty0|/dev/console)
+                ;;
+            *)
+                if [ -c /dev/tty1 ] && [ -w /dev/tty1 ]; then
+                    printf '%s\n' "$banner" > /dev/tty1 2>/dev/null || true
+                fi
+                ;;
+        esac
+        if [ "$stdout_target" != "/dev/ttyS0" ] && [ -c /dev/ttyS0 ] && [ -w /dev/ttyS0 ]; then
+            if command -v timeout >/dev/null 2>&1; then
+                # shellcheck disable=SC2016
+                timeout 1 sh -c 'printf "%s\n" "$1" > /dev/ttyS0' _ "$banner" 2>/dev/null || true
+            else
+                printf '%s\n' "$banner" > /dev/ttyS0 2>/dev/null || true
+            fi
+        fi
     fi
 }
 
@@ -970,6 +1005,8 @@ handle_pending_memtest_result() {
 
     # Reset next_boot to linux so subsequent boots start fresh.
     write_grubenv_next_boot "${BURNLOG_MNT}/grubenv" "linux"
+
+    ensure_efivarfs_mounted
 
     local mt_json="${RUN_DIR}/memtest86plus.json"
     if parse_memtest_nvram_var "$mt_json"; then
@@ -1021,6 +1058,8 @@ run_main() {
     fi
 
     collect_hardware_fingerprint
+
+    ensure_efivarfs_mounted
 
     # Phase A: If a MemTest86+ NVRAM result or pending run marker exists, ingest and finish.
     if [ -r "${EFIVARS_DIR}/${MEMTEST_RESULT_VAR_NAME}" ] || [ -f "${BURNLOG_MNT}/active-run.env" ]; then
