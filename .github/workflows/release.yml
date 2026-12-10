@@ -12,6 +12,7 @@ jobs:
   build-cli:
     name: Build CLI (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -57,6 +58,15 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/burnstick${{ matrix.ext }}" "dist/${{ matrix.asset }}"
+      - name: Sign and notarise macOS binary
+        if: runner.os == 'macOS'
+        env:
+          DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64 }}
+          DYNACOM_APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DYNACOM_APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          DYNACOM_APPLE_ASC_KEY_P8_BASE64: ${{ secrets.DYNACOM_APPLE_ASC_KEY_P8_BASE64 }}
+          DYNACOM_APPLE_ASC_KEY_ID: ${{ secrets.DYNACOM_APPLE_ASC_KEY_ID }}
+          DYNACOM_APPLE_ASC_ISSUER_ID: ${{ secrets.DYNACOM_APPLE_ASC_ISSUER_ID }}
+        run: python3 scripts/sign-macos.py "dist/${{ matrix.asset }}"
       - uses: actions/upload-artifact@v4
         with:
           name: cli-${{ matrix.target }}
@@ -65,6 +75,7 @@ jobs:
   build-image:
     name: Build USB appliance image
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Install image build dependencies
@@ -92,6 +103,7 @@ jobs:
     name: Publish GitHub Release
     needs: [build-cli, build-image]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
         with:
