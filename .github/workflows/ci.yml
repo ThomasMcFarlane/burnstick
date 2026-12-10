@@ -116,9 +116,9 @@ jobs:
           echo "==> Checking BURNLOG contents with burnstick logs..."
           ./target/release/burnstick logs --path burnstick-smoke.img
 
-          echo "==> Verifying hardware.txt, heartbeat.log, and summary.json exist in BURNLOG..."
+          echo "==> Verifying machines/<hash>/machine.json and runs/<run-id> exist in BURNLOG..."
           python3 - <<'PY'
-          import json, subprocess, sys, tempfile, os
+          import json, subprocess, tempfile, os
 
           # Extract BURNLOG partition (offset 526336 sectors, 256 MiB)
           with tempfile.TemporaryDirectory() as td:
@@ -127,9 +127,18 @@ jobs:
                   ["dd", "if=burnstick-smoke.img", f"of={part}", "bs=512", "skip=526336", "count=524288", "status=none"],
                   check=True,
               )
-              runs = subprocess.check_output(["mdir", "-b", "-i", part, "::/runs"], text=True).splitlines()
-              run_dirs = [r.strip().rstrip("/") for r in runs if r.strip().startswith("::/runs/")]
-              assert run_dirs, f"No run directories found in BURNLOG: {runs}"
+              machines = subprocess.check_output(["mdir", "-b", "-i", part, "::/machines"], text=True).splitlines()
+              machine_dirs = [m.strip().rstrip("/") for m in machines if m.strip().startswith("::/machines/")]
+              assert machine_dirs, f"No machine directories found in BURNLOG: {machines}"
+              machine_dir = sorted(machine_dirs)[-1]
+
+              machine_raw = subprocess.check_output(["mtype", "-i", part, f"{machine_dir}/machine.json"], text=True)
+              machine_info = json.loads(machine_raw)
+              assert len(machine_info["machine_hash"]) == 12, f"Invalid machine_hash: {machine_info}"
+
+              runs = subprocess.check_output(["mdir", "-b", "-i", part, f"{machine_dir}/runs"], text=True).splitlines()
+              run_dirs = [r.strip().rstrip("/") for r in runs if r.strip().startswith(f"{machine_dir}/runs/")]
+              assert run_dirs, f"No run directories found under {machine_dir}: {runs}"
               latest = sorted(run_dirs)[-1]
               files = subprocess.check_output(["mdir", "-b", "-i", part, latest], text=True)
               for required in ("hardware.txt", "heartbeat.log", "summary.json"):
@@ -137,5 +146,25 @@ jobs:
               summary_raw = subprocess.check_output(["mtype", "-i", part, f"{latest}/summary.json"], text=True)
               summary = json.loads(summary_raw)
               assert summary["status"] == "PASS", f"Expected PASS, got: {summary}"
-              print("Verified BURNLOG run:", latest, "status:", summary["status"])
+              assert summary["machine_hash"] == machine_info["machine_hash"], f"Hash mismatch: {summary}"
+              print("Verified BURNLOG machine:", machine_info["machine_hash"], "run:", latest, "status:", summary["status"])
           PY
+
+      - name: Verify Ventoy dual-partition install on synthetic GPT disk
+        run: |
+          set -euo pipefail
+          truncate -s 640M ventoy-test.img
+          sgdisk --clear \
+            --new=1:2048:+64M --typecode=1:0700 --change-name=1:Ventoy \
+            --new=2:133120:+32M --typecode=2:ef00 --change-name=2:VTOYEFI \
+            ventoy-test.img >/dev/null
+
+          ./target/release/burnstick install-ventoy \
+            --device ventoy-test.img \
+            --image burnstick-x86_64.img \
+            --profile smoke \
+            --allow-non-removable \
+            --yes
+
+          ./target/release/burnstick doctor ventoy-test.img
+          sgdisk --verify ventoy-test.img
