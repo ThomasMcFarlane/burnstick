@@ -20,9 +20,19 @@ mount -t tmpfs tmpfs /tmp 2>/dev/null || true
 # Quiet kernel console noise while keeping dmesg intact.
 echo 3 > /proc/sys/kernel/printk 2>/dev/null || true
 
-# Load storage, USB, FAT32, EDAC, and thermal sensor modules.
+# Load UEFI display, USB host controller, and USB keyboard modules first so
+# the framebuffer console and keyboard work immediately on real hardware.
 for mod in \
+    simpledrm efifb fbcon drm drm_kms_helper \
     usb-common usbcore xhci-hcd xhci-pci ehci-hcd ehci-pci ohci-hcd uhci-hcd \
+    hid usbhid hid-generic; do
+    modprobe "$mod" 2>/dev/null || true
+done
+
+echo "[burnstick] Kernel booted, loading storage and hardware modules..."
+
+# Load storage, FAT32, EDAC, and thermal sensor modules.
+for mod in \
     scsi_mod sd_mod usb-storage uas \
     libata ahci nvme \
     virtio virtio_ring virtio_pci virtio_blk virtio_scsi \
