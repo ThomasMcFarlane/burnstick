@@ -1,8 +1,8 @@
 use crate::config::{BurnstickConfig, Profile};
 use crate::devices::is_device_removable;
 use crate::gpt_fat::{
-    detect_gpt_free_space, install_into_gpt_free_space, patch_burnlog, MIN_GPT_FREE_SPACE_BYTES,
-    SECTOR_SIZE,
+    detect_gpt_free_space, install_into_gpt_free_space, patch_burnlog, sync_file_or_device,
+    MIN_GPT_FREE_SPACE_BYTES, SECTOR_SIZE,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -408,7 +408,7 @@ fn write_and_verify_device(img_path: &Path, device_path: &Path) -> Result<()> {
     }
     pb.finish_and_clear();
     dst.flush()?;
-    dst.sync_all().context("sync target device")?;
+    sync_file_or_device(&dst).context("sync target device")?;
 
     // Read back and verify the primary GPT header at LBA 1.
     dst.seek(SeekFrom::Start(0))?;

@@ -2,13 +2,38 @@ use anyhow::{anyhow, bail, Context, Result};
 use fatfs::{FileSystem, FsOptions};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub const SECTOR_SIZE: u64 = 512;
 pub const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
 /// Minimum trailing unallocated GPT space (520 MiB) required for auto-appending BURNBOOT + BURNLOG.
 pub const MIN_GPT_FREE_SPACE_BYTES: u64 = 520 * 1024 * 1024;
+
+fn is_unsupported_sync_error(err: &io::Error) -> bool {
+    if matches!(err.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) {
+        return true;
+    }
+    // ENOTTY (25), EINVAL (22), macOS ENOTSUP (45), Linux EOPNOTSUPP (95).
+    matches!(err.raw_os_error(), Some(25 | 22 | 45 | 95))
+}
+
+/// Sync a regular file or raw block device to storage.
+///
+/// On macOS, `File::sync_all()` calls `fcntl(F_FULLFSYNC)`, which returns `ENOTTY`
+/// on `/dev/diskN` and `/dev/rdiskN` block devices. Fall back to `sync_data()` and
+/// ignore unsupported-sync errors on raw devices while propagating real I/O errors.
+pub fn sync_file_or_device(file: &File) -> io::Result<()> {
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(err) if is_unsupported_sync_error(&err) => match file.sync_data() {
+            Ok(()) => Ok(()),
+            Err(data_err) if is_unsupported_sync_error(&data_err) => Ok(()),
+            Err(data_err) => Err(data_err),
+        },
+        Err(err) => Err(err),
+    }
+}
 
 /// EFI System Partition type GUID: C12A7328-F81F-11D2-BA4B-00A0C93EC93B (mixed-endian).
 pub const EFI_SYSTEM_PART_GUID: [u8; 16] = [
@@ -502,7 +527,7 @@ pub fn install_into_gpt_free_space(
     }
 
     dst.flush()?;
-    dst.sync_all().context("sync target device")?;
+    sync_file_or_device(&dst).context("sync target device")?;
 
     // Read back and validate both primary and backup GPT headers.
     let verified = GptTable::read_from(&mut dst).context("verify primary GPT after install")?;
@@ -688,7 +713,7 @@ pub fn patch_burnlog(
     }
 
     fs.unmount().context("flush BURNLOG filesystem")?;
-    file.sync_all()?;
+    sync_file_or_device(&file)?;
     Ok(())
 }
 
@@ -836,7 +861,7 @@ pub mod test_helpers {
         // Verify Cursor unused warning is avoided
         let _ = Cursor::new([0u8; 0]);
 
-        file.sync_all()?;
+        sync_file_or_device(&file)?;
         Ok(())
     }
 }
@@ -960,7 +985,7 @@ mod tests {
 
         file.seek(SeekFrom::Start(SECTOR_SIZE))?;
         file.write_all(&hdr)?;
-        file.sync_all()?;
+        sync_file_or_device(&file)?;
 
         Ok((ventoy_sentinel, vtoyefi_sentinel))
     }
@@ -1043,5 +1068,27 @@ mod tests {
                 .contains("not enough trailing unallocated space"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn unsupported_sync_error_classification() {
+        assert!(is_unsupported_sync_error(&io::Error::from_raw_os_error(25))); // ENOTTY
+        assert!(is_unsupported_sync_error(&io::Error::from_raw_os_error(22))); // EINVAL
+        assert!(is_unsupported_sync_error(&io::Error::from_raw_os_error(45))); // ENOTSUP (macOS)
+        assert!(is_unsupported_sync_error(&io::Error::from_raw_os_error(95))); // EOPNOTSUPP (Linux)
+        assert!(is_unsupported_sync_error(&io::Error::new(
+            ErrorKind::Unsupported,
+            "unsupported",
+        )));
+        assert!(is_unsupported_sync_error(&io::Error::new(
+            ErrorKind::InvalidInput,
+            "invalid input",
+        )));
+
+        assert!(!is_unsupported_sync_error(&io::Error::from_raw_os_error(5))); // EIO
+        assert!(!is_unsupported_sync_error(&io::Error::from_raw_os_error(
+            28
+        ))); // ENOSPC
+        assert!(!is_unsupported_sync_error(&io::Error::from_raw_os_error(9))); // EBADF
     }
 }
