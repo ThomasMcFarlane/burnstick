@@ -53,6 +53,18 @@ log_msg() {
     if [ -n "${RUN_DIR:-}" ] && [ -d "${RUN_DIR:-}" ]; then
         echo "$msg" >> "${RUN_DIR}/runner.log"
     fi
+    if [ "${BURNSTICK_TEST_MODE:-0}" != "1" ] && [ -c /dev/ttyS0 ] && [ -w /dev/ttyS0 ]; then
+        local stdout_target
+        stdout_target="$(readlink /proc/self/fd/1 2>/dev/null || true)"
+        if [ "$stdout_target" != "/dev/ttyS0" ]; then
+            if command -v timeout >/dev/null 2>&1; then
+                # shellcheck disable=SC2016
+                timeout 1 sh -c 'printf "%s\n" "$1" > /dev/ttyS0' _ "$msg" 2>/dev/null || true
+            else
+                printf '%s\n' "$msg" > /dev/ttyS0 2>/dev/null || true
+            fi
+        fi
+    fi
 }
 
 json_escape() {

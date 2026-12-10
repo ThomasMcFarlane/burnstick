@@ -98,12 +98,16 @@ rm -rf \
     "${ROOTFS:?}/usr/share/doc" \
     "${ROOTFS:?}/usr/share/man"
 
-# Prune non-essential kernel module trees (GPU, sound, wireless, cluster filesystems)
-# while keeping all storage, USB, virtio, FAT/NLS, EDAC, and thermal/hwmon drivers.
+# Prune non-essential kernel module trees (large vendor GPUs, sound, wireless, cluster filesystems)
+# while keeping core DRM/simpledrm, fbdev, HID/USB keyboard, storage, virtio, FAT/NLS, EDAC, and thermal/hwmon drivers.
 for kmod_dir in "${ROOTFS}/lib/modules"/*; do
     if [ -d "${kmod_dir}/kernel" ]; then
+        for gpu_dir in \
+            amd nouveau i915 xe radeon vmwgfx qxl mgag200 ast bochs cirrus \
+            gma500 udl vkms vgem vboxvideo virtio; do
+            rm -rf "${kmod_dir:?}/kernel/drivers/gpu/drm/${gpu_dir}"
+        done
         rm -rf \
-            "${kmod_dir:?}/kernel/drivers/gpu" \
             "${kmod_dir:?}/kernel/drivers/media" \
             "${kmod_dir:?}/kernel/drivers/net/wireless" \
             "${kmod_dir:?}/kernel/drivers/bluetooth" \
