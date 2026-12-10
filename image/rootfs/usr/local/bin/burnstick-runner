@@ -58,6 +58,7 @@ log_msg() {
         stdout_target="$(readlink /proc/self/fd/1 2>/dev/null || true)"
         if [ "$stdout_target" != "/dev/ttyS0" ]; then
             if command -v timeout >/dev/null 2>&1; then
+                # shellcheck disable=SC2016
                 timeout 1 sh -c 'printf "%s\n" "$1" > /dev/ttyS0' _ "$msg" 2>/dev/null || true
             else
                 printf '%s\n' "$msg" > /dev/ttyS0 2>/dev/null || true
