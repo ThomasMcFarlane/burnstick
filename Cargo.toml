@@ -1,6 +1,6 @@
 [package]
 name = "burnstick"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Flash, inspect, and read logs from a bootable USB RAM and CPU burn-in appliance"
 license = "MIT"

@@ -1,5 +1,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use fatfs::{FileSystem, FsOptions};
+use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -13,7 +14,6 @@ pub const EFI_SYSTEM_PART_GUID: [u8; 16] = [
 ];
 
 /// Microsoft Basic Data Partition type GUID: EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 (mixed-endian).
-#[cfg(test)]
 pub const BASIC_DATA_PART_GUID: [u8; 16] = [
     0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
 ];
@@ -37,6 +37,10 @@ impl GptPartition {
         (self.last_lba - self.first_lba + 1) * SECTOR_SIZE
     }
 
+    pub fn sector_len(&self) -> u64 {
+        self.last_lba - self.first_lba + 1
+    }
+
     pub fn is_efi_system(&self) -> bool {
         self.type_guid == EFI_SYSTEM_PART_GUID
     }
@@ -47,21 +51,36 @@ impl GptPartition {
 pub struct GptTable {
     pub header_crc_valid: bool,
     pub entries_crc_valid: bool,
+    pub header_size: usize,
+    pub current_lba: u64,
+    pub backup_lba: u64,
+    pub first_usable_lba: u64,
+    pub last_usable_lba: u64,
     pub disk_guid: [u8; 16],
+    pub part_entries_lba: u64,
+    pub num_part_entries: usize,
+    pub part_entry_size: usize,
+    pub raw_header: [u8; 512],
+    pub raw_entries: Vec<u8>,
     pub partitions: Vec<GptPartition>,
 }
 
 impl GptTable {
     /// Parse and validate the primary GPT at LBA 1 of a disk image.
     pub fn read_from<R: Read + Seek>(reader: &mut R) -> Result<Self> {
-        reader.seek(SeekFrom::Start(SECTOR_SIZE))?;
+        Self::read_at_lba(reader, 1)
+    }
+
+    /// Parse and validate a GPT header at the given LBA (1 for primary, backup_lba for backup).
+    pub fn read_at_lba<R: Read + Seek>(reader: &mut R, header_lba: u64) -> Result<Self> {
+        reader.seek(SeekFrom::Start(header_lba * SECTOR_SIZE))?;
         let mut header = [0u8; 512];
         reader
             .read_exact(&mut header)
-            .context("read GPT primary header at LBA 1")?;
+            .with_context(|| format!("read GPT header at LBA {header_lba}"))?;
 
         if &header[0..8] != GPT_SIGNATURE {
-            bail!("missing EFI PART signature at LBA 1");
+            bail!("missing EFI PART signature at LBA {header_lba}");
         }
 
         let header_size = u32::from_le_bytes(header[12..16].try_into()?) as usize;
@@ -74,6 +93,11 @@ impl GptTable {
         header_for_crc[16..20].fill(0);
         let computed_header_crc = crc32fast::hash(&header_for_crc);
         let header_crc_valid = stored_header_crc == computed_header_crc;
+
+        let current_lba = u64::from_le_bytes(header[24..32].try_into()?);
+        let backup_lba = u64::from_le_bytes(header[32..40].try_into()?);
+        let first_usable_lba = u64::from_le_bytes(header[40..48].try_into()?);
+        let last_usable_lba = u64::from_le_bytes(header[48..56].try_into()?);
 
         let mut disk_guid = [0u8; 16];
         disk_guid.copy_from_slice(&header[56..72]);
@@ -124,7 +148,17 @@ impl GptTable {
         Ok(Self {
             header_crc_valid,
             entries_crc_valid,
+            header_size,
+            current_lba,
+            backup_lba,
+            first_usable_lba,
+            last_usable_lba,
             disk_guid,
+            part_entries_lba,
+            num_part_entries,
+            part_entry_size,
+            raw_header: header,
+            raw_entries: table_bytes,
             partitions,
         })
     }
@@ -134,6 +168,306 @@ impl GptTable {
             .iter()
             .find(|p| p.name.eq_ignore_ascii_case(name))
     }
+}
+
+fn encode_utf16le_name(name: &str) -> [u8; 72] {
+    let mut out = [0u8; 72];
+    for (i, u) in name.encode_utf16().take(36).enumerate() {
+        let b = u.to_le_bytes();
+        out[i * 2] = b[0];
+        out[i * 2 + 1] = b[1];
+    }
+    out
+}
+
+fn derive_partition_guid(disk_guid: &[u8; 16], label: &str) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    hasher.update(disk_guid);
+    hasher.update(label.as_bytes());
+    let digest = hasher.finalize();
+    let mut guid = [0u8; 16];
+    guid.copy_from_slice(&digest[..16]);
+    // Set RFC 4122 version 4 and variant bits.
+    guid[7] = (guid[7] & 0x0F) | 0x40;
+    guid[8] = (guid[8] & 0x3F) | 0x80;
+    guid
+}
+
+fn align_up(value: u64, align: u64) -> u64 {
+    if align == 0 {
+        return value;
+    }
+    let rem = value % align;
+    if rem == 0 {
+        value
+    } else {
+        value + (align - rem)
+    }
+}
+
+/// Summary returned after installing `BURNBOOT` and `BURNLOG` into Ventoy reserved space.
+#[derive(Debug, Clone)]
+pub struct VentoyInstallReport {
+    pub preserved_partitions: Vec<GptPartition>,
+    pub burnboot: GptPartition,
+    pub burnlog: GptPartition,
+    pub updated_in_place: bool,
+}
+
+/// Install `BURNBOOT` and `BURNLOG` from a staged burnstick image into the trailing unallocated
+/// space of an existing GPT disk (for example a Ventoy drive created with `Ventoy2Disk -r 600`).
+/// Existing partitions are never modified.
+pub fn install_ventoy_partitions(
+    source_img: &Path,
+    target_dev: &Path,
+) -> Result<VentoyInstallReport> {
+    let mut src =
+        File::open(source_img).with_context(|| format!("open source {}", source_img.display()))?;
+    let src_gpt = GptTable::read_from(&mut src).context("parse source burnstick GPT")?;
+    if !src_gpt.header_crc_valid || !src_gpt.entries_crc_valid {
+        bail!("source burnstick image has invalid GPT CRCs");
+    }
+    let src_burnboot = src_gpt
+        .find_by_name("BURNBOOT")
+        .ok_or_else(|| anyhow!("source image is missing BURNBOOT partition"))?
+        .clone();
+    let src_burnlog = src_gpt
+        .find_by_name("BURNLOG")
+        .ok_or_else(|| anyhow!("source image is missing BURNLOG partition"))?
+        .clone();
+
+    let mut dst = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(target_dev)
+        .with_context(|| format!("open target device {}", target_dev.display()))?;
+    let dst_gpt = GptTable::read_from(&mut dst).context(
+        "target device does not have a valid GPT partition table (Ventoy must use GPT mode)",
+    )?;
+    if !dst_gpt.header_crc_valid || !dst_gpt.entries_crc_valid {
+        bail!("target device GPT CRC validation failed; refusing to modify disk");
+    }
+
+    let preserved_partitions: Vec<GptPartition> = dst_gpt
+        .partitions
+        .iter()
+        .filter(|p| {
+            !p.name.eq_ignore_ascii_case("BURNBOOT") && !p.name.eq_ignore_ascii_case("BURNLOG")
+        })
+        .cloned()
+        .collect();
+
+    let existing_boot = dst_gpt.find_by_name("BURNBOOT").cloned();
+    let existing_log = dst_gpt.find_by_name("BURNLOG").cloned();
+
+    let mut new_entries = dst_gpt.raw_entries.clone();
+    let entry_size = dst_gpt.part_entry_size;
+    let updated_in_place;
+    let boot_first_lba;
+    let boot_last_lba;
+    let log_first_lba;
+    let log_last_lba;
+    let boot_slot;
+    let log_slot;
+
+    match (existing_boot, existing_log) {
+        (Some(eb), Some(el)) => {
+            if eb.sector_len() < src_burnboot.sector_len() {
+                bail!(
+                    "existing BURNBOOT partition ({} sectors) is smaller than source ({} sectors)",
+                    eb.sector_len(),
+                    src_burnboot.sector_len()
+                );
+            }
+            if el.sector_len() < src_burnlog.sector_len() {
+                bail!(
+                    "existing BURNLOG partition ({} sectors) is smaller than source ({} sectors)",
+                    el.sector_len(),
+                    src_burnlog.sector_len()
+                );
+            }
+            updated_in_place = true;
+            boot_first_lba = eb.first_lba;
+            boot_last_lba = eb.last_lba;
+            log_first_lba = el.first_lba;
+            log_last_lba = el.last_lba;
+            boot_slot = eb.index - 1;
+            log_slot = el.index - 1;
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            bail!("target disk contains only one of BURNBOOT/BURNLOG; remove the partial partition before installing");
+        }
+        (None, None) => {
+            updated_in_place = false;
+            let highest_end = dst_gpt
+                .partitions
+                .iter()
+                .map(|p| p.last_lba)
+                .max()
+                .unwrap_or(dst_gpt.first_usable_lba.saturating_sub(1));
+
+            let align = 2048u64; // 1 MiB alignment
+            boot_first_lba = align_up(highest_end + 1, align).max(dst_gpt.first_usable_lba);
+            boot_last_lba = boot_first_lba + src_burnboot.sector_len() - 1;
+            log_first_lba = align_up(boot_last_lba + 1, align);
+            log_last_lba = log_first_lba + src_burnlog.sector_len() - 1;
+
+            if log_last_lba > dst_gpt.last_usable_lba {
+                let avail_sectors = dst_gpt
+                    .last_usable_lba
+                    .saturating_sub(boot_first_lba.saturating_sub(1));
+                let req_sectors = log_last_lba - boot_first_lba + 1;
+                bail!(
+                    "not enough trailing unallocated space on {}: available {:.1} MiB, required {:.1} MiB. Re-create Ventoy with reserved space (for example: Ventoy2Disk -g -r 600).",
+                    target_dev.display(),
+                    (avail_sectors * SECTOR_SIZE) as f64 / (1024.0 * 1024.0),
+                    (req_sectors * SECTOR_SIZE) as f64 / (1024.0 * 1024.0),
+                );
+            }
+
+            let mut free_slots = Vec::new();
+            for idx in 0..dst_gpt.num_part_entries {
+                let e = &new_entries[idx * entry_size..(idx + 1) * entry_size];
+                if e[0..16].iter().all(|&b| b == 0) {
+                    free_slots.push(idx);
+                    if free_slots.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            if free_slots.len() < 2 {
+                bail!("target GPT has fewer than 2 free partition slots");
+            }
+            boot_slot = free_slots[0];
+            log_slot = free_slots[1];
+        }
+    }
+
+    // Write BURNBOOT and BURNLOG partition payloads into the target disk.
+    copy_range(
+        &mut src,
+        src_burnboot.byte_offset(),
+        &mut dst,
+        boot_first_lba * SECTOR_SIZE,
+        src_burnboot.byte_len(),
+    )
+    .context("write BURNBOOT partition payload")?;
+    copy_range(
+        &mut src,
+        src_burnlog.byte_offset(),
+        &mut dst,
+        log_first_lba * SECTOR_SIZE,
+        src_burnlog.byte_len(),
+    )
+    .context("write BURNLOG partition payload")?;
+
+    // Populate GPT partition entries for BURNBOOT and BURNLOG.
+    {
+        let e = &mut new_entries[boot_slot * entry_size..(boot_slot + 1) * entry_size];
+        e.fill(0);
+        e[0..16].copy_from_slice(&EFI_SYSTEM_PART_GUID);
+        e[16..32].copy_from_slice(&derive_partition_guid(&dst_gpt.disk_guid, "BURNBOOT"));
+        e[32..40].copy_from_slice(&boot_first_lba.to_le_bytes());
+        e[40..48].copy_from_slice(&boot_last_lba.to_le_bytes());
+        e[56..128].copy_from_slice(&encode_utf16le_name("BURNBOOT"));
+    }
+    {
+        let e = &mut new_entries[log_slot * entry_size..(log_slot + 1) * entry_size];
+        e.fill(0);
+        e[0..16].copy_from_slice(&BASIC_DATA_PART_GUID);
+        e[16..32].copy_from_slice(&derive_partition_guid(&dst_gpt.disk_guid, "BURNLOG"));
+        e[32..40].copy_from_slice(&log_first_lba.to_le_bytes());
+        e[40..48].copy_from_slice(&log_last_lba.to_le_bytes());
+        e[56..128].copy_from_slice(&encode_utf16le_name("BURNLOG"));
+    }
+
+    let entries_crc = crc32fast::hash(&new_entries);
+    let entries_sectors = (new_entries.len() as u64).div_ceil(SECTOR_SIZE);
+
+    // Update primary GPT entries and primary GPT header.
+    let mut primary_hdr = dst_gpt.raw_header;
+    primary_hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+    primary_hdr[16..20].fill(0);
+    let primary_crc = crc32fast::hash(&primary_hdr[..dst_gpt.header_size]);
+    primary_hdr[16..20].copy_from_slice(&primary_crc.to_le_bytes());
+
+    dst.seek(SeekFrom::Start(dst_gpt.part_entries_lba * SECTOR_SIZE))?;
+    dst.write_all(&new_entries)
+        .context("write primary GPT partition entries")?;
+    dst.seek(SeekFrom::Start(dst_gpt.current_lba * SECTOR_SIZE))?;
+    dst.write_all(&primary_hdr)
+        .context("write primary GPT header")?;
+
+    // Update backup GPT entries and backup GPT header.
+    if dst_gpt.backup_lba > entries_sectors {
+        let backup_entries_lba = dst_gpt.backup_lba - entries_sectors;
+        let mut backup_hdr = primary_hdr;
+        backup_hdr[24..32].copy_from_slice(&dst_gpt.backup_lba.to_le_bytes());
+        backup_hdr[32..40].copy_from_slice(&dst_gpt.current_lba.to_le_bytes());
+        backup_hdr[72..80].copy_from_slice(&backup_entries_lba.to_le_bytes());
+        backup_hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        backup_hdr[16..20].fill(0);
+        let backup_crc = crc32fast::hash(&backup_hdr[..dst_gpt.header_size]);
+        backup_hdr[16..20].copy_from_slice(&backup_crc.to_le_bytes());
+
+        dst.seek(SeekFrom::Start(backup_entries_lba * SECTOR_SIZE))?;
+        dst.write_all(&new_entries)
+            .context("write backup GPT partition entries")?;
+        dst.seek(SeekFrom::Start(dst_gpt.backup_lba * SECTOR_SIZE))?;
+        dst.write_all(&backup_hdr)
+            .context("write backup GPT header")?;
+    }
+
+    dst.flush()?;
+    dst.sync_all().context("sync target device")?;
+
+    // Read back and validate both primary and backup GPT headers.
+    let verified = GptTable::read_from(&mut dst).context("verify primary GPT after install")?;
+    if !verified.header_crc_valid || !verified.entries_crc_valid {
+        bail!("primary GPT CRC verification failed after Ventoy install");
+    }
+    if verified.backup_lba > entries_sectors {
+        let verified_backup = GptTable::read_at_lba(&mut dst, verified.backup_lba)
+            .context("verify backup GPT after install")?;
+        if !verified_backup.header_crc_valid || !verified_backup.entries_crc_valid {
+            bail!("backup GPT CRC verification failed after Ventoy install");
+        }
+    }
+
+    let burnboot = verified
+        .find_by_name("BURNBOOT")
+        .ok_or_else(|| anyhow!("BURNBOOT missing after install"))?
+        .clone();
+    let burnlog = verified
+        .find_by_name("BURNLOG")
+        .ok_or_else(|| anyhow!("BURNLOG missing after install"))?
+        .clone();
+
+    Ok(VentoyInstallReport {
+        preserved_partitions,
+        burnboot,
+        burnlog,
+        updated_in_place,
+    })
+}
+
+fn copy_range(
+    src: &mut File,
+    src_offset: u64,
+    dst: &mut File,
+    dst_offset: u64,
+    mut remaining: u64,
+) -> Result<()> {
+    src.seek(SeekFrom::Start(src_offset))?;
+    dst.seek(SeekFrom::Start(dst_offset))?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    while remaining > 0 {
+        let to_read = (buf.len() as u64).min(remaining) as usize;
+        src.read_exact(&mut buf[..to_read])?;
+        dst.write_all(&buf[..to_read])?;
+        remaining -= to_read as u64;
+    }
+    Ok(())
 }
 
 fn decode_utf16le_name(bytes: &[u8]) -> String {
@@ -318,16 +652,6 @@ pub mod test_helpers {
     use fatfs::{format_volume, FatType, FormatVolumeOptions};
     use std::io::Cursor;
 
-    fn encode_utf16le_name(name: &str) -> [u8; 72] {
-        let mut out = [0u8; 72];
-        for (i, u) in name.encode_utf16().take(36).enumerate() {
-            let b = u.to_le_bytes();
-            out[i * 2] = b[0];
-            out[i * 2 + 1] = b[1];
-        }
-        out
-    }
-
     /// Create a minimal synthetic GPT image with FAT16/32 `BURNBOOT` and `BURNLOG` partitions.
     pub fn create_synthetic_image(path: &Path) -> Result<()> {
         // Total 40 MiB: LBA 0..81920
@@ -472,5 +796,155 @@ mod tests {
         let (read_conf, yc_size) = inspect_burnlog(&img).unwrap();
         assert_eq!(read_conf.as_deref(), Some(conf_text.as_str()));
         assert_eq!(yc_size, Some(fake_ycruncher.len() as u64));
+    }
+
+    /// Create a synthetic GPT disk mimicking a Ventoy USB with `Ventoy` + `VTOYEFI` partitions
+    /// and configurable trailing unallocated space (`extra_mib`).
+    fn create_synthetic_ventoy_disk(path: &Path, extra_mib: u64) -> Result<(Vec<u8>, Vec<u8>)> {
+        let ventoy_start: u64 = 2048;
+        let ventoy_end: u64 = 10239; // 4 MiB
+        let vtoyefi_start: u64 = 10240;
+        let vtoyefi_end: u64 = 14335; // 2 MiB
+        let extra_sectors = extra_mib * 2048;
+        let total_lbas = vtoyefi_end + 1 + extra_sectors + 2048;
+        let total_bytes = total_lbas * SECTOR_SIZE;
+
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        file.set_len(total_bytes)?;
+
+        // Protective MBR
+        let mut mbr = [0u8; 512];
+        mbr[446 + 4] = 0xEE;
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&mbr)?;
+
+        // Write sentinel data into Ventoy and VTOYEFI so we can prove they stay untouched.
+        let ventoy_sentinel = vec![0xA5u8; 4096];
+        file.seek(SeekFrom::Start(ventoy_start * SECTOR_SIZE))?;
+        file.write_all(&ventoy_sentinel)?;
+
+        let vtoyefi_sentinel = vec![0x5Au8; 4096];
+        file.seek(SeekFrom::Start(vtoyefi_start * SECTOR_SIZE))?;
+        file.write_all(&vtoyefi_sentinel)?;
+
+        let mut entries = vec![0u8; 128 * 128];
+        {
+            let e = &mut entries[0..128];
+            e[0..16].copy_from_slice(&BASIC_DATA_PART_GUID);
+            e[16..32].copy_from_slice(&[0x11u8; 16]);
+            e[32..40].copy_from_slice(&ventoy_start.to_le_bytes());
+            e[40..48].copy_from_slice(&ventoy_end.to_le_bytes());
+            e[56..128].copy_from_slice(&encode_utf16le_name("Ventoy"));
+        }
+        {
+            let e = &mut entries[128..256];
+            e[0..16].copy_from_slice(&EFI_SYSTEM_PART_GUID);
+            e[16..32].copy_from_slice(&[0x22u8; 16]);
+            e[32..40].copy_from_slice(&vtoyefi_start.to_le_bytes());
+            e[40..48].copy_from_slice(&vtoyefi_end.to_le_bytes());
+            e[56..128].copy_from_slice(&encode_utf16le_name("VTOYEFI"));
+        }
+
+        let entries_crc = crc32fast::hash(&entries);
+        let backup_lba = total_lbas - 1;
+        let last_usable_lba = total_lbas - 34;
+
+        file.seek(SeekFrom::Start(2 * SECTOR_SIZE))?;
+        file.write_all(&entries)?;
+
+        let mut hdr = [0u8; 512];
+        hdr[0..8].copy_from_slice(GPT_SIGNATURE);
+        hdr[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&92u32.to_le_bytes());
+        hdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+        hdr[32..40].copy_from_slice(&backup_lba.to_le_bytes());
+        hdr[40..48].copy_from_slice(&34u64.to_le_bytes());
+        hdr[48..56].copy_from_slice(&last_usable_lba.to_le_bytes());
+        hdr[56..72].copy_from_slice(&[0x99u8; 16]);
+        hdr[72..80].copy_from_slice(&2u64.to_le_bytes());
+        hdr[80..84].copy_from_slice(&128u32.to_le_bytes());
+        hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
+        hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        let hdr_crc = crc32fast::hash(&hdr[..92]);
+        hdr[16..20].copy_from_slice(&hdr_crc.to_le_bytes());
+
+        file.seek(SeekFrom::Start(SECTOR_SIZE))?;
+        file.write_all(&hdr)?;
+        file.sync_all()?;
+
+        Ok((ventoy_sentinel, vtoyefi_sentinel))
+    }
+
+    #[test]
+    fn ventoy_install_preserves_existing_partitions_and_updates_in_place() {
+        let dir = tempdir().unwrap();
+        let src_img = dir.path().join("burnstick.img");
+        let ventoy_img = dir.path().join("ventoy.img");
+
+        test_helpers::create_synthetic_image(&src_img).unwrap();
+        let cfg = BurnstickConfig::for_profile(Profile::Quick);
+        patch_burnlog(&src_img, &cfg.to_conf_string(), None, None).unwrap();
+
+        let (ventoy_sentinel, vtoyefi_sentinel) =
+            create_synthetic_ventoy_disk(&ventoy_img, 48).unwrap();
+
+        let report = install_ventoy_partitions(&src_img, &ventoy_img).unwrap();
+        assert!(!report.updated_in_place);
+        assert_eq!(report.preserved_partitions.len(), 2);
+        assert!(report.burnboot.is_efi_system());
+        assert!(!report.burnlog.is_efi_system());
+
+        // Verify Ventoy and VTOYEFI data remain byte-for-byte intact.
+        let mut vf = File::open(&ventoy_img).unwrap();
+        let gpt = GptTable::read_from(&mut vf).unwrap();
+        assert!(gpt.header_crc_valid);
+        assert!(gpt.entries_crc_valid);
+        assert_eq!(gpt.partitions.len(), 4);
+
+        let ventoy_part = gpt.find_by_name("Ventoy").unwrap();
+        let mut buf = vec![0u8; 4096];
+        vf.seek(SeekFrom::Start(ventoy_part.byte_offset())).unwrap();
+        vf.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, ventoy_sentinel);
+
+        let vtoyefi_part = gpt.find_by_name("VTOYEFI").unwrap();
+        vf.seek(SeekFrom::Start(vtoyefi_part.byte_offset()))
+            .unwrap();
+        vf.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, vtoyefi_sentinel);
+
+        // Verify BURNLOG on the Ventoy image is readable with our patched config.
+        let (read_conf, _) = inspect_burnlog(&ventoy_img).unwrap();
+        assert_eq!(read_conf.as_deref(), Some(cfg.to_conf_string().as_str()));
+
+        // Re-running install_ventoy_partitions updates in place cleanly.
+        let report2 = install_ventoy_partitions(&src_img, &ventoy_img).unwrap();
+        assert!(report2.updated_in_place);
+        assert_eq!(report2.burnboot.first_lba, report.burnboot.first_lba);
+        assert_eq!(report2.burnlog.first_lba, report.burnlog.first_lba);
+    }
+
+    #[test]
+    fn ventoy_install_rejects_insufficient_trailing_space() {
+        let dir = tempdir().unwrap();
+        let src_img = dir.path().join("burnstick.img");
+        let ventoy_img = dir.path().join("ventoy-small.img");
+
+        test_helpers::create_synthetic_image(&src_img).unwrap();
+        create_synthetic_ventoy_disk(&ventoy_img, 4).unwrap();
+
+        let err = install_ventoy_partitions(&src_img, &ventoy_img).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("not enough trailing unallocated space"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -50,9 +50,32 @@ fn main() -> Result<()> {
             allow_non_removable,
             yes,
         }),
+        Commands::InstallVentoy {
+            device,
+            image,
+            release,
+            with_ycruncher,
+            ycruncher_path,
+            ycruncher_url,
+            profile,
+            memtest_passes,
+            allow_non_removable,
+            yes,
+        } => flash::run_install_ventoy(FlashOptions {
+            device,
+            image,
+            release,
+            with_ycruncher,
+            ycruncher_path,
+            ycruncher_url,
+            profile,
+            memtest_passes,
+            allow_non_removable,
+            yes,
+        }),
         Commands::Doctor { image } => doctor::run_doctor(&image),
-        Commands::Logs { path } => {
-            let passed = logs::run_logs_command(&path)?;
+        Commands::Logs { path, machine } => {
+            let passed = logs::run_logs_command(&path, machine.as_deref())?;
             if !passed {
                 std::process::exit(1);
             }

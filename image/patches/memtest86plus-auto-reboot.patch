@@ -39,17 +39,245 @@ index 755b4cd..92bffa6 100644
  extern power_save_t power_save;
  
  extern uintptr_t    tty_address;
+diff --git a/app/display.c b/app/display.c
+index 1d44b48..3266d02 100644
+--- a/app/display.c
++++ b/app/display.c
+@@ -621,3 +621,11 @@ void do_trace(int my_cpu, const char *fmt, ...)
+     spin_unlock(error_mutex);
+     va_end(args);
+ }
++
++uint64_t display_get_elapsed_secs(void)
++{
++    if (clks_per_msec > 0) {
++        return (get_tsc() - run_start_time) / (1000 * (uint64_t)clks_per_msec);
++    }
++    return 0;
++}
+diff --git a/app/display.h b/app/display.h
+index 5556e35..22f6c1c 100644
+--- a/app/display.h
++++ b/app/display.h
+@@ -273,4 +273,6 @@ void do_tick(int my_cpu);
+ 
+ void do_trace(int my_cpu, const char *fmt, ...);
+ 
++uint64_t display_get_elapsed_secs(void);
++
+ #endif // DISPLAY_H
+diff --git a/app/error.c b/app/error.c
+index 7c34813..e30b190 100644
+--- a/app/error.c
++++ b/app/error.c
+@@ -78,6 +78,8 @@ static error_info_t     error_info;
+ 
+ uint64_t                error_count      = 0;
+ uint64_t                error_count_cecc = 0;
++uint64_t                first_err_addr   = 0;
++uint64_t                last_err_addr    = 0;
+ 
+ //------------------------------------------------------------------------------
+ // Private Functions
+@@ -201,6 +203,10 @@ static void common_err(error_type_t type, uintptr_t addr, testword_t good, testw
+             if (test_list[test_num].errors < INT_MAX) {
+                 test_list[test_num].errors++;
+             }
++            if (first_err_addr == 0) {
++                first_err_addr = (uint64_t)addr;
++            }
++            last_err_addr = (uint64_t)addr;
+         }
+     }
+ 
+@@ -341,6 +347,8 @@ void error_init(void)
+     error_info.last_xor         = 0;
+ 
+     error_count = 0;
++    first_err_addr = 0;
++    last_err_addr  = 0;
+ }
+ 
+ void addr_error(testword_t *addr1, testword_t *addr2, testword_t good, testword_t bad)
+diff --git a/app/error.h b/app/error.h
+index 246f389..3e93079 100644
+--- a/app/error.h
++++ b/app/error.h
+@@ -25,6 +25,16 @@ extern uint64_t error_count;
+  */
+ extern uint64_t error_count_cecc;
+ 
++/**
++ * First uncorrectable error address recorded during the current run.
++ */
++extern uint64_t first_err_addr;
++
++/**
++ * Last uncorrectable error address recorded during the current run.
++ */
++extern uint64_t last_err_addr;
++
+ /**
+  * Initialises the error records.
+  */
 diff --git a/app/main.c b/app/main.c
-index 7a2634f..21db5c7 100644
+index 7a2634f..5c28d70 100644
 --- a/app/main.c
 +++ b/app/main.c
-@@ -729,6 +729,9 @@ void main(void)
-             if (error_count == 0) {
-                 display_status("Pass   ");
-                 display_big_status(true);
-+                if (max_passes > 0 && pass_num >= max_passes) {
-+                    reboot();
-+                }
+@@ -732,6 +732,16 @@ void main(void)
              } else {
                  display_big_status(false);
              }
++            if (max_passes > 0 && pass_num >= max_passes) {
++                efi_save_burnstick_result_and_bootnext(
++                    (uint32_t)pass_num,
++                    error_count,
++                    display_get_elapsed_secs(),
++                    first_err_addr,
++                    last_err_addr
++                );
++                reboot();
++            }
+         }
+     }
+ }
+diff --git a/boot/efi.h b/boot/efi.h
+index a1b2c3d..f4e5d6c 100644
+--- a/boot/efi.h
++++ b/boot/efi.h
+@@ -58,6 +58,13 @@
+ #define EFI_RESET_WARM          1
+ #define EFI_RESET_SHUTDOWN      2
+ 
++/**
++ * EFI_VARIABLE attribute bits.
++ */
++#define EFI_VARIABLE_NON_VOLATILE       0x00000001
++#define EFI_VARIABLE_BOOTSERVICE_ACCESS 0x00000002
++#define EFI_VARIABLE_RUNTIME_ACCESS     0x00000004
++
+ /**
+  * EFI_GRAPHICS_PIXEL_FORMAT values.
+  */
+@@ -216,9 +223,9 @@ typedef struct {
+     unsigned long       set_wakeup_time;
+     unsigned long       set_virtual_address_map;
+     unsigned long       convert_pointer;
+-    unsigned long       get_variable;
++    efi_status_t        (efiapi *get_variable)(efi_char16_t *, efi_guid_t *, uint32_t *, uintn_t *, void *);
+     unsigned long       get_next_variable;
+-    unsigned long       set_variable;
++    efi_status_t        (efiapi *set_variable)(efi_char16_t *, efi_guid_t *, uint32_t, uintn_t, void *);
+     unsigned long       get_next_high_mono_count;
+     efi_status_t        (efiapi *reset_system)(int, int, int);
+     unsigned long       update_capsule;
+diff --git a/system/hwctrl.c b/system/hwctrl.c
+index 1f2e3d4..8a7b6c5 100644
+--- a/system/hwctrl.c
++++ b/system/hwctrl.c
+@@ -30,6 +30,19 @@ static efi_runtime_services_t   *efi_rs_table = NULL;
+ // Public Functions
+ //------------------------------------------------------------------------------
+ 
++typedef struct __attribute__((packed)) {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t passes_completed;
++    uint32_t reserved;
++    uint64_t error_count;
++    uint64_t elapsed_secs;
++    uint64_t first_err_addr;
++    uint64_t last_err_addr;
++} burnstick_memtest_result_t;
++
++#define BURNSTICK_RESULT_MAGIC 0x42534D54u
++
+ void hwctrl_init(void)
+ {
+     boot_params_t *boot_params = (boot_params_t *)boot_params_addr;
+@@ -51,7 +64,55 @@ void hwctrl_init(void)
+     }
+ #endif
+ }
++
++void efi_save_burnstick_result_and_bootnext(
++    uint32_t passes,
++    uint64_t errors,
++    uint64_t elapsed_secs,
++    uint64_t first_addr,
++    uint64_t last_addr
++)
++{
++    if (efi_rs_table == NULL || efi_rs_table->header.signature != EFI_RUNTIME_SERVICES_SIGNATURE) {
++        return;
++    }
++
++    static efi_guid_t burnstick_guid = {
++        0xb7e3c914, 0x5a2d, 0x4f88, { 0x9c, 0x12, 0x6e, 0x4b, 0x8a, 0x7d, 0x3f, 0x01 }
++    };
++    static efi_guid_t efi_global_guid = {
++        0x8be4df61, 0x93ca, 0x11d2, { 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c }
++    };
++    static efi_char16_t var_result[]   = u"BurnstickMemtestResult";
++    static efi_char16_t var_boot_cur[] = u"BootCurrent";
++    static efi_char16_t var_boot_nxt[] = u"BootNext";
++
++    uint32_t attrs = EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS;
++
++    burnstick_memtest_result_t res;
++    res.magic            = BURNSTICK_RESULT_MAGIC;
++    res.version          = 1;
++    res.passes_completed = passes;
++    res.reserved         = 0;
++    res.error_count      = errors;
++    res.elapsed_secs     = elapsed_secs;
++    res.first_err_addr   = first_addr;
++    res.last_err_addr    = last_addr;
++
++    if (efi_rs_table->set_variable != NULL) {
++        efi_rs_table->set_variable(var_result, &burnstick_guid, attrs, sizeof(res), &res);
++    }
++
++    if (efi_rs_table->get_variable != NULL && efi_rs_table->set_variable != NULL) {
++        uint16_t boot_cur = 0;
++        uintn_t boot_cur_size = sizeof(boot_cur);
++        if (efi_rs_table->get_variable(var_boot_cur, &efi_global_guid, NULL, &boot_cur_size, &boot_cur) == EFI_SUCCESS
++            && boot_cur_size == sizeof(boot_cur)) {
++            efi_rs_table->set_variable(var_boot_nxt, &efi_global_guid, attrs, sizeof(boot_cur), &boot_cur);
++        }
++    }
++}
+ 
+ void reboot(void)
+ {
+     // Use cf9 method as first try
+diff --git a/system/hwctrl.h b/system/hwctrl.h
+index 2e3f4a5..9c8d7e6 100644
+--- a/system/hwctrl.h
++++ b/system/hwctrl.h
+@@ -13,12 +13,26 @@
+  * Copyright (C) 2020-2022 Martin Whitaker.
+  */
+ 
++#include <stdint.h>
++
+ /**
+  * Initialises the hardware control interface.
+  */
+ void hwctrl_init(void);
+ 
++/**
++ * Persists the burnstick MemTest86+ result struct to UEFI NVRAM and sets
++ * BootNext to BootCurrent so the machine reboots straight back into burnstick.
++ */
++void efi_save_burnstick_result_and_bootnext(
++    uint32_t passes,
++    uint64_t errors,
++    uint64_t elapsed_secs,
++    uint64_t first_addr,
++    uint64_t last_addr
++);
++
+ /**
+  * Reboots the machine.
+  */
