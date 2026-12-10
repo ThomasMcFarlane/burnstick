@@ -34,7 +34,7 @@ You can test several machines with the same USB stick and read every report late
 Because both Linux and MemTest86+ pin UEFI `BootNext` to `BootCurrent`, reboots stay inside `burnstick`.
 Your existing Windows, Linux, or Ventoy bootloaders remain untouched.
 
-![Boot-time profile selector and autonomous UEFI boot loop](docs/screenshots/boot-profile-picker.png)
+![Plain-text Linux console output of the boot-time profile selector and Custom parameter prompt](docs/screenshots/boot-profile-picker.png)
 
 ## Quick start
 
@@ -92,7 +92,7 @@ To erase a dedicated USB stick and write a full-disk image, add `--wipe`:
 sudo ./burnstick flash --device /dev/disk4 --wipe
 ```
 
-![burnstick CLI list, flash, and doctor output](docs/screenshots/cli-overview.png)
+![Terminal output of burnstick --version, burnstick --help, and burnstick flash --help](docs/screenshots/cli-overview.png)
 
 ### 4. Boot and run
 
@@ -116,7 +116,7 @@ Filter output to one machine by passing a hash prefix:
 ./burnstick logs --path /Volumes/BURNLOG --machine a4f9c2
 ```
 
-![burnstick logs machine-grouped PASS/FAIL and fault isolation report](docs/screenshots/logs-report.png)
+![Terminal output of burnstick logs showing machine-grouped PASS/FAIL and fault-isolation reports](docs/screenshots/logs-report.png)
 
 ## Profiles
 
