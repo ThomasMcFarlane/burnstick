@@ -1,6 +1,9 @@
 use crate::config::{BurnstickConfig, Profile};
 use crate::devices::is_device_removable;
-use crate::gpt_fat::{install_ventoy_partitions, patch_burnlog, SECTOR_SIZE};
+use crate::gpt_fat::{
+    detect_gpt_free_space, install_into_gpt_free_space, patch_burnlog, MIN_GPT_FREE_SPACE_BYTES,
+    SECTOR_SIZE,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
 use sha2::{Digest, Sha256};
@@ -11,23 +14,108 @@ use tempfile::NamedTempFile;
 
 pub const DEFAULT_RELEASE_REPO: &str = "https://github.com/ThomasMcFarlane/burnstick";
 pub const DEFAULT_IMAGE_ASSET: &str = "burnstick-x86_64.img.zst";
-pub const DEFAULT_YCRUNCHER_URL: &str =
+const DEFAULT_YCRUNCHER_URL: &str =
     "https://www.numberworld.org/y-cruncher/y-cruncher%20v0.8.5.9543-static.tar.xz";
 
 pub struct FlashOptions {
     pub device: PathBuf,
     pub image: Option<String>,
-    pub release: String,
     pub with_ycruncher: bool,
     pub ycruncher_path: Option<PathBuf>,
-    pub ycruncher_url: String,
-    pub profile: Profile,
-    pub memtest_passes: Option<u32>,
+    pub wipe: bool,
     pub allow_non_removable: bool,
     pub yes: bool,
+    pub smoke: bool,
 }
 
 pub fn run_flash(opts: FlashOptions) -> Result<()> {
+    let free_space_info = if opts.wipe {
+        None
+    } else {
+        detect_gpt_free_space(&opts.device, MIN_GPT_FREE_SPACE_BYTES)
+    };
+
+    if let Some(info) = free_space_info {
+        if info.has_existing_burnstick {
+            println!(
+                "Detected existing GPT drive on {} with {} preserved partition(s) and existing BURNBOOT/BURNLOG partitions.",
+                opts.device.display(),
+                info.preserved_partitions.len()
+            );
+            println!("Updating BURNBOOT and BURNLOG in place without wiping existing partitions (pass --wipe to overwrite the whole disk).");
+        } else {
+            println!(
+                "Detected existing GPT drive on {} with {} preserved partition(s) and {:.1} MiB of free trailing space.",
+                opts.device.display(),
+                info.preserved_partitions.len(),
+                info.trailing_free_bytes as f64 / (1024.0 * 1024.0)
+            );
+            println!("Appending BURNBOOT and BURNLOG into free GPT space without wiping existing partitions (pass --wipe to overwrite the whole disk).");
+        }
+
+        let warning_verb = if info.has_existing_burnstick {
+            "This will update existing BURNBOOT and BURNLOG partitions (preserving other partitions) on"
+        } else {
+            "This will append BURNBOOT and BURNLOG into free GPT space (preserving existing partitions) on"
+        };
+        guard_device_and_confirm(
+            &opts.device,
+            opts.allow_non_removable,
+            opts.yes,
+            warning_verb,
+        )?;
+
+        let temp_img = stage_and_patch_image(&opts)?;
+        let report = install_into_gpt_free_space(temp_img.path(), &opts.device)?;
+
+        println!(
+            "GPT free-space install complete ({}).",
+            if report.updated_in_place {
+                "updated existing BURNBOOT/BURNLOG in place"
+            } else {
+                "created new BURNBOOT and BURNLOG partitions"
+            }
+        );
+        for part in &report.preserved_partitions {
+            println!(
+                "  Preserved partition {}: '{}' (LBA {}..{}, {:.1} MiB)",
+                part.index,
+                part.name,
+                part.first_lba,
+                part.last_lba,
+                part.byte_len() as f64 / (1024.0 * 1024.0)
+            );
+        }
+        println!(
+            "  Installed partition {}: 'BURNBOOT' (LBA {}..{}, {:.1} MiB, EFI)",
+            report.burnboot.index,
+            report.burnboot.first_lba,
+            report.burnboot.last_lba,
+            report.burnboot.byte_len() as f64 / (1024.0 * 1024.0)
+        );
+        println!(
+            "  Installed partition {}: 'BURNLOG' (LBA {}..{}, {:.1} MiB)",
+            report.burnlog.index,
+            report.burnlog.first_lba,
+            report.burnlog.last_lba,
+            report.burnlog.byte_len() as f64 / (1024.0 * 1024.0)
+        );
+        println!("UEFI bootloader path on BURNBOOT: \\EFI\\burnstick\\grubx64.efi (and \\EFI\\BOOT\\BOOTX64.EFI).");
+        return Ok(());
+    }
+
+    if opts.wipe {
+        println!(
+            "Flashing whole disk {} (--wipe requested).",
+            opts.device.display()
+        );
+    } else {
+        println!(
+            "Flashing whole disk {} (no existing GPT drive with >= 520 MiB of free trailing space detected).",
+            opts.device.display()
+        );
+    }
+
     guard_device_and_confirm(
         &opts.device,
         opts.allow_non_removable,
@@ -43,58 +131,6 @@ pub fn run_flash(opts: FlashOptions) -> Result<()> {
         "Flash complete and GPT header verified on {}.",
         opts.device.display()
     );
-    Ok(())
-}
-
-pub fn run_install_ventoy(opts: FlashOptions) -> Result<()> {
-    guard_device_and_confirm(
-        &opts.device,
-        opts.allow_non_removable,
-        opts.yes,
-        "This will install BURNBOOT and BURNLOG into trailing unallocated space on",
-    )?;
-
-    let temp_img = stage_and_patch_image(&opts)?;
-
-    println!(
-        "Installing BURNBOOT and BURNLOG into Ventoy reserved space on {}...",
-        opts.device.display()
-    );
-    let report = install_ventoy_partitions(temp_img.path(), &opts.device)?;
-
-    println!(
-        "Ventoy dual-partition install complete ({}).",
-        if report.updated_in_place {
-            "updated existing BURNBOOT/BURNLOG in place"
-        } else {
-            "created new BURNBOOT and BURNLOG partitions"
-        }
-    );
-    for part in &report.preserved_partitions {
-        println!(
-            "  Preserved partition {}: '{}' (LBA {}..{}, {:.1} MiB)",
-            part.index,
-            part.name,
-            part.first_lba,
-            part.last_lba,
-            part.byte_len() as f64 / (1024.0 * 1024.0)
-        );
-    }
-    println!(
-        "  Installed partition {}: 'BURNBOOT' (LBA {}..{}, {:.1} MiB, EFI)",
-        report.burnboot.index,
-        report.burnboot.first_lba,
-        report.burnboot.last_lba,
-        report.burnboot.byte_len() as f64 / (1024.0 * 1024.0)
-    );
-    println!(
-        "  Installed partition {}: 'BURNLOG' (LBA {}..{}, {:.1} MiB)",
-        report.burnlog.index,
-        report.burnlog.first_lba,
-        report.burnlog.last_lba,
-        report.burnlog.byte_len() as f64 / (1024.0 * 1024.0)
-    );
-    println!("UEFI bootloader path on BURNBOOT: \\EFI\\burnstick\\grubx64.efi (and \\EFI\\BOOT\\BOOTX64.EFI).");
     Ok(())
 }
 
@@ -138,15 +174,17 @@ fn stage_and_patch_image(opts: &FlashOptions) -> Result<NamedTempFile> {
     temp_img.as_file_mut().flush()?;
 
     // 4. Build burnstick.conf and optional y-cruncher payload.
-    let mut cfg = BurnstickConfig::for_profile(opts.profile);
-    if let Some(passes) = opts.memtest_passes {
-        cfg.memtest_passes = passes;
-    }
+    let profile = if opts.smoke {
+        Profile::Smoke
+    } else {
+        Profile::Standard
+    };
+    let cfg = BurnstickConfig::for_profile(profile);
 
     let ycruncher_bytes = if let Some(local_path) = &opts.ycruncher_path {
         Some(load_ycruncher_from_path(local_path)?)
     } else if opts.with_ycruncher {
-        Some(download_and_extract_ycruncher(&opts.ycruncher_url)?)
+        Some(download_and_extract_ycruncher(DEFAULT_YCRUNCHER_URL)?)
     } else {
         None
     };
@@ -199,11 +237,7 @@ fn acquire_raw_image(opts: &FlashOptions, dest: &mut File) -> Result<()> {
             Ok(())
         }
         None => {
-            let base = if opts.release == "latest" {
-                format!("{DEFAULT_RELEASE_REPO}/releases/latest/download")
-            } else {
-                format!("{DEFAULT_RELEASE_REPO}/releases/download/{}", opts.release)
-            };
+            let base = format!("{DEFAULT_RELEASE_REPO}/releases/latest/download");
             let img_url = format!("{base}/{DEFAULT_IMAGE_ASSET}");
             let sums_url = format!("{base}/SHA256SUMS.txt");
 

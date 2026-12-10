@@ -7,6 +7,8 @@ use std::path::Path;
 
 pub const SECTOR_SIZE: u64 = 512;
 pub const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
+/// Minimum trailing unallocated GPT space (520 MiB) required for auto-appending BURNBOOT + BURNLOG.
+pub const MIN_GPT_FREE_SPACE_BYTES: u64 = 520 * 1024 * 1024;
 
 /// EFI System Partition type GUID: C12A7328-F81F-11D2-BA4B-00A0C93EC93B (mixed-endian).
 pub const EFI_SYSTEM_PART_GUID: [u8; 16] = [
@@ -205,9 +207,91 @@ fn align_up(value: u64, align: u64) -> u64 {
     }
 }
 
-/// Summary returned after installing `BURNBOOT` and `BURNLOG` into Ventoy reserved space.
+/// Details about an existing GPT disk eligible for non-destructive trailing-space installation.
 #[derive(Debug, Clone)]
-pub struct VentoyInstallReport {
+pub struct GptFreeSpaceInfo {
+    pub preserved_partitions: Vec<GptPartition>,
+    pub trailing_free_bytes: u64,
+    pub has_existing_burnstick: bool,
+}
+
+/// Inspect `target_dev` to check if it is an existing GPT disk with non-burnstick partitions and
+/// either an existing `BURNBOOT` + `BURNLOG` pair or at least `min_free_bytes` of trailing
+/// unallocated space (plus 2 free GPT partition slots).
+pub fn detect_gpt_free_space(target_dev: &Path, min_free_bytes: u64) -> Option<GptFreeSpaceInfo> {
+    let mut file = File::open(target_dev).ok()?;
+    let gpt = GptTable::read_from(&mut file).ok()?;
+    if !gpt.header_crc_valid || !gpt.entries_crc_valid {
+        return None;
+    }
+
+    let preserved_partitions: Vec<GptPartition> = gpt
+        .partitions
+        .iter()
+        .filter(|p| {
+            !p.name.eq_ignore_ascii_case("BURNBOOT") && !p.name.eq_ignore_ascii_case("BURNLOG")
+        })
+        .cloned()
+        .collect();
+
+    if preserved_partitions.is_empty() {
+        return None;
+    }
+
+    let has_boot = gpt.find_by_name("BURNBOOT").is_some();
+    let has_log = gpt.find_by_name("BURNLOG").is_some();
+    match (has_boot, has_log) {
+        (true, true) => {
+            return Some(GptFreeSpaceInfo {
+                preserved_partitions,
+                trailing_free_bytes: 0,
+                has_existing_burnstick: true,
+            });
+        }
+        (true, false) | (false, true) => return None,
+        (false, false) => {}
+    }
+
+    let entry_size = gpt.part_entry_size;
+    let mut free_slots = 0usize;
+    for idx in 0..gpt.num_part_entries {
+        let e = &gpt.raw_entries[idx * entry_size..(idx + 1) * entry_size];
+        if e[0..16].iter().all(|&b| b == 0) {
+            free_slots += 1;
+            if free_slots >= 2 {
+                break;
+            }
+        }
+    }
+    if free_slots < 2 {
+        return None;
+    }
+
+    let highest_end = gpt
+        .partitions
+        .iter()
+        .map(|p| p.last_lba)
+        .max()
+        .unwrap_or(gpt.first_usable_lba.saturating_sub(1));
+    let start_lba = align_up(highest_end + 1, 2048).max(gpt.first_usable_lba);
+    if start_lba > gpt.last_usable_lba {
+        return None;
+    }
+    let trailing_free_bytes = (gpt.last_usable_lba - start_lba + 1) * SECTOR_SIZE;
+    if trailing_free_bytes < min_free_bytes {
+        return None;
+    }
+
+    Some(GptFreeSpaceInfo {
+        preserved_partitions,
+        trailing_free_bytes,
+        has_existing_burnstick: false,
+    })
+}
+
+/// Summary returned after installing `BURNBOOT` and `BURNLOG` into trailing GPT free space.
+#[derive(Debug, Clone)]
+pub struct GptFreeSpaceInstallReport {
     pub preserved_partitions: Vec<GptPartition>,
     pub burnboot: GptPartition,
     pub burnlog: GptPartition,
@@ -215,12 +299,12 @@ pub struct VentoyInstallReport {
 }
 
 /// Install `BURNBOOT` and `BURNLOG` from a staged burnstick image into the trailing unallocated
-/// space of an existing GPT disk (for example a Ventoy drive created with `Ventoy2Disk -r 600`).
+/// space of an existing GPT disk (for example a Ventoy or macOS-partitioned USB drive).
 /// Existing partitions are never modified.
-pub fn install_ventoy_partitions(
+pub fn install_into_gpt_free_space(
     source_img: &Path,
     target_dev: &Path,
-) -> Result<VentoyInstallReport> {
+) -> Result<GptFreeSpaceInstallReport> {
     let mut src =
         File::open(source_img).with_context(|| format!("open source {}", source_img.display()))?;
     let src_gpt = GptTable::read_from(&mut src).context("parse source burnstick GPT")?;
@@ -241,9 +325,8 @@ pub fn install_ventoy_partitions(
         .write(true)
         .open(target_dev)
         .with_context(|| format!("open target device {}", target_dev.display()))?;
-    let dst_gpt = GptTable::read_from(&mut dst).context(
-        "target device does not have a valid GPT partition table (Ventoy must use GPT mode)",
-    )?;
+    let dst_gpt = GptTable::read_from(&mut dst)
+        .context("target device does not have a valid GPT partition table")?;
     if !dst_gpt.header_crc_valid || !dst_gpt.entries_crc_valid {
         bail!("target device GPT CRC validation failed; refusing to modify disk");
     }
@@ -318,7 +401,7 @@ pub fn install_ventoy_partitions(
                     .saturating_sub(boot_first_lba.saturating_sub(1));
                 let req_sectors = log_last_lba - boot_first_lba + 1;
                 bail!(
-                    "not enough trailing unallocated space on {}: available {:.1} MiB, required {:.1} MiB. Re-create Ventoy with reserved space (for example: Ventoy2Disk -g -r 600).",
+                    "not enough trailing unallocated space on {}: available {:.1} MiB, required {:.1} MiB. Shrink an existing partition or pass --wipe to overwrite the entire disk.",
                     target_dev.display(),
                     (avail_sectors * SECTOR_SIZE) as f64 / (1024.0 * 1024.0),
                     (req_sectors * SECTOR_SIZE) as f64 / (1024.0 * 1024.0),
@@ -424,13 +507,13 @@ pub fn install_ventoy_partitions(
     // Read back and validate both primary and backup GPT headers.
     let verified = GptTable::read_from(&mut dst).context("verify primary GPT after install")?;
     if !verified.header_crc_valid || !verified.entries_crc_valid {
-        bail!("primary GPT CRC verification failed after Ventoy install");
+        bail!("primary GPT CRC verification failed after GPT free-space install");
     }
     if verified.backup_lba > entries_sectors {
         let verified_backup = GptTable::read_at_lba(&mut dst, verified.backup_lba)
             .context("verify backup GPT after install")?;
         if !verified_backup.header_crc_valid || !verified_backup.entries_crc_valid {
-            bail!("backup GPT CRC verification failed after Ventoy install");
+            bail!("backup GPT CRC verification failed after GPT free-space install");
         }
     }
 
@@ -443,7 +526,7 @@ pub fn install_ventoy_partitions(
         .ok_or_else(|| anyhow!("BURNLOG missing after install"))?
         .clone();
 
-    Ok(VentoyInstallReport {
+    Ok(GptFreeSpaceInstallReport {
         preserved_partitions,
         burnboot,
         burnlog,
@@ -883,26 +966,35 @@ mod tests {
     }
 
     #[test]
-    fn ventoy_install_preserves_existing_partitions_and_updates_in_place() {
+    fn gpt_free_space_install_preserves_existing_partitions_and_updates_in_place() {
         let dir = tempdir().unwrap();
         let src_img = dir.path().join("burnstick.img");
-        let ventoy_img = dir.path().join("ventoy.img");
+        let gpt_img = dir.path().join("gpt-existing.img");
 
         test_helpers::create_synthetic_image(&src_img).unwrap();
         let cfg = BurnstickConfig::for_profile(Profile::Quick);
         patch_burnlog(&src_img, &cfg.to_conf_string(), None, None).unwrap();
 
         let (ventoy_sentinel, vtoyefi_sentinel) =
-            create_synthetic_ventoy_disk(&ventoy_img, 48).unwrap();
+            create_synthetic_ventoy_disk(&gpt_img, 48).unwrap();
 
-        let report = install_ventoy_partitions(&src_img, &ventoy_img).unwrap();
+        // Detection works with a matching threshold and rejects a threshold larger than free space.
+        let detected = detect_gpt_free_space(&gpt_img, 40 * 1024 * 1024).unwrap();
+        assert_eq!(detected.preserved_partitions.len(), 2);
+        assert!(!detected.has_existing_burnstick);
+        assert!(detect_gpt_free_space(&gpt_img, MIN_GPT_FREE_SPACE_BYTES).is_none());
+
+        // Dedicated burnstick-only image has no other partitions to preserve.
+        assert!(detect_gpt_free_space(&src_img, 1024).is_none());
+
+        let report = install_into_gpt_free_space(&src_img, &gpt_img).unwrap();
         assert!(!report.updated_in_place);
         assert_eq!(report.preserved_partitions.len(), 2);
         assert!(report.burnboot.is_efi_system());
         assert!(!report.burnlog.is_efi_system());
 
         // Verify Ventoy and VTOYEFI data remain byte-for-byte intact.
-        let mut vf = File::open(&ventoy_img).unwrap();
+        let mut vf = File::open(&gpt_img).unwrap();
         let gpt = GptTable::read_from(&mut vf).unwrap();
         assert!(gpt.header_crc_valid);
         assert!(gpt.entries_crc_valid);
@@ -920,27 +1012,32 @@ mod tests {
         vf.read_exact(&mut buf).unwrap();
         assert_eq!(buf, vtoyefi_sentinel);
 
-        // Verify BURNLOG on the Ventoy image is readable with our patched config.
-        let (read_conf, _) = inspect_burnlog(&ventoy_img).unwrap();
+        // Verify BURNLOG on the target image is readable with our patched config.
+        let (read_conf, _) = inspect_burnlog(&gpt_img).unwrap();
         assert_eq!(read_conf.as_deref(), Some(cfg.to_conf_string().as_str()));
 
-        // Re-running install_ventoy_partitions updates in place cleanly.
-        let report2 = install_ventoy_partitions(&src_img, &ventoy_img).unwrap();
+        // Detection now reports an existing burnstick install ready for in-place update.
+        let detected_update = detect_gpt_free_space(&gpt_img, MIN_GPT_FREE_SPACE_BYTES).unwrap();
+        assert!(detected_update.has_existing_burnstick);
+        assert_eq!(detected_update.preserved_partitions.len(), 2);
+
+        // Re-running install_into_gpt_free_space updates in place cleanly.
+        let report2 = install_into_gpt_free_space(&src_img, &gpt_img).unwrap();
         assert!(report2.updated_in_place);
         assert_eq!(report2.burnboot.first_lba, report.burnboot.first_lba);
         assert_eq!(report2.burnlog.first_lba, report.burnlog.first_lba);
     }
 
     #[test]
-    fn ventoy_install_rejects_insufficient_trailing_space() {
+    fn gpt_free_space_install_rejects_insufficient_trailing_space() {
         let dir = tempdir().unwrap();
         let src_img = dir.path().join("burnstick.img");
-        let ventoy_img = dir.path().join("ventoy-small.img");
+        let gpt_img = dir.path().join("gpt-small.img");
 
         test_helpers::create_synthetic_image(&src_img).unwrap();
-        create_synthetic_ventoy_disk(&ventoy_img, 4).unwrap();
+        create_synthetic_ventoy_disk(&gpt_img, 4).unwrap();
 
-        let err = install_ventoy_partitions(&src_img, &ventoy_img).unwrap_err();
+        let err = install_into_gpt_free_space(&src_img, &gpt_img).unwrap_err();
         assert!(
             err.to_string()
                 .contains("not enough trailing unallocated space"),

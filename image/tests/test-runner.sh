@@ -157,4 +157,51 @@ PY
     grep -q '"status": "FAIL"' "${RUN_FAIL}/summary.json"
 fi
 
+# 7. Test boot-time profile selector (Quick, Standard default, Thorough, Custom) and grub-override.cfg
+BURNSTICK_MENU_TIMEOUT=1 select_boot_profile <<< "1" >/dev/null
+test "$PROFILE" = "quick"
+test "$MEMTEST_PASSES" -eq 1
+test "$STRESSAPPTEST_SECS" -eq 60
+test "$PER_CORE_SECS" -eq 15
+
+BURNSTICK_MENU_TIMEOUT=1 select_boot_profile <<< "" >/dev/null
+test "$PROFILE" = "standard"
+test "$MEMTEST_PASSES" -eq 4
+test "$STRESSAPPTEST_SECS" -eq 1800
+test "$CPU_STRESS_SECS" -eq 1200
+test "$PER_CORE_SECS" -eq 60
+
+BURNSTICK_MENU_TIMEOUT=1 select_boot_profile <<< "3" >/dev/null
+test "$PROFILE" = "thorough"
+test "$MEMTEST_PASSES" -eq 8
+test "$STRESSAPPTEST_SECS" -eq 7200
+test "$CPU_STRESS_SECS" -eq 3600
+test "$PER_CORE_SECS" -eq 180
+
+# Custom editor: start from Standard defaults, reject invalid non-integer input, keep defaults on Enter,
+# and override selected fields.
+apply_profile_override "standard"
+BURNSTICK_MENU_TIMEOUT=1 select_boot_profile <<'EOF' >/dev/null
+4
+notanumber
+0
+120
+
+300
+0
+25
+EOF
+test "$PROFILE" = "custom"
+test "$MEMTEST_PASSES" -eq 0
+test "$STRESSAPPTEST_SECS" -eq 120
+test "$YCRUNCHER_SECS" -eq 1800
+test "$STRESS_NG_MEM_SECS" -eq 300
+test "$CPU_STRESS_SECS" -eq 0
+test "$PER_CORE_SECS" -eq 25
+test "$AUTO_REBOOT_AFTER_MEMTEST" -eq 1
+
+write_grub_override_cfg "${TMP_DIR}/grub-override.cfg"
+grep -q '^set MEMTEST_PASSES=0$' "${TMP_DIR}/grub-override.cfg"
+grep -q '^set AUTO_REBOOT_AFTER_MEMTEST=1$' "${TMP_DIR}/grub-override.cfg"
+
 echo "PASS: burnstick-runner unit tests succeeded."

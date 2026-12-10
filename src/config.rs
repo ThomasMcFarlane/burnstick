@@ -1,9 +1,8 @@
 use anyhow::{bail, Context, Result};
-use clap::ValueEnum;
 use std::fmt;
 
 /// Burn-in duration profile written to `burnstick.conf`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
     /// Short verification run (~5 minutes total).
     Quick,
