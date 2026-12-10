@@ -7,6 +7,13 @@ set -uo pipefail
 
 BURNLOG_MNT="${BURNLOG_MNT:-/mnt/burnlog}"
 BURNBOOT_MNT="${BURNBOOT_MNT:-/mnt/burnboot}"
+EFIVARS_DIR="${EFIVARS_DIR:-/sys/firmware/efi/efivars}"
+DMI_DIR="${DMI_DIR:-/sys/class/dmi/id}"
+
+EFI_GLOBAL_GUID="8be4df61-93ca-11d2-aa0d-00e098032b8c"
+BURNSTICK_EFI_GUID="b7e3c914-5a2d-4f88-9c12-6e4b8a7d3f01"
+MEMTEST_RESULT_VAR_NAME="BurnstickMemtestResult-${BURNSTICK_EFI_GUID}"
+
 CURRENT_STAGE="init"
 WATCHER_PIDS=()
 
@@ -20,6 +27,20 @@ CPU_STRESS_SECS=1200
 PER_CORE_SECS=60
 AUTO_REBOOT_AFTER_MEMTEST=1
 POWEROFF_ON_COMPLETE=0
+
+MACHINE_HASH=""
+HW_PRODUCT_UUID=""
+HW_PRODUCT_NAME=""
+HW_BOARD_VENDOR=""
+HW_BOARD_NAME=""
+HW_BOARD_SERIAL=""
+HW_BIOS_VERSION=""
+HW_CPU_MODEL=""
+HW_CPU_CORES=1
+HW_RAM_TOTAL_MB=0
+HW_DIMM_COUNT=0
+HW_DIMM_SERIALS=()
+HW_PCI_GPUS=()
 
 STAGE_JSON_ITEMS=()
 FAILED_CORES=()
@@ -40,7 +61,21 @@ json_escape() {
     s="${s//\"/\\\"}"
     s="${s//$'\n'/ }"
     s="${s//$'\r'/ }"
+    s="${s//$'\t'/ }"
     printf '%s' "$s"
+}
+
+json_string_array() {
+    local out=""
+    local item esc
+    for item in "$@"; do
+        esc="$(json_escape "$item")"
+        if [ -n "$out" ]; then
+            out="${out},"
+        fi
+        out="${out}\"${esc}\""
+    done
+    printf '[%s]' "$out"
 }
 
 load_burnstick_conf() {
@@ -80,6 +115,7 @@ apply_profile_override() {
             ;;
         smoke)
             PROFILE="smoke"
+            MEMTEST_PASSES=0
             STRESSAPPTEST_SECS=5
             YCRUNCHER_SECS=5
             STRESS_NG_MEM_SECS=5
@@ -96,6 +132,290 @@ apply_profile_override() {
             PER_CORE_SECS=180
             ;;
     esac
+}
+
+read_dmi_field() {
+    local field="$1"
+    local path="${DMI_DIR}/${field}"
+    if [ -r "$path" ]; then
+        tr -d '\0\r\n' < "$path" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+    fi
+}
+
+collect_hardware_fingerprint() {
+    HW_PRODUCT_UUID="$(read_dmi_field product_uuid)"
+    HW_PRODUCT_NAME="$(read_dmi_field product_name)"
+    HW_BOARD_VENDOR="$(read_dmi_field board_vendor)"
+    HW_BOARD_NAME="$(read_dmi_field board_name)"
+    HW_BOARD_SERIAL="$(read_dmi_field board_serial)"
+    HW_BIOS_VERSION="$(read_dmi_field bios_version)"
+
+    if [ -r /proc/cpuinfo ]; then
+        HW_CPU_MODEL="$(awk -F: '/^model name/ {sub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo 2>/dev/null || true)"
+    fi
+    if [ -z "$HW_CPU_MODEL" ]; then
+        HW_CPU_MODEL="$(uname -m 2>/dev/null || echo unknown-cpu)"
+    fi
+    HW_CPU_CORES="$(nproc 2>/dev/null || echo 1)"
+
+    local mem_kb
+    mem_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)"
+    if [[ "$mem_kb" =~ ^[0-9]+$ ]] && [ "$mem_kb" -gt 0 ]; then
+        HW_RAM_TOTAL_MB=$((mem_kb / 1024))
+    else
+        HW_RAM_TOTAL_MB=0
+    fi
+
+    HW_DIMM_COUNT=0
+    HW_DIMM_SERIALS=()
+    if [ -z "${BURNSTICK_SKIP_HOST_PROBES:-}" ] && command -v dmidecode >/dev/null 2>&1; then
+        local dmi_mem
+        dmi_mem="$(dmidecode -t memory 2>/dev/null || true)"
+        if [ -n "$dmi_mem" ]; then
+            local dimm_lines line
+            dimm_lines="$(printf '%s\n' "$dmi_mem" | awk '
+                BEGIN { in_dev=0; has_size=0; serial=""; }
+                /^Memory Device$/ { in_dev=1; has_size=0; serial=""; next; }
+                /^[[:space:]]*$/ {
+                    if (in_dev && has_size) {
+                        print serial;
+                    }
+                    in_dev=0; has_size=0; serial=""; next;
+                }
+                in_dev && /^[[:space:]]*Size:/ {
+                    if ($0 !~ /No Module Installed/ && $0 !~ /Unknown/ && $0 !~ /: 0 /) {
+                        has_size=1;
+                    }
+                }
+                in_dev && /^[[:space:]]*Serial Number:/ {
+                    sub(/^[[:space:]]*Serial Number:[[:space:]]*/, "", $0);
+                    serial=$0;
+                }
+                END {
+                    if (in_dev && has_size) {
+                        print serial;
+                    }
+                }
+            ')"
+            while IFS= read -r line; do
+                if [ -z "$line" ] && [ "$HW_DIMM_COUNT" -eq 0 ] && [ -z "$dimm_lines" ]; then
+                    continue
+                fi
+                HW_DIMM_COUNT=$((HW_DIMM_COUNT + 1))
+                case "$line" in
+                    ""|"Not Specified"|"None"|"Unknown"|"NO DIMM"|"00000000") ;;
+                    *) HW_DIMM_SERIALS+=("$line") ;;
+                esac
+            done <<< "$dimm_lines"
+        fi
+    fi
+
+    HW_PCI_GPUS=()
+    if [ -z "${BURNSTICK_SKIP_HOST_PROBES:-}" ] && command -v lspci >/dev/null 2>&1; then
+        local gpu_line
+        while IFS= read -r gpu_line; do
+            if [ -n "$gpu_line" ]; then
+                HW_PCI_GPUS+=("$gpu_line")
+            fi
+        done < <(lspci -nn 2>/dev/null | grep -E 'VGA compatible controller|3D controller|Display controller' | sed 's/^[0-9a-fA-F:.]* //' | sort || true)
+    fi
+
+    local sorted_dimms=""
+    if [ "${#HW_DIMM_SERIALS[@]}" -gt 0 ]; then
+        sorted_dimms="$(printf '%s\n' "${HW_DIMM_SERIALS[@]}" | sort | paste -sd, -)"
+    fi
+    local sorted_gpus=""
+    if [ "${#HW_PCI_GPUS[@]}" -gt 0 ]; then
+        sorted_gpus="$(printf '%s\n' "${HW_PCI_GPUS[@]}" | sort | paste -sd, -)"
+    fi
+
+    local canonical
+    canonical=$(printf 'product_uuid=%s\nboard_serial=%s\nboard_name=%s\ncpu_model=%s\ndimm_count=%s\ndimm_serials=%s\npci_gpus=%s\n' \
+        "$HW_PRODUCT_UUID" \
+        "$HW_BOARD_SERIAL" \
+        "$HW_BOARD_NAME" \
+        "$HW_CPU_MODEL" \
+        "$HW_DIMM_COUNT" \
+        "$sorted_dimms" \
+        "$sorted_gpus")
+
+    if command -v sha256sum >/dev/null 2>&1; then
+        MACHINE_HASH="$(printf '%s' "$canonical" | sha256sum | awk '{print substr($1, 1, 12)}')"
+    else
+        MACHINE_HASH="000000000000"
+    fi
+}
+
+write_machine_json() {
+    local machine_dir="$1"
+    mkdir -p "$machine_dir"
+    local now_ts first_seen
+    now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    first_seen="$now_ts"
+    if [ -f "${machine_dir}/machine.json" ]; then
+        local existing_first
+        existing_first="$(sed -n 's/.*"first_seen":[[:space:]]*"\([^"]*\)".*/\1/p' "${machine_dir}/machine.json" | head -n 1 || true)"
+        if [ -n "$existing_first" ]; then
+            first_seen="$existing_first"
+        fi
+    fi
+
+    local dimms_json gpus_json
+    if [ "${#HW_DIMM_SERIALS[@]}" -gt 0 ]; then
+        dimms_json="$(json_string_array "${HW_DIMM_SERIALS[@]}")"
+    else
+        dimms_json="[]"
+    fi
+    if [ "${#HW_PCI_GPUS[@]}" -gt 0 ]; then
+        gpus_json="$(json_string_array "${HW_PCI_GPUS[@]}")"
+    else
+        gpus_json="[]"
+    fi
+
+    cat > "${machine_dir}/machine.json" <<EOF
+{
+  "machine_hash": "$(json_escape "$MACHINE_HASH")",
+  "product_uuid": "$(json_escape "$HW_PRODUCT_UUID")",
+  "product_name": "$(json_escape "$HW_PRODUCT_NAME")",
+  "board_vendor": "$(json_escape "$HW_BOARD_VENDOR")",
+  "board_name": "$(json_escape "$HW_BOARD_NAME")",
+  "board_serial": "$(json_escape "$HW_BOARD_SERIAL")",
+  "bios_version": "$(json_escape "$HW_BIOS_VERSION")",
+  "cpu_model": "$(json_escape "$HW_CPU_MODEL")",
+  "cpu_cores": ${HW_CPU_CORES},
+  "ram_total_mb": ${HW_RAM_TOTAL_MB},
+  "dimm_count": ${HW_DIMM_COUNT},
+  "dimm_serials": ${dimms_json},
+  "pci_gpus": ${gpus_json},
+  "first_seen": "${first_seen}",
+  "last_seen": "${now_ts}"
+}
+EOF
+}
+
+set_uefi_bootnext_to_current() {
+    local cur_var="${EFIVARS_DIR}/BootCurrent-${EFI_GLOBAL_GUID}"
+    local next_var="${EFIVARS_DIR}/BootNext-${EFI_GLOBAL_GUID}"
+
+    if [ ! -r "$cur_var" ]; then
+        log_msg "UEFI BootCurrent not available at ${cur_var}; skipping BootNext self-pin."
+        return 1
+    fi
+
+    local cur_size
+    cur_size="$(wc -c < "$cur_var" 2>/dev/null || echo 0)"
+    if [ "$cur_size" -lt 6 ]; then
+        log_msg "UEFI BootCurrent too small (${cur_size} bytes); skipping BootNext self-pin."
+        return 1
+    fi
+
+    local boot_num_hex
+    boot_num_hex="$(od -An -j 4 -N 2 -tx2 "$cur_var" 2>/dev/null | tr -d '[:space:]')"
+    if [ -z "$boot_num_hex" ]; then
+        log_msg "Failed to read 2-byte BootCurrent value; skipping BootNext self-pin."
+        return 1
+    fi
+
+    local tmp_payload="/tmp/burnstick-bootnext.bin"
+    # 4-byte UEFI attributes: NV | BS | RT = 0x00000007 (LE), followed by 2-byte BootCurrent (LE).
+    {
+        printf '\x07\x00\x00\x00'
+        dd if="$cur_var" bs=1 skip=4 count=2 status=none 2>/dev/null
+    } > "$tmp_payload"
+
+    if [ -f "$next_var" ] && command -v chattr >/dev/null 2>&1; then
+        chattr -i "$next_var" 2>/dev/null || true
+    fi
+
+    # efivarfs requires attributes + payload in a single write(2) syscall.
+    if dd if="$tmp_payload" of="$next_var" bs=6 count=1 status=none 2>/dev/null; then
+        rm -f "$tmp_payload"
+        log_msg "UEFI BootNext pinned to BootCurrent (0x${boot_num_hex})."
+        return 0
+    else
+        rm -f "$tmp_payload"
+        log_msg "WARNING: Could not write UEFI BootNext at ${next_var}; falling back to firmware boot order."
+        return 1
+    fi
+}
+
+parse_memtest_nvram_var() {
+    local var_path="${EFIVARS_DIR}/${MEMTEST_RESULT_VAR_NAME}"
+    local out_json="$1"
+
+    if [ ! -r "$var_path" ]; then
+        return 1
+    fi
+
+    local fsize
+    fsize="$(wc -c < "$var_path" 2>/dev/null || echo 0)"
+    # 4-byte efivarfs attributes + 48-byte burnstick_memtest_result_t = 52 bytes
+    if [ "$fsize" -lt 52 ]; then
+        log_msg "WARNING: ${MEMTEST_RESULT_VAR_NAME} too small (${fsize} bytes)."
+        return 1
+    fi
+
+    local magic version passes errors elapsed first_hex last_hex
+    magic="$(od -An -j 4 -N 4 -tx4 "$var_path" 2>/dev/null | tr -d '[:space:]')"
+    if [ "$magic" != "42534d54" ]; then
+        log_msg "WARNING: ${MEMTEST_RESULT_VAR_NAME} invalid magic: 0x${magic}."
+        return 1
+    fi
+    version="$(od -An -j 8 -N 4 -tu4 "$var_path" 2>/dev/null | tr -d '[:space:]')"
+    if [ "$version" != "1" ]; then
+        log_msg "WARNING: ${MEMTEST_RESULT_VAR_NAME} unsupported version: ${version}."
+        return 1
+    fi
+    passes="$(od -An -j 12 -N 4 -tu4 "$var_path" 2>/dev/null | tr -d '[:space:]')"
+    errors="$(od -An -j 20 -N 8 -tu8 "$var_path" 2>/dev/null | tr -d '[:space:]')"
+    elapsed="$(od -An -j 28 -N 8 -tu8 "$var_path" 2>/dev/null | tr -d '[:space:]')"
+    first_hex="$(od -An -j 36 -N 8 -tx8 "$var_path" 2>/dev/null | tr -d '[:space:]' | sed 's/^0*//')"
+    last_hex="$(od -An -j 44 -N 8 -tx8 "$var_path" 2>/dev/null | tr -d '[:space:]' | sed 's/^0*//')"
+    first_hex="${first_hex:-0}"
+    last_hex="${last_hex:-0}"
+
+    local mt_status="PASS"
+    if [ "${errors:-0}" -gt 0 ] || [ "${passes:-0}" -eq 0 ]; then
+        mt_status="FAIL"
+    fi
+
+    cat > "$out_json" <<EOF
+{
+  "status": "${mt_status}",
+  "passes_completed": ${passes:-0},
+  "error_count": ${errors:-0},
+  "elapsed_secs": ${elapsed:-0},
+  "first_err_addr": "0x${first_hex}",
+  "last_err_addr": "0x${last_hex}",
+  "source": "uefi_nvram",
+  "detail": ""
+}
+EOF
+    return 0
+}
+
+clear_memtest_nvram_var() {
+    local var_path="${EFIVARS_DIR}/${MEMTEST_RESULT_VAR_NAME}"
+    if [ -e "$var_path" ]; then
+        if command -v chattr >/dev/null 2>&1; then
+            chattr -i "$var_path" 2>/dev/null || true
+        fi
+        rm -f "$var_path" 2>/dev/null || true
+    fi
+}
+
+write_grubenv_next_boot() {
+    local env_file="$1"
+    local target="$2"
+    local header="# GRUB Environment Block\nnext_boot=${target}\n"
+    printf '%b' "$header" > "$env_file"
+    local sz
+    sz="$(wc -c < "$env_file")"
+    if [ "$sz" -lt 1024 ]; then
+        local pad=$((1024 - sz))
+        dd if=/dev/zero bs=1 count="$pad" 2>/dev/null | tr '\0' '#' >> "$env_file"
+    fi
+    sync
 }
 
 record_stage() {
@@ -171,6 +491,7 @@ write_summary_files() {
     local mce_err="$7"
     local hw_err="$8"
     local fault_domain="$9"
+    local memtest_json_snippet="${10:-}"
 
     local stages_json=""
     local item
@@ -190,9 +511,20 @@ write_summary_files() {
         cores_json="${cores_json}${c}"
     done
 
+    local machine_line=""
+    if [ -n "$MACHINE_HASH" ]; then
+        machine_line="  \"machine_hash\": \"$(json_escape "$MACHINE_HASH")\","
+    fi
+    local memtest_field=""
+    if [ -n "$memtest_json_snippet" ]; then
+        memtest_field=",
+  \"memtest86plus\": ${memtest_json_snippet}"
+    fi
+
     cat > "${out_dir}/summary.json" <<EOF
 {
   "run_id": "${run_id}",
+${machine_line}
   "status": "${status}",
   "profile": "${PROFILE}",
   "after_memtest": ${after_memtest_bool},
@@ -201,7 +533,7 @@ write_summary_files() {
   "edac_ce_count": ${edac_ce},
   "edac_ue_count": ${edac_ue},
   "mce_errors": ${mce_err},
-  "kernel_hw_errors": ${hw_err}
+  "kernel_hw_errors": ${hw_err}${memtest_field}
 }
 EOF
 
@@ -209,6 +541,7 @@ EOF
 ============================================================
 BURNSTICK HARDWARE BURN-IN REPORT
 ============================================================
+Machine Hash:    ${MACHINE_HASH:-unknown}
 Run ID:          ${run_id}
 Profile:         ${PROFILE}
 MemTest86+ Cfg:  passes=${MEMTEST_PASSES}, auto_reboot=${AUTO_REBOOT_AFTER_MEMTEST}
@@ -221,6 +554,81 @@ Kernel HW Errs:  ${hw_err}
 Failed Cores:    ${cores_json:-none}
 ============================================================
 EOF
+}
+
+merge_memtest_into_run() {
+    local run_dir="$1"
+    local mt_json_file="$2"
+
+    local mt_status mt_passes mt_errors mt_elapsed mt_source
+    mt_status="$(sed -n 's/.*"status":[[:space:]]*"\([^"]*\)".*/\1/p' "$mt_json_file" | head -n 1)"
+    mt_passes="$(sed -n 's/.*"passes_completed":[[:space:]]*\([0-9]*\).*/\1/p' "$mt_json_file" | head -n 1)"
+    mt_errors="$(sed -n 's/.*"error_count":[[:space:]]*\([0-9]*\).*/\1/p' "$mt_json_file" | head -n 1)"
+    mt_elapsed="$(sed -n 's/.*"elapsed_secs":[[:space:]]*\([0-9]*\).*/\1/p' "$mt_json_file" | head -n 1)"
+    mt_source="$(sed -n 's/.*"source":[[:space:]]*"\([^"]*\)".*/\1/p' "$mt_json_file" | head -n 1)"
+
+    local linux_status="PASS"
+    if [ -f "${run_dir}/summary.json" ]; then
+        linux_status="$(sed -n 's/.*"status":[[:space:]]*"\([^"]*\)".*/\1/p' "${run_dir}/summary.json" | head -n 1)"
+    fi
+
+    local combined_status="PASS"
+    if [ "$linux_status" != "PASS" ] || [ "$mt_status" != "PASS" ] || [ "${mt_errors:-0}" -gt 0 ]; then
+        combined_status="FAIL"
+    fi
+
+    local mt_compact
+    mt_compact="$(tr -d '\n' < "$mt_json_file" | sed 's/[[:space:]]\+/ /g')"
+
+    if [ -f "${run_dir}/summary.json" ]; then
+        # Update status, after_memtest, and attach memtest86plus object cleanly.
+        local tmp_summary="${run_dir}/summary.json.tmp"
+        awk -v st="$combined_status" -v mt="$mt_compact" '
+            { lines[NR] = $0 }
+            END {
+                for (i = 1; i <= NR; i++) {
+                    line = lines[i]
+                    if (line ~ /"status":/) {
+                        sub(/"status":[[:space:]]*"[^"]*"/, "\"status\": \"" st "\"", line)
+                    }
+                    if (line ~ /"after_memtest":/) {
+                        sub(/"after_memtest":[[:space:]]*(true|false)/, "\"after_memtest\": true", line)
+                    }
+                    if (i == NR && line ~ /^[[:space:]]*}[[:space:]]*$/) {
+                        # Insert memtest86plus field before closing brace.
+                        print "  ,\"memtest86plus\": " mt
+                        print "}"
+                    } else {
+                        print line
+                    }
+                }
+            }
+        ' "${run_dir}/summary.json" > "$tmp_summary"
+        mv "$tmp_summary" "${run_dir}/summary.json"
+    else
+        local run_id
+        run_id="$(basename "$run_dir")"
+        STAGE_JSON_ITEMS=()
+        FAILED_CORES=()
+        local fault="NONE (Hardware Healthy)"
+        if [ "$combined_status" != "PASS" ]; then
+            fault="RAM DIMM / Memory Stick"
+        fi
+        write_summary_files "$run_dir" "$run_id" "$combined_status" "true" 0 0 0 0 "$fault" "$mt_compact"
+    fi
+
+    {
+        echo ""
+        echo "=== MEMTEST86+ RESULT ==="
+        echo "MemTest86+ Status: ${mt_status}"
+        echo "Passes Completed:  ${mt_passes:-0}"
+        echo "Errors:            ${mt_errors:-0}"
+        echo "Elapsed:           ${mt_elapsed:-0}s"
+        echo "Source:            ${mt_source:-unknown}"
+        echo "Combined Verdict:  ${combined_status}"
+    } >> "${run_dir}/REPORT.txt"
+
+    echo "$combined_status"
 }
 
 mount_burnlog() {
@@ -236,38 +644,12 @@ mount_burnlog() {
     fi
 }
 
-reset_grub_saved_entry() {
-    mkdir -p "$BURNBOOT_MNT"
-    local dev
-    dev="$(blkid -L BURNBOOT 2>/dev/null || true)"
-    if [ -z "$dev" ]; then
-        return 0
-    fi
-    if mount -t vfat -o sync "$dev" "$BURNBOOT_MNT" 2>/dev/null; then
-        local env_file="${BURNBOOT_MNT}/EFI/BOOT/grubenv"
-        if [ -f "$env_file" ]; then
-            if command -v grub-editenv >/dev/null 2>&1; then
-                grub-editenv "$env_file" set saved_entry=auto after_memtest=0 2>/dev/null || true
-            else
-                # Write a valid 1024-byte GRUB environment block directly.
-                local header="# GRUB Environment Block\nsaved_entry=auto\nafter_memtest=0\n"
-                printf '%b' "$header" > "$env_file"
-                local sz
-                sz="$(wc -c < "$env_file")"
-                if [ "$sz" -lt 1024 ]; then
-                    local pad=$((1024 - sz))
-                    dd if=/dev/zero bs=1 count="$pad" 2>/dev/null | tr '\0' '#' >> "$env_file"
-                fi
-            fi
-            sync
-        fi
-        umount "$BURNBOOT_MNT" 2>/dev/null || true
-    fi
-}
-
 capture_hardware_info() {
     local hw_file="${RUN_DIR}/hardware.txt"
     {
+        echo "=== MACHINE HASH ==="
+        echo "${MACHINE_HASH}"
+        echo ""
         echo "=== UNAME ==="
         uname -a 2>&1 || true
         echo ""
@@ -392,6 +774,7 @@ compute_target_ram_mb() {
 print_banner() {
     local status="$1"
     local fault_domain="$2"
+    local log_rel="$3"
     local colour reset
     reset=$'\033[0m'
     if [ "$status" = "PASS" ]; then
@@ -405,8 +788,9 @@ print_banner() {
 
 ${colour}============================================================${reset}
 ${colour}   BURNSTICK RESULT: ${status}                                    ${reset}
+${colour}   MACHINE HASH:     ${MACHINE_HASH:-unknown}
 ${colour}   FAULT ISOLATION:  ${fault_domain}
-${colour}   LOGS SAVED TO:    BURNLOG/runs/${RUN_ID}
+${colour}   LOGS SAVED TO:    BURNLOG/${log_rel}
 ${colour}============================================================${reset}
 
 EOF
@@ -420,19 +804,89 @@ EOF
     fi
 }
 
+finish_and_halt_or_shell() {
+    sync
+    if [ "$POWEROFF_ON_COMPLETE" = "1" ]; then
+        log_msg "POWEROFF_ON_COMPLETE=1: unmounting BURNLOG and powering off..."
+        umount "$BURNLOG_MNT" 2>/dev/null || true
+        sync
+        poweroff -f 2>/dev/null || echo o > /proc/sysrq-trigger 2>/dev/null || true
+        sleep 5
+    fi
+    log_msg "Burn-in complete. Dropping to interactive shell."
+    exec /bin/sh
+}
+
+handle_pending_memtest_result() {
+    local active_file="${BURNLOG_MNT}/active-run.env"
+    local active_hash="" active_run_id=""
+
+    if [ -f "$active_file" ]; then
+        while IFS='=' read -r k v; do
+            case "$k" in
+                ACTIVE_MACHINE_HASH) active_hash="$v" ;;
+                ACTIVE_RUN_ID) active_run_id="$v" ;;
+            esac
+        done < "$active_file"
+        rm -f "$active_file"
+    fi
+
+    if [ -n "$active_hash" ]; then
+        MACHINE_HASH="$active_hash"
+    fi
+    local machine_dir="${BURNLOG_MNT}/machines/${MACHINE_HASH}"
+    write_machine_json "$machine_dir"
+
+    if [ -n "$active_run_id" ]; then
+        RUN_ID="$active_run_id"
+    else
+        RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
+    fi
+    RUN_DIR="${machine_dir}/runs/${RUN_ID}"
+    mkdir -p "$RUN_DIR"
+
+    # Reset next_boot to linux so subsequent boots start fresh.
+    write_grubenv_next_boot "${BURNLOG_MNT}/grubenv" "linux"
+
+    local mt_json="${RUN_DIR}/memtest86plus.json"
+    if parse_memtest_nvram_var "$mt_json"; then
+        log_msg "Ingested MemTest86+ result from UEFI NVRAM into ${mt_json}"
+        clear_memtest_nvram_var
+    else
+        log_msg "WARNING: Pending MemTest86+ run found but no valid UEFI NVRAM result present."
+        cat > "$mt_json" <<'EOF'
+{
+  "status": "FAIL",
+  "passes_completed": 0,
+  "error_count": 0,
+  "elapsed_secs": 0,
+  "first_err_addr": "0x0",
+  "last_err_addr": "0x0",
+  "source": "missing_nvram_result",
+  "detail": "MemTest86+ did not record a UEFI NVRAM result (possible crash/lockup or non-persistent NVRAM)"
+}
+EOF
+        clear_memtest_nvram_var
+    fi
+
+    local combined_status
+    combined_status="$(merge_memtest_into_run "$RUN_DIR" "$mt_json")"
+    local fault="NONE (Hardware Healthy)"
+    if [ "$combined_status" != "PASS" ]; then
+        fault="See REPORT.txt / burnstick logs"
+    fi
+    sync
+
+    print_banner "$combined_status" "$fault" "machines/${MACHINE_HASH}/runs/${RUN_ID}"
+    cat "${RUN_DIR}/REPORT.txt"
+    finish_and_halt_or_shell
+}
+
 run_main() {
     if ! mount_burnlog; then
         echo "FATAL: Failed to mount BURNLOG. Dropping to shell."
         exec /bin/sh
     fi
-
-    local after_memtest="false"
-    if grep -q "burnstick.after_memtest=1" /proc/cmdline 2>/dev/null; then
-        after_memtest="true"
-    fi
-
-    # Reset GRUB saved_entry back to auto after recording after_memtest.
-    reset_grub_saved_entry
 
     load_burnstick_conf "${BURNLOG_MNT}/burnstick.conf"
 
@@ -443,12 +897,27 @@ run_main() {
         apply_profile_override "$cmd_profile"
     fi
 
+    collect_hardware_fingerprint
+
+    # Phase A: If a MemTest86+ NVRAM result or pending run marker exists, ingest and finish.
+    if [ -r "${EFIVARS_DIR}/${MEMTEST_RESULT_VAR_NAME}" ] || [ -f "${BURNLOG_MNT}/active-run.env" ]; then
+        log_msg "Detected pending MemTest86+ completion for machine ${MACHINE_HASH}."
+        handle_pending_memtest_result
+        return 0
+    fi
+
+    # Ensure GRUB defaults to linux unless we explicitly arm memtest below.
+    write_grubenv_next_boot "${BURNLOG_MNT}/grubenv" "linux"
+
+    local machine_dir="${BURNLOG_MNT}/machines/${MACHINE_HASH}"
+    write_machine_json "$machine_dir"
+
     RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
-    RUN_DIR="${BURNLOG_MNT}/runs/${RUN_ID}"
+    RUN_DIR="${machine_dir}/runs/${RUN_ID}"
     mkdir -p "$RUN_DIR"
     sync
 
-    log_msg "Burnstick run ${RUN_ID} started (profile=${PROFILE}, after_memtest=${after_memtest})"
+    log_msg "Burnstick run ${RUN_ID} started for machine ${MACHINE_HASH} (profile=${PROFILE})"
     capture_hardware_info
     start_watchers
 
@@ -605,23 +1074,29 @@ run_main() {
     local fault_domain
     fault_domain="$(classify_fault_domain "$overall_status" "$ram_stage_failed" "$yc_stage_failed" "$cpu_stage_failed" "$per_core_stage_failed" "$edac_ue" "$mce_err")"
 
-    write_summary_files "$RUN_DIR" "$RUN_ID" "$overall_status" "$after_memtest" "$edac_ce" "$edac_ue" "$mce_err" "$hw_err" "$fault_domain"
+    write_summary_files "$RUN_DIR" "$RUN_ID" "$overall_status" "false" "$edac_ce" "$edac_ue" "$mce_err" "$hw_err" "$fault_domain"
     sync
 
-    print_banner "$overall_status" "$fault_domain"
-    cat "${RUN_DIR}/REPORT.txt"
-    sync
-
-    if [ "$POWEROFF_ON_COMPLETE" = "1" ]; then
-        log_msg "POWEROFF_ON_COMPLETE=1: unmounting BURNLOG and powering off..."
+    # Phase B handoff: if MemTest86+ passes are configured, arm next_boot=memtest,
+    # pin UEFI BootNext to BootCurrent, and reboot into MemTest86+.
+    if [ "${MEMTEST_PASSES:-0}" -gt 0 ] && [ "${AUTO_REBOOT_AFTER_MEMTEST:-1}" = "1" ]; then
+        log_msg "Linux suite complete (${overall_status}). Arming MemTest86+ (${MEMTEST_PASSES} pass(es))..."
+        cat > "${BURNLOG_MNT}/active-run.env" <<EOF
+ACTIVE_MACHINE_HASH=${MACHINE_HASH}
+ACTIVE_RUN_ID=${RUN_ID}
+EOF
+        write_grubenv_next_boot "${BURNLOG_MNT}/grubenv" "memtest"
+        set_uefi_bootnext_to_current || true
+        sync
         umount "$BURNLOG_MNT" 2>/dev/null || true
         sync
-        poweroff -f 2>/dev/null || echo o > /proc/sysrq-trigger 2>/dev/null || true
+        reboot -f 2>/dev/null || echo b > /proc/sysrq-trigger 2>/dev/null || true
         sleep 5
     fi
 
-    log_msg "Burn-in complete. Dropping to interactive shell."
-    exec /bin/sh
+    print_banner "$overall_status" "$fault_domain" "machines/${MACHINE_HASH}/runs/${RUN_ID}"
+    cat "${RUN_DIR}/REPORT.txt"
+    finish_and_halt_or_shell
 }
 
 if [ "${BURNSTICK_TEST_MODE:-0}" != "1" ]; then

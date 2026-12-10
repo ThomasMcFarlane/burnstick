@@ -61,6 +61,7 @@ test -x "$APK_BIN"
     coreutils \
     util-linux \
     dosfstools \
+    e2fsprogs-extra \
     dmidecode \
     lm-sensors \
     pciutils \
@@ -147,8 +148,8 @@ insmod search
 insmod search_fs_file
 insmod search_label
 insmod configfile
-if ! search --no-floppy --file --set=root /EFI/BOOT/grub.cfg; then
-    search --no-floppy --label --set=root BURNBOOT
+if ! search --no-floppy --label --set=root BURNBOOT; then
+    search --no-floppy --file --set=root /EFI/burnstick/grubx64.efi
 fi
 configfile ($root)/EFI/BOOT/grub.cfg
 EOF
@@ -162,15 +163,16 @@ grub-mkstandalone \
 
 GRUBENV="${WORK_DIR}/grubenv"
 grub-editenv "$GRUBENV" create
-grub-editenv "$GRUBENV" set saved_entry=auto after_memtest=0
+grub-editenv "$GRUBENV" set next_boot=linux
 
 # 4. Build BURNBOOT (256 MiB FAT32 EFI System Partition).
 echo "==> Creating BURNBOOT FAT32 partition image (256 MiB)..."
 BURNBOOT_IMG="${WORK_DIR}/burnboot.img"
 truncate -s 256M "$BURNBOOT_IMG"
 mkfs.vfat -F 32 -n BURNBOOT "$BURNBOOT_IMG" >/dev/null
-mmd -i "$BURNBOOT_IMG" ::/EFI ::/EFI/BOOT ::/boot
+mmd -i "$BURNBOOT_IMG" ::/EFI ::/EFI/BOOT ::/EFI/burnstick ::/boot
 mcopy -i "$BURNBOOT_IMG" "$BOOTX64_EFI" ::/EFI/BOOT/BOOTX64.EFI
+mcopy -i "$BURNBOOT_IMG" "$BOOTX64_EFI" ::/EFI/burnstick/grubx64.efi
 mcopy -i "$BURNBOOT_IMG" "${SCRIPT_DIR}/grub/grub.cfg" ::/EFI/BOOT/grub.cfg
 mcopy -i "$BURNBOOT_IMG" "$GRUBENV" ::/EFI/BOOT/grubenv
 mcopy -i "$BURNBOOT_IMG" "$MEMTEST_EFI" ::/EFI/BOOT/memtest64.efi
@@ -182,7 +184,8 @@ echo "==> Creating BURNLOG FAT32 partition image (256 MiB)..."
 BURNLOG_IMG="${WORK_DIR}/burnlog.img"
 truncate -s 256M "$BURNLOG_IMG"
 mkfs.vfat -F 32 -n BURNLOG "$BURNLOG_IMG" >/dev/null
-mmd -i "$BURNLOG_IMG" ::/runs ::/extras
+mmd -i "$BURNLOG_IMG" ::/machines ::/runs ::/extras
+mcopy -i "$BURNLOG_IMG" "$GRUBENV" ::/grubenv
 
 DEFAULT_CONF="${WORK_DIR}/burnstick.conf"
 cat > "$DEFAULT_CONF" <<'EOF'
