@@ -68,9 +68,19 @@ pub fn run_doctor(image_path: &Path) -> Result<()> {
             .and_then(|d| d.open_dir("BOOT"))
             .and_then(|d| d.open_file("BOOTX64.EFI"))
             .is_ok();
+        let has_burnstick_grub = root
+            .open_dir("EFI")
+            .and_then(|d| d.open_dir("burnstick"))
+            .and_then(|d| d.open_file("grubx64.efi"))
+            .is_ok();
         println!(
-            "BURNBOOT: FAT OK, EFI/BOOT/BOOTX64.EFI {}",
-            if has_efi_boot { "present" } else { "missing" }
+            "BURNBOOT: FAT OK, EFI/BOOT/BOOTX64.EFI {}, EFI/burnstick/grubx64.efi {}",
+            if has_efi_boot { "present" } else { "missing" },
+            if has_burnstick_grub {
+                "present"
+            } else {
+                "missing"
+            }
         );
     }
 

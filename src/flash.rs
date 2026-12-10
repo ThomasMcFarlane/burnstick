@@ -1,6 +1,6 @@
 use crate::config::{BurnstickConfig, Profile};
 use crate::devices::is_device_removable;
-use crate::gpt_fat::{patch_burnlog, SECTOR_SIZE};
+use crate::gpt_fat::{install_ventoy_partitions, patch_burnlog, SECTOR_SIZE};
 use anyhow::{anyhow, bail, Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
 use sha2::{Digest, Sha256};
@@ -28,22 +28,98 @@ pub struct FlashOptions {
 }
 
 pub fn run_flash(opts: FlashOptions) -> Result<()> {
+    guard_device_and_confirm(
+        &opts.device,
+        opts.allow_non_removable,
+        opts.yes,
+        "This will erase all data on",
+    )?;
+
+    let temp_img = stage_and_patch_image(&opts)?;
+
+    // Write raw image to target device with progress, sync_all(), and GPT read-back verification.
+    write_and_verify_device(temp_img.path(), &opts.device)?;
+    println!(
+        "Flash complete and GPT header verified on {}.",
+        opts.device.display()
+    );
+    Ok(())
+}
+
+pub fn run_install_ventoy(opts: FlashOptions) -> Result<()> {
+    guard_device_and_confirm(
+        &opts.device,
+        opts.allow_non_removable,
+        opts.yes,
+        "This will install BURNBOOT and BURNLOG into trailing unallocated space on",
+    )?;
+
+    let temp_img = stage_and_patch_image(&opts)?;
+
+    println!(
+        "Installing BURNBOOT and BURNLOG into Ventoy reserved space on {}...",
+        opts.device.display()
+    );
+    let report = install_ventoy_partitions(temp_img.path(), &opts.device)?;
+
+    println!(
+        "Ventoy dual-partition install complete ({}).",
+        if report.updated_in_place {
+            "updated existing BURNBOOT/BURNLOG in place"
+        } else {
+            "created new BURNBOOT and BURNLOG partitions"
+        }
+    );
+    for part in &report.preserved_partitions {
+        println!(
+            "  Preserved partition {}: '{}' (LBA {}..{}, {:.1} MiB)",
+            part.index,
+            part.name,
+            part.first_lba,
+            part.last_lba,
+            part.byte_len() as f64 / (1024.0 * 1024.0)
+        );
+    }
+    println!(
+        "  Installed partition {}: 'BURNBOOT' (LBA {}..{}, {:.1} MiB, EFI)",
+        report.burnboot.index,
+        report.burnboot.first_lba,
+        report.burnboot.last_lba,
+        report.burnboot.byte_len() as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "  Installed partition {}: 'BURNLOG' (LBA {}..{}, {:.1} MiB)",
+        report.burnlog.index,
+        report.burnlog.first_lba,
+        report.burnlog.last_lba,
+        report.burnlog.byte_len() as f64 / (1024.0 * 1024.0)
+    );
+    println!("UEFI bootloader path on BURNBOOT: \\EFI\\burnstick\\grubx64.efi (and \\EFI\\BOOT\\BOOTX64.EFI).");
+    Ok(())
+}
+
+fn guard_device_and_confirm(
+    device: &Path,
+    allow_non_removable: bool,
+    yes: bool,
+    warning_verb: &str,
+) -> Result<()> {
     // 1. Guard against writing to non-removable/system drives.
-    if !opts.allow_non_removable {
-        let removable = is_device_removable(&opts.device).unwrap_or(false);
+    if !allow_non_removable {
+        let removable = is_device_removable(device).unwrap_or(false);
         if !removable {
             bail!(
                 "refusing to write to {}: device is not listed as a removable USB drive. Pass --allow-non-removable to override.",
-                opts.device.display()
+                device.display()
             );
         }
     }
 
     // 2. Ask for interactive confirmation unless --yes is set.
-    if !opts.yes {
+    if !yes {
         eprint!(
-            "WARNING: This will erase all data on {}. Type 'yes' to continue: ",
-            opts.device.display()
+            "WARNING: {warning_verb} {}. Type 'yes' to continue: ",
+            device.display()
         );
         io::stderr().flush()?;
         let mut answer = String::new();
@@ -52,10 +128,13 @@ pub fn run_flash(opts: FlashOptions) -> Result<()> {
             bail!("aborted by user");
         }
     }
+    Ok(())
+}
 
+fn stage_and_patch_image(opts: &FlashOptions) -> Result<NamedTempFile> {
     // 3. Acquire a writable decompressed raw .img file in a temporary location.
     let mut temp_img = NamedTempFile::new().context("create temporary raw image file")?;
-    acquire_raw_image(&opts, temp_img.as_file_mut())?;
+    acquire_raw_image(opts, temp_img.as_file_mut())?;
     temp_img.as_file_mut().flush()?;
 
     // 4. Build burnstick.conf and optional y-cruncher payload.
@@ -89,13 +168,7 @@ pub fn run_flash(opts: FlashOptions) -> Result<()> {
         ycruncher_bytes.as_deref(),
     )?;
 
-    // 6. Write raw image to target device with progress, sync_all(), and GPT read-back verification.
-    write_and_verify_device(temp_img.path(), &opts.device)?;
-    println!(
-        "Flash complete and GPT header verified on {}.",
-        opts.device.display()
-    );
-    Ok(())
+    Ok(temp_img)
 }
 
 fn acquire_raw_image(opts: &FlashOptions, dest: &mut File) -> Result<()> {
