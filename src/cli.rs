@@ -110,6 +110,10 @@ pub enum Commands {
         /// Filter output to a specific machine hash prefix.
         #[arg(long)]
         machine: Option<String>,
+
+        /// Filter output to a specific component serial prefix (RAM DIMM, CPU, or motherboard).
+        #[arg(long)]
+        serial: Option<String>,
     },
 }
 
@@ -203,5 +207,33 @@ mod tests {
             "https://example.com/yc.tar.xz"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn parses_logs_serial_filter_flag() {
+        let cli = Cli::try_parse_from([
+            "burnstick",
+            "logs",
+            "--path",
+            "/mnt/burnlog",
+            "--machine",
+            "deadbeef",
+            "--serial",
+            "DIMM-SN",
+        ])
+        .expect("parse logs flags");
+
+        match cli.command {
+            Commands::Logs {
+                path,
+                machine,
+                serial,
+            } => {
+                assert_eq!(path, PathBuf::from("/mnt/burnlog"));
+                assert_eq!(machine.as_deref(), Some("deadbeef"));
+                assert_eq!(serial.as_deref(), Some("DIMM-SN"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

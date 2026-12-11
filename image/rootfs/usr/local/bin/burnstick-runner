@@ -36,10 +36,17 @@ HW_BOARD_NAME=""
 HW_BOARD_SERIAL=""
 HW_BIOS_VERSION=""
 HW_CPU_MODEL=""
+HW_CPU_SOCKET=""
+HW_CPU_SERIAL=""
+HW_CPU_PROCESSOR_ID=""
 HW_CPU_CORES=1
 HW_RAM_TOTAL_MB=0
 HW_DIMM_COUNT=0
+HW_DIMM_SIZES=()
 HW_DIMM_SERIALS=()
+HW_DIMM_DETAILS=()
+HW_DIMM_JSON_ITEMS=()
+HW_DIMM_REPORT_LINES=()
 HW_PCI_GPUS=()
 
 STAGE_JSON_ITEMS=()
@@ -265,6 +272,171 @@ read_dmi_field() {
     fi
 }
 
+clean_dmi_value() {
+    local val
+    val="$(printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    local lower
+    lower="$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')"
+    case "$lower" in
+        ""|"not specified"|"none"|"unknown"|"no dimm"|"00000000"|"to be filled by o.e.m."|"default string"|"n/a"|"not present"|"no module installed")
+            printf ''
+            ;;
+        *)
+            printf '%s' "$val"
+            ;;
+    esac
+}
+
+parse_dmidecode_processor_text() {
+    local text="$1"
+    HW_CPU_SOCKET=""
+    HW_CPU_SERIAL=""
+    HW_CPU_PROCESSOR_ID=""
+    local parsed
+    parsed="$(printf '%s\n' "$text" | awk '
+        function reset() { in_p=0; pop=1; sock=""; ver=""; ser=""; pid=""; }
+        function emit() {
+            if (in_p && pop && !found && (sock != "" || ver != "" || ser != "" || pid != "")) {
+                print sock "\t" ver "\t" ser "\t" pid;
+                found=1;
+            }
+        }
+        BEGIN { found=0; reset(); }
+        /^Processor Information$/ { emit(); reset(); in_p=1; next; }
+        /^[[:space:]]*$/ { emit(); reset(); next; }
+        !in_p { next; }
+        /^[[:space:]]*Status:/ {
+            if (tolower($0) ~ /unpopulated/) { pop=0; }
+            next;
+        }
+        /^[[:space:]]*Socket Designation:/ { sub(/^[[:space:]]*Socket Designation:[[:space:]]*/, "", $0); sock=$0; next; }
+        /^[[:space:]]*Version:/ { sub(/^[[:space:]]*Version:[[:space:]]*/, "", $0); ver=$0; next; }
+        /^[[:space:]]*Serial Number:/ { sub(/^[[:space:]]*Serial Number:[[:space:]]*/, "", $0); ser=$0; next; }
+        /^[[:space:]]*ID:/ { sub(/^[[:space:]]*ID:[[:space:]]*/, "", $0); pid=$0; next; }
+        END { emit(); }
+    ')"
+    if [ -n "$parsed" ]; then
+        local raw_sock raw_ver raw_ser raw_pid
+        IFS=$'\t' read -r raw_sock raw_ver raw_ser raw_pid <<< "$parsed"
+        HW_CPU_SOCKET="$(clean_dmi_value "${raw_sock:-}")"
+        local clean_ver
+        clean_ver="$(clean_dmi_value "${raw_ver:-}")"
+        if [ -z "$HW_CPU_MODEL" ] && [ -n "$clean_ver" ]; then
+            HW_CPU_MODEL="$clean_ver"
+        fi
+        HW_CPU_SERIAL="$(clean_dmi_value "${raw_ser:-}")"
+        HW_CPU_PROCESSOR_ID="$(clean_dmi_value "${raw_pid:-}")"
+    fi
+}
+
+parse_dmidecode_memory_text() {
+    local text="$1"
+    HW_DIMM_COUNT=0
+    HW_DIMM_SIZES=()
+    HW_DIMM_SERIALS=()
+    HW_DIMM_DETAILS=()
+    HW_DIMM_JSON_ITEMS=()
+    HW_DIMM_REPORT_LINES=()
+
+    local dimm_rows
+    dimm_rows="$(printf '%s\n' "$text" | awk '
+        function reset() { in_d=0; sz=""; loc=""; bank=""; mfg=""; part=""; ser=""; spd=""; cspd=""; }
+        function emit() {
+            if (in_d && sz != "") {
+                use_spd = spd;
+                if (use_spd == "" || tolower(use_spd) == "unknown" || tolower(use_spd) == "not specified") {
+                    use_spd = cspd;
+                }
+                print loc "\t" bank "\t" mfg "\t" part "\t" ser "\t" sz "\t" use_spd;
+            }
+        }
+        BEGIN { reset(); }
+        /^Memory Device$/ { emit(); reset(); in_d=1; next; }
+        /^[[:space:]]*$/ { emit(); reset(); next; }
+        !in_d { next; }
+        /^[[:space:]]*Size:/ {
+            sub(/^[[:space:]]*Size:[[:space:]]*/, "", $0);
+            if ($0 != "" && $0 !~ /No Module Installed/ && $0 !~ /Unknown/ && $0 !~ /^0 / && $0 != "0") {
+                sz=$0;
+            }
+            next;
+        }
+        /^[[:space:]]*Locator:/ { sub(/^[[:space:]]*Locator:[[:space:]]*/, "", $0); loc=$0; next; }
+        /^[[:space:]]*Bank Locator:/ { sub(/^[[:space:]]*Bank Locator:[[:space:]]*/, "", $0); bank=$0; next; }
+        /^[[:space:]]*Manufacturer:/ { sub(/^[[:space:]]*Manufacturer:[[:space:]]*/, "", $0); mfg=$0; next; }
+        /^[[:space:]]*Part Number:/ { sub(/^[[:space:]]*Part Number:[[:space:]]*/, "", $0); part=$0; next; }
+        /^[[:space:]]*Serial Number:/ { sub(/^[[:space:]]*Serial Number:[[:space:]]*/, "", $0); ser=$0; next; }
+        /^[[:space:]]*Speed:/ { sub(/^[[:space:]]*Speed:[[:space:]]*/, "", $0); spd=$0; next; }
+        /^[[:space:]]*Configured Memory Speed:/ { sub(/^[[:space:]]*Configured Memory Speed:[[:space:]]*/, "", $0); cspd=$0; next; }
+        END { emit(); }
+    ')"
+
+    if [ -z "$dimm_rows" ]; then
+        return 0
+    fi
+
+    local raw_loc raw_bank raw_mfg raw_part raw_ser raw_sz raw_spd
+    while IFS=$'\t' read -r raw_loc raw_bank raw_mfg raw_part raw_ser raw_sz raw_spd; do
+        local loc bank mfg part ser sz spd
+        loc="$(clean_dmi_value "${raw_loc:-}")"
+        bank="$(clean_dmi_value "${raw_bank:-}")"
+        mfg="$(clean_dmi_value "${raw_mfg:-}")"
+        part="$(clean_dmi_value "${raw_part:-}")"
+        ser="$(clean_dmi_value "${raw_ser:-}")"
+        sz="$(printf '%s' "${raw_sz:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        spd="$(clean_dmi_value "${raw_spd:-}")"
+
+        if [ -z "$sz" ]; then
+            continue
+        fi
+
+        HW_DIMM_COUNT=$((HW_DIMM_COUNT + 1))
+        HW_DIMM_SIZES+=("$sz")
+        if [ -n "$ser" ]; then
+            HW_DIMM_SERIALS+=("$ser")
+        fi
+        HW_DIMM_DETAILS+=("${loc}|${part}|${ser}|${sz}")
+        HW_DIMM_JSON_ITEMS+=("{\"locator\":\"$(json_escape "$loc")\",\"bank_locator\":\"$(json_escape "$bank")\",\"manufacturer\":\"$(json_escape "$mfg")\",\"part_number\":\"$(json_escape "$part")\",\"serial\":\"$(json_escape "$ser")\",\"size\":\"$(json_escape "$sz")\",\"speed\":\"$(json_escape "$spd")\"}")
+
+        local slot_disp="${loc:-n/a}"
+        if [ -n "$bank" ]; then
+            slot_disp="${slot_disp} (${bank})"
+        fi
+        local ident="${mfg}${mfg:+ }${part}"
+        ident="${ident:-unknown}"
+        HW_DIMM_REPORT_LINES+=("  - ${slot_disp}: ${ident} | ${sz:-n/a} | ${spd:-n/a} | S/N: ${ser:-n/a}")
+    done <<< "$dimm_rows"
+}
+
+build_components_json() {
+    local dimms_arr="" item
+    for item in "${HW_DIMM_JSON_ITEMS[@]}"; do
+        if [ -n "$dimms_arr" ]; then
+            dimms_arr="${dimms_arr},"
+        fi
+        dimms_arr="${dimms_arr}${item}"
+    done
+    local gpus_arr="[]"
+    if [ "${#HW_PCI_GPUS[@]}" -gt 0 ]; then
+        gpus_arr="$(json_string_array "${HW_PCI_GPUS[@]}")"
+    fi
+    local clean_board_serial
+    clean_board_serial="$(clean_dmi_value "$HW_BOARD_SERIAL")"
+    printf '{"board":{"vendor":"%s","name":"%s","serial":"%s","bios_version":"%s","product_uuid":"%s"},"cpu":{"model":"%s","socket":"%s","serial":"%s","processor_id":"%s","cores":%s},"dimms":[%s],"gpus":%s}' \
+        "$(json_escape "$HW_BOARD_VENDOR")" \
+        "$(json_escape "$HW_BOARD_NAME")" \
+        "$(json_escape "$clean_board_serial")" \
+        "$(json_escape "$HW_BIOS_VERSION")" \
+        "$(json_escape "$HW_PRODUCT_UUID")" \
+        "$(json_escape "$HW_CPU_MODEL")" \
+        "$(json_escape "$HW_CPU_SOCKET")" \
+        "$(json_escape "$HW_CPU_SERIAL")" \
+        "$(json_escape "$HW_CPU_PROCESSOR_ID")" \
+        "${HW_CPU_CORES:-1}" \
+        "$dimms_arr" \
+        "$gpus_arr"
+}
+
 collect_hardware_fingerprint() {
     HW_PRODUCT_UUID="$(read_dmi_field product_uuid)"
     HW_PRODUCT_NAME="$(read_dmi_field product_name)"
@@ -273,9 +445,24 @@ collect_hardware_fingerprint() {
     HW_BOARD_SERIAL="$(read_dmi_field board_serial)"
     HW_BIOS_VERSION="$(read_dmi_field bios_version)"
 
+    HW_CPU_MODEL=""
     if [ -r /proc/cpuinfo ]; then
         HW_CPU_MODEL="$(awk -F: '/^model name/ {sub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo 2>/dev/null || true)"
     fi
+
+    HW_CPU_SOCKET=""
+    HW_CPU_SERIAL=""
+    HW_CPU_PROCESSOR_ID=""
+    if [ -n "${BURNSTICK_DMIDECODE_PROC_FILE:-}" ] && [ -r "${BURNSTICK_DMIDECODE_PROC_FILE}" ]; then
+        parse_dmidecode_processor_text "$(cat "${BURNSTICK_DMIDECODE_PROC_FILE}")"
+    elif [ -z "${BURNSTICK_SKIP_HOST_PROBES:-}" ] && command -v dmidecode >/dev/null 2>&1; then
+        local dmi_proc
+        dmi_proc="$(dmidecode -t processor 2>/dev/null || true)"
+        if [ -n "$dmi_proc" ]; then
+            parse_dmidecode_processor_text "$dmi_proc"
+        fi
+    fi
+
     if [ -z "$HW_CPU_MODEL" ]; then
         HW_CPU_MODEL="$(uname -m 2>/dev/null || echo unknown-cpu)"
     fi
@@ -290,46 +477,18 @@ collect_hardware_fingerprint() {
     fi
 
     HW_DIMM_COUNT=0
+    HW_DIMM_SIZES=()
     HW_DIMM_SERIALS=()
-    if [ -z "${BURNSTICK_SKIP_HOST_PROBES:-}" ] && command -v dmidecode >/dev/null 2>&1; then
+    HW_DIMM_DETAILS=()
+    HW_DIMM_JSON_ITEMS=()
+    HW_DIMM_REPORT_LINES=()
+    if [ -n "${BURNSTICK_DMIDECODE_MEM_FILE:-}" ] && [ -r "${BURNSTICK_DMIDECODE_MEM_FILE}" ]; then
+        parse_dmidecode_memory_text "$(cat "${BURNSTICK_DMIDECODE_MEM_FILE}")"
+    elif [ -z "${BURNSTICK_SKIP_HOST_PROBES:-}" ] && command -v dmidecode >/dev/null 2>&1; then
         local dmi_mem
         dmi_mem="$(dmidecode -t memory 2>/dev/null || true)"
         if [ -n "$dmi_mem" ]; then
-            local dimm_lines line
-            dimm_lines="$(printf '%s\n' "$dmi_mem" | awk '
-                BEGIN { in_dev=0; has_size=0; serial=""; }
-                /^Memory Device$/ { in_dev=1; has_size=0; serial=""; next; }
-                /^[[:space:]]*$/ {
-                    if (in_dev && has_size) {
-                        print serial;
-                    }
-                    in_dev=0; has_size=0; serial=""; next;
-                }
-                in_dev && /^[[:space:]]*Size:/ {
-                    if ($0 !~ /No Module Installed/ && $0 !~ /Unknown/ && $0 !~ /: 0 /) {
-                        has_size=1;
-                    }
-                }
-                in_dev && /^[[:space:]]*Serial Number:/ {
-                    sub(/^[[:space:]]*Serial Number:[[:space:]]*/, "", $0);
-                    serial=$0;
-                }
-                END {
-                    if (in_dev && has_size) {
-                        print serial;
-                    }
-                }
-            ')"
-            while IFS= read -r line; do
-                if [ -z "$line" ] && [ "$HW_DIMM_COUNT" -eq 0 ] && [ -z "$dimm_lines" ]; then
-                    continue
-                fi
-                HW_DIMM_COUNT=$((HW_DIMM_COUNT + 1))
-                case "$line" in
-                    ""|"Not Specified"|"None"|"Unknown"|"NO DIMM"|"00000000") ;;
-                    *) HW_DIMM_SERIALS+=("$line") ;;
-                esac
-            done <<< "$dimm_lines"
+            parse_dmidecode_memory_text "$dmi_mem"
         fi
     fi
 
@@ -343,9 +502,17 @@ collect_hardware_fingerprint() {
         done < <(lspci -nn 2>/dev/null | grep -E 'VGA compatible controller|3D controller|Display controller' | sed 's/^[0-9a-fA-F:.]* //' | sort || true)
     fi
 
+    local sorted_sizes=""
+    if [ "${#HW_DIMM_SIZES[@]}" -gt 0 ]; then
+        sorted_sizes="$(printf '%s\n' "${HW_DIMM_SIZES[@]}" | sort | paste -sd, -)"
+    fi
     local sorted_dimms=""
     if [ "${#HW_DIMM_SERIALS[@]}" -gt 0 ]; then
         sorted_dimms="$(printf '%s\n' "${HW_DIMM_SERIALS[@]}" | sort | paste -sd, -)"
+    fi
+    local sorted_details=""
+    if [ "${#HW_DIMM_DETAILS[@]}" -gt 0 ]; then
+        sorted_details="$(printf '%s\n' "${HW_DIMM_DETAILS[@]}" | sort | paste -sd, -)"
     fi
     local sorted_gpus=""
     if [ "${#HW_PCI_GPUS[@]}" -gt 0 ]; then
@@ -353,13 +520,15 @@ collect_hardware_fingerprint() {
     fi
 
     local canonical
-    canonical=$(printf 'product_uuid=%s\nboard_serial=%s\nboard_name=%s\ncpu_model=%s\ndimm_count=%s\ndimm_serials=%s\npci_gpus=%s\n' \
+    canonical=$(printf 'product_uuid=%s\nboard_serial=%s\nboard_name=%s\ncpu_model=%s\ndimm_count=%s\ndimm_sizes=%s\ndimm_serials=%s\ndimm_details=%s\npci_gpus=%s\n' \
         "$HW_PRODUCT_UUID" \
         "$HW_BOARD_SERIAL" \
         "$HW_BOARD_NAME" \
         "$HW_CPU_MODEL" \
         "$HW_DIMM_COUNT" \
+        "$sorted_sizes" \
         "$sorted_dimms" \
+        "$sorted_details" \
         "$sorted_gpus")
 
     if command -v sha256sum >/dev/null 2>&1; then
@@ -383,7 +552,12 @@ write_machine_json() {
         fi
     fi
 
-    local dimms_json gpus_json
+    local dimm_sizes_json dimms_json gpus_json components_json
+    if [ "${#HW_DIMM_SIZES[@]}" -gt 0 ]; then
+        dimm_sizes_json="$(json_string_array "${HW_DIMM_SIZES[@]}")"
+    else
+        dimm_sizes_json="[]"
+    fi
     if [ "${#HW_DIMM_SERIALS[@]}" -gt 0 ]; then
         dimms_json="$(json_string_array "${HW_DIMM_SERIALS[@]}")"
     else
@@ -394,6 +568,7 @@ write_machine_json() {
     else
         gpus_json="[]"
     fi
+    components_json="$(build_components_json)"
 
     cat > "${machine_dir}/machine.json" <<EOF
 {
@@ -408,8 +583,10 @@ write_machine_json() {
   "cpu_cores": ${HW_CPU_CORES},
   "ram_total_mb": ${HW_RAM_TOTAL_MB},
   "dimm_count": ${HW_DIMM_COUNT},
+  "dimm_sizes": ${dimm_sizes_json},
   "dimm_serials": ${dimms_json},
   "pci_gpus": ${gpus_json},
+  "components": ${components_json},
   "first_seen": "${first_seen}",
   "last_seen": "${now_ts}"
 }
@@ -664,6 +841,9 @@ write_summary_files() {
   \"memtest86plus\": ${memtest_json_snippet}"
     fi
 
+    local components_json
+    components_json="$(build_components_json)"
+
     cat > "${out_dir}/summary.json" <<EOF
 {
   "run_id": "${run_id}",
@@ -676,11 +856,18 @@ ${machine_line}
   "edac_ce_count": ${edac_ce},
   "edac_ue_count": ${edac_ue},
   "mce_errors": ${mce_err},
-  "kernel_hw_errors": ${hw_err}${memtest_field}
+  "kernel_hw_errors": ${hw_err},
+  "components": ${components_json}${memtest_field}
 }
 EOF
 
-    cat > "${out_dir}/REPORT.txt" <<EOF
+    local board_label="${HW_BOARD_VENDOR}${HW_BOARD_VENDOR:+ }${HW_BOARD_NAME}"
+    board_label="${board_label:-unknown}"
+    local clean_board_serial
+    clean_board_serial="$(clean_dmi_value "$HW_BOARD_SERIAL")"
+
+    {
+        cat <<EOF
 ============================================================
 BURNSTICK HARDWARE BURN-IN REPORT
 ============================================================
@@ -696,7 +883,30 @@ Kernel MCE:      ${mce_err}
 Kernel HW Errs:  ${hw_err}
 Failed Cores:    ${cores_json:-none}
 ============================================================
+
+=== COMPONENT SERIALS ===
+Motherboard:      ${board_label} (BIOS ${HW_BIOS_VERSION:-n/a})
+Board Serial:     ${clean_board_serial:-n/a}
+Product UUID:     ${HW_PRODUCT_UUID:-n/a}
+CPU:              ${HW_CPU_MODEL:-n/a} (${HW_CPU_CORES:-1} threads, socket ${HW_CPU_SOCKET:-n/a})
+CPU Serial:       ${HW_CPU_SERIAL:-n/a}
+CPU Processor ID: ${HW_CPU_PROCESSOR_ID:-n/a}
 EOF
+        if [ "${#HW_DIMM_REPORT_LINES[@]}" -eq 0 ]; then
+            echo "Memory DIMMs:     none detected"
+        else
+            echo "Memory DIMMs (${#HW_DIMM_REPORT_LINES[@]}):"
+            local dline
+            for dline in "${HW_DIMM_REPORT_LINES[@]}"; do
+                echo "$dline"
+            done
+        fi
+        if [ "${#HW_PCI_GPUS[@]}" -gt 0 ]; then
+            local gpu_joined
+            gpu_joined="$(printf '%s; ' "${HW_PCI_GPUS[@]}" | sed 's/; $//')"
+            echo "GPUs:             ${gpu_joined}"
+        fi
+    } > "${out_dir}/REPORT.txt"
 }
 
 merge_memtest_into_run() {

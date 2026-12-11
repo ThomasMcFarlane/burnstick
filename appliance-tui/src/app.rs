@@ -700,6 +700,7 @@ mod tests {
                 mce_errors: 0,
                 kernel_hw_errors: 0,
                 memtest86plus: None,
+                components: crate::hardware::ComponentInventory::default(),
             }),
             fault_domain: "NONE (Hardware Healthy)".to_string(),
             run_dir_rel: "machines/cccc11112222/runs/20261211T000000Z".to_string(),

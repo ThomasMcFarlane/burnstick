@@ -82,8 +82,12 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Doctor { image } => doctor::run_doctor(&image),
-        Commands::Logs { path, machine } => {
-            let passed = logs::run_logs_command(&path, machine.as_deref())?;
+        Commands::Logs {
+            path,
+            machine,
+            serial,
+        } => {
+            let passed = logs::run_logs_command(&path, machine.as_deref(), serial.as_deref())?;
             if !passed {
                 std::process::exit(1);
             }

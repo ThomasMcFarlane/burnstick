@@ -68,6 +68,103 @@ printf 'SN-BOARD-002\n' > "${DMI_DIR}/board_serial"
 collect_hardware_fingerprint
 test "$MACHINE_HASH" != "$HASH_A1"
 
+# 3b. Test detailed dmidecode DIMM + processor serials and slot-move hash change
+cat > "${TMP_DIR}/dmi-proc.txt" <<'EOF'
+Handle 0x0004, DMI type 4, 48 bytes
+Processor Information
+	Socket Designation: AM5
+	Type: Central Processor
+	ID: 40 0F B4 00 FF FB 8B 17
+	Version: AMD Ryzen 9 9950X 16-Core Processor
+	Status: Populated, Enabled
+	Serial Number: CPU-SN-9950
+EOF
+
+cat > "${TMP_DIR}/dmi-mem-a.txt" <<'EOF'
+Handle 0x0010, DMI type 17, 92 bytes
+Memory Device
+	Size: 32 GB
+	Locator: DIMM_A2
+	Bank Locator: P0 CHANNEL A
+	Speed: 6000 MT/s
+	Manufacturer: Corsair
+	Serial Number: DIMM-SN-001
+	Part Number: CMK64GX5M2B6000Z30
+
+Handle 0x0011, DMI type 17, 92 bytes
+Memory Device
+	Size: No Module Installed
+	Locator: DIMM_B1
+	Serial Number: Not Specified
+
+Handle 0x0012, DMI type 17, 92 bytes
+Memory Device
+	Size: 32 GB
+	Locator: DIMM_B2
+	Bank Locator: P0 CHANNEL B
+	Speed: 6000 MT/s
+	Manufacturer: Corsair
+	Serial Number: DIMM-SN-002
+	Part Number: CMK64GX5M2B6000Z30
+EOF
+
+cat > "${TMP_DIR}/dmi-mem-moved.txt" <<'EOF'
+Handle 0x0010, DMI type 17, 92 bytes
+Memory Device
+	Size: 32 GB
+	Locator: DIMM_A1
+	Bank Locator: P0 CHANNEL A
+	Speed: 6000 MT/s
+	Manufacturer: Corsair
+	Serial Number: DIMM-SN-001
+	Part Number: CMK64GX5M2B6000Z30
+
+Handle 0x0012, DMI type 17, 92 bytes
+Memory Device
+	Size: 32 GB
+	Locator: DIMM_B2
+	Bank Locator: P0 CHANNEL B
+	Speed: 6000 MT/s
+	Manufacturer: Corsair
+	Serial Number: DIMM-SN-002
+	Part Number: CMK64GX5M2B6000Z30
+EOF
+
+BURNSTICK_DMIDECODE_PROC_FILE="${TMP_DIR}/dmi-proc.txt" \
+BURNSTICK_DMIDECODE_MEM_FILE="${TMP_DIR}/dmi-mem-a.txt" \
+    collect_hardware_fingerprint
+HASH_MEM_A="$MACHINE_HASH"
+test "$HW_DIMM_COUNT" -eq 2
+test "$HW_CPU_SERIAL" = "CPU-SN-9950"
+test "$HW_CPU_PROCESSOR_ID" = "40 0F B4 00 FF FB 8B 17"
+
+write_machine_json "${TMP_DIR}/machines/${HASH_MEM_A}"
+grep -q '"components":' "${TMP_DIR}/machines/${HASH_MEM_A}/machine.json"
+grep -q '"serial":"DIMM-SN-001"' "${TMP_DIR}/machines/${HASH_MEM_A}/machine.json"
+grep -q '"serial":"CPU-SN-9950"' "${TMP_DIR}/machines/${HASH_MEM_A}/machine.json"
+if command -v python3 >/dev/null 2>&1; then
+    python3 -m json.tool "${TMP_DIR}/machines/${HASH_MEM_A}/machine.json" >/dev/null
+fi
+
+RUN_COMP="${TMP_DIR}/machines/${HASH_MEM_A}/runs/20261211T050000Z"
+mkdir -p "$RUN_COMP"
+STAGE_JSON_ITEMS=()
+FAILED_CORES=()
+write_summary_files "$RUN_COMP" "20261211T050000Z" "PASS" "false" 0 0 0 0 "NONE (Hardware Healthy)"
+grep -q '"components":' "${RUN_COMP}/summary.json"
+grep -q '"serial":"DIMM-SN-002"' "${RUN_COMP}/summary.json"
+grep -q '=== COMPONENT SERIALS ===' "${RUN_COMP}/REPORT.txt"
+grep -q 'DIMM-SN-001' "${RUN_COMP}/REPORT.txt"
+grep -q 'CPU-SN-9950' "${RUN_COMP}/REPORT.txt"
+if command -v python3 >/dev/null 2>&1; then
+    python3 -m json.tool "${RUN_COMP}/summary.json" >/dev/null
+fi
+
+BURNSTICK_DMIDECODE_PROC_FILE="${TMP_DIR}/dmi-proc.txt" \
+BURNSTICK_DMIDECODE_MEM_FILE="${TMP_DIR}/dmi-mem-moved.txt" \
+    collect_hardware_fingerprint
+test "$MACHINE_HASH" != "$HASH_MEM_A"
+
 # 4. Test UEFI BootNext one-shot self-pin (and graceful fallback)
 EFIVARS_DIR="${TMP_DIR}/efivars-missing"
 if set_uefi_bootnext_to_current >/dev/null 2>&1; then

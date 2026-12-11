@@ -1,7 +1,7 @@
 use crate::config::{ActiveRunPlan, TestTool, ToolConfig};
 use crate::hardware::{
     capture_hardware_txt, compute_target_ram_mb, read_edac_counters, read_max_temp_c,
-    write_machine_json, HardwareInfo,
+    write_machine_json, ComponentInventory, HardwareInfo,
 };
 use crate::time_util::utc_iso8601_now;
 use crate::uefi::{clear_bootnext, MemtestResult};
@@ -40,6 +40,8 @@ pub struct RunSummary {
     pub kernel_hw_errors: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memtest86plus: Option<MemtestResult>,
+    #[serde(default)]
+    pub components: ComponentInventory,
 }
 
 #[derive(Debug, Clone)]
@@ -750,6 +752,7 @@ pub fn run_linux_suite(mut req: RunRequest, tx: Option<Sender<RunnerEvent>>) -> 
         mce_errors,
         kernel_hw_errors,
         memtest86plus: req.memtest_result.clone(),
+        components: req.hw.components.clone(),
     };
 
     let _ = write_summary_files(&run_dir, &summary, &fault_domain);
@@ -830,6 +833,8 @@ pub fn write_summary_files(
         failed_cores_str,
     );
 
+    report.push_str(&format_component_serials_section(&summary.components));
+
     if let Some(ref mt) = summary.memtest86plus {
         report.push_str(&format!(
             "\n=== MEMTEST86+ RESULT ===\n\
@@ -846,6 +851,81 @@ pub fn write_summary_files(
     rf.write_all(report.as_bytes())?;
     rf.sync_all()?;
     Ok(())
+}
+
+fn or_na(val: &str) -> &str {
+    if val.is_empty() {
+        "n/a"
+    } else {
+        val
+    }
+}
+
+fn format_component_serials_section(components: &ComponentInventory) -> String {
+    let mut out = String::from("\n=== COMPONENT SERIALS ===\n");
+    let board_label = [
+        components.board.vendor.as_str(),
+        components.board.name.as_str(),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ");
+    out.push_str(&format!(
+        "Motherboard:      {} (BIOS {})\n\
+         Board Serial:     {}\n\
+         Product UUID:     {}\n\
+         CPU:              {} ({} threads, socket {})\n\
+         CPU Serial:       {}\n\
+         CPU Processor ID: {}\n",
+        if board_label.is_empty() {
+            "unknown"
+        } else {
+            &board_label
+        },
+        or_na(&components.board.bios_version),
+        or_na(&components.board.serial),
+        or_na(&components.board.product_uuid),
+        or_na(&components.cpu.model),
+        components.cpu.cores,
+        or_na(&components.cpu.socket),
+        or_na(&components.cpu.serial),
+        or_na(&components.cpu.processor_id),
+    ));
+
+    if components.dimms.is_empty() {
+        out.push_str("Memory DIMMs:     none detected\n");
+    } else {
+        out.push_str(&format!("Memory DIMMs ({}):\n", components.dimms.len()));
+        for dimm in &components.dimms {
+            let slot = if dimm.bank_locator.is_empty() {
+                or_na(&dimm.locator).to_string()
+            } else {
+                format!("{} ({})", or_na(&dimm.locator), dimm.bank_locator)
+            };
+            let ident = [dimm.manufacturer.as_str(), dimm.part_number.as_str()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.push_str(&format!(
+                "  - {}: {} | {} | {} | S/N: {}\n",
+                slot,
+                if ident.is_empty() { "unknown" } else { &ident },
+                or_na(&dimm.size),
+                or_na(&dimm.speed),
+                or_na(&dimm.serial),
+            ));
+        }
+    }
+
+    if !components.gpus.is_empty() {
+        out.push_str(&format!(
+            "GPUs:             {}\n",
+            components.gpus.join("; ")
+        ));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -878,5 +958,77 @@ mod tests {
         let (mce, hw) = count_dmesg_patterns(sample);
         assert_eq!(mce, 1);
         assert_eq!(hw, 2);
+    }
+
+    #[test]
+    fn write_summary_files_records_component_serials_in_json_and_report() {
+        use crate::hardware::{BoardInfo, CpuInfo, DimmInfo};
+
+        let dir =
+            std::env::temp_dir().join(format!("burnstick-tui-summary-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let summary = RunSummary {
+            run_id: "20261211T050000Z".to_string(),
+            machine_hash: "deadbeef1234".to_string(),
+            status: "PASS".to_string(),
+            profile: "standard".to_string(),
+            after_memtest: false,
+            stages: vec![],
+            failed_cores: vec![],
+            edac_ce_count: 0,
+            edac_ue_count: 0,
+            mce_errors: 0,
+            kernel_hw_errors: 0,
+            memtest86plus: None,
+            components: ComponentInventory {
+                board: BoardInfo {
+                    vendor: "ASUS".to_string(),
+                    name: "ProArt X670E".to_string(),
+                    serial: "MB-SN-777".to_string(),
+                    bios_version: "1904".to_string(),
+                    product_uuid: "1111-2222".to_string(),
+                },
+                cpu: CpuInfo {
+                    model: "AMD Ryzen 9 9950X".to_string(),
+                    socket: "AM5".to_string(),
+                    serial: "CPU-SN-9950".to_string(),
+                    processor_id: "40 0F B4 00".to_string(),
+                    cores: 32,
+                },
+                dimms: vec![DimmInfo {
+                    locator: "DIMM_A2".to_string(),
+                    bank_locator: "P0 CHANNEL A".to_string(),
+                    manufacturer: "Corsair".to_string(),
+                    part_number: "CMK64GX5M2B6000Z30".to_string(),
+                    serial: "DIMM-SN-001".to_string(),
+                    size: "32 GB".to_string(),
+                    speed: "6000 MT/s".to_string(),
+                }],
+                gpus: vec!["VGA compatible controller: NVIDIA RTX".to_string()],
+            },
+        };
+
+        write_summary_files(&dir, &summary, "NONE (Hardware Healthy)").unwrap();
+
+        let raw_json = fs::read_to_string(dir.join("summary.json")).unwrap();
+        let parsed: RunSummary = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(parsed.components.board.serial, "MB-SN-777");
+        assert_eq!(parsed.components.cpu.serial, "CPU-SN-9950");
+        assert_eq!(parsed.components.dimms.len(), 1);
+        assert_eq!(parsed.components.dimms[0].serial, "DIMM-SN-001");
+        assert_eq!(parsed.components.dimms[0].locator, "DIMM_A2");
+
+        let report_txt = fs::read_to_string(dir.join("REPORT.txt")).unwrap();
+        assert!(report_txt.contains("=== COMPONENT SERIALS ==="));
+        assert!(report_txt.contains("MB-SN-777"));
+        assert!(report_txt.contains("CPU-SN-9950"));
+        assert!(report_txt.contains("40 0F B4 00"));
+        assert!(report_txt.contains("DIMM_A2"));
+        assert!(report_txt.contains("CMK64GX5M2B6000Z30"));
+        assert!(report_txt.contains("DIMM-SN-001"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
