@@ -28,6 +28,12 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Run unit tests
         run: cargo test --verbose
+      - name: Check appliance-tui formatting, clippy, and tests
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo fmt --check --manifest-path appliance-tui/Cargo.toml
+          cargo clippy --manifest-path appliance-tui/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path appliance-tui/Cargo.toml --verbose
 
   scripts:
     name: Shellcheck and runner tests
@@ -50,6 +56,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
       - name: Install build and QEMU dependencies
         run: |
           sudo apt-get update
@@ -63,13 +71,14 @@ jobs:
             grub-efi-amd64-bin \
             gzip \
             mtools \
+            musl-tools \
             ovmf \
             qemu-system-x86 \
             zstd
       - name: Build burnstick CLI
         run: cargo build --release
       - name: Build appliance image
-        run: sudo bash image/build-image.sh burnstick-x86_64.img
+        run: sudo -E env "PATH=$PATH" bash image/build-image.sh burnstick-x86_64.img
       - name: Validate image with burnstick doctor
         run: ./target/release/burnstick doctor burnstick-x86_64.img
       - name: Patch image for QEMU smoke test

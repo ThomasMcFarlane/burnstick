@@ -67,6 +67,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
       - name: Install image build dependencies
         run: |
           sudo apt-get update
@@ -80,9 +83,10 @@ jobs:
             grub-efi-amd64-bin \
             gzip \
             mtools \
+            musl-tools \
             zstd
       - name: Build and compress burnstick-x86_64.img.zst
-        run: sudo COMPRESS=1 bash image/build-image.sh burnstick-x86_64.img
+        run: sudo -E env "PATH=$PATH" COMPRESS=1 bash image/build-image.sh burnstick-x86_64.img
       - uses: actions/upload-artifact@v4
         with:
           name: appliance-image

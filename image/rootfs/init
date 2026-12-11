@@ -2,6 +2,7 @@
 set -u
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export TERM="${TERM:-linux}"
 
 mkdir -p /proc /sys /dev /dev/pts /dev/shm /run /tmp /mnt/burnlog /mnt/burnboot
 
@@ -62,9 +63,15 @@ while [ "$i" -lt 30 ]; do
     i=$((i + 1))
 done
 
+if [ -x /usr/local/bin/burnstick-tui ]; then
+    /usr/local/bin/burnstick-tui
+    echo "[burnstick] TUI exited. Dropping to shell."
+    exec /bin/sh
+fi
+
 if [ -x /usr/local/bin/burnstick-runner ]; then
     exec /usr/local/bin/burnstick-runner
 fi
 
-echo "ERROR: /usr/local/bin/burnstick-runner not found. Dropping to shell."
+echo "ERROR: /usr/local/bin/burnstick-tui not found. Dropping to shell."
 exec /bin/sh
