@@ -5,6 +5,7 @@ set -euo pipefail
 # Uses mkfs.vfat, mtools, sgdisk, grub-mkstandalone, and cpio (no loop mounts required).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_IMG="${1:-burnstick-x86_64.img}"
 COMPRESS="${COMPRESS:-0}"
 
@@ -127,10 +128,23 @@ for kmod_dir in "${ROOTFS}/lib/modules"/*; do
     fi
 done
 
-# Install burnstick /init and /usr/local/bin/burnstick-runner.
+# Install burnstick /init, /usr/local/bin/burnstick-tui, and /usr/local/bin/burnstick-runner.
 install -m 0755 "${SCRIPT_DIR}/rootfs/init" "${ROOTFS}/init"
 mkdir -p "${ROOTFS}/usr/local/bin"
 install -m 0755 "${SCRIPT_DIR}/rootfs/usr/local/bin/burnstick-runner" "${ROOTFS}/usr/local/bin/burnstick-runner"
+
+TUI_BIN="${BURNSTICK_TUI_BIN:-}"
+if [ -z "$TUI_BIN" ]; then
+    echo "==> Building static burnstick-tui (x86_64-unknown-linux-musl)..."
+    TUI_TARGET_DIR="${WORK_DIR}/tui-target"
+    CARGO_TARGET_DIR="$TUI_TARGET_DIR" cargo build \
+        --release \
+        --manifest-path "${REPO_ROOT}/appliance-tui/Cargo.toml" \
+        --target x86_64-unknown-linux-musl
+    TUI_BIN="${TUI_TARGET_DIR}/x86_64-unknown-linux-musl/release/burnstick-tui"
+fi
+test -x "$TUI_BIN"
+install -m 0755 "$TUI_BIN" "${ROOTFS}/usr/local/bin/burnstick-tui"
 
 INITRAMFS="${WORK_DIR}/initramfs-burnstick.gz"
 echo "==> Packing initramfs..."
