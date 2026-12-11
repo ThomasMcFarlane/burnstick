@@ -75,10 +75,12 @@ jobs:
             ovmf \
             qemu-system-x86 \
             zstd
-      - name: Build burnstick CLI
-        run: cargo build --release
+      - name: Build burnstick CLI and static appliance TUI
+        run: |
+          cargo build --release
+          cargo build --release --manifest-path appliance-tui/Cargo.toml --target x86_64-unknown-linux-musl
       - name: Build appliance image
-        run: sudo -E env "PATH=$PATH" bash image/build-image.sh burnstick-x86_64.img
+        run: sudo BURNSTICK_TUI_BIN="$PWD/appliance-tui/target/x86_64-unknown-linux-musl/release/burnstick-tui" bash image/build-image.sh burnstick-x86_64.img
       - name: Validate image with burnstick doctor
         run: ./target/release/burnstick doctor burnstick-x86_64.img
       - name: Patch image for QEMU smoke test
