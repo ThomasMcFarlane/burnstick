@@ -50,6 +50,49 @@ pub enum Commands {
         /// Write the headless CI smoke profile into BURNLOG/burnstick.conf.
         #[arg(long, hide = true)]
         smoke: bool,
+
+        /// Disable unified Ventoy installation and flash a dedicated 2-partition Burnstick image.
+        #[arg(long)]
+        no_ventoy: bool,
+
+        /// Local Ventoy Linux .tar.gz release archive (downloads the latest GitHub release if omitted).
+        #[arg(long)]
+        ventoy_path: Option<PathBuf>,
+    },
+
+    /// Update BURNBOOT, burnstick.conf, or y-cruncher on an existing stick without touching Ventoy ISOs or BURNLOG history.
+    Reconfigure {
+        /// Target block device or disk image path.
+        #[arg(long)]
+        device: PathBuf,
+
+        /// Optional local .img/.img.zst file or HTTP(S) URL to update BURNBOOT in place.
+        #[arg(long)]
+        image: Option<String>,
+
+        /// Update burnstick.conf to a specific profile (quick, standard, thorough, smoke).
+        #[arg(long)]
+        profile: Option<String>,
+
+        /// Download y-cruncher locally and inject it into BURNLOG (/extras/y-cruncher).
+        #[arg(long)]
+        with_ycruncher: bool,
+
+        /// Local y-cruncher .tar.xz archive or Linux x86_64 ELF binary to inject into BURNLOG.
+        #[arg(long)]
+        ycruncher_path: Option<PathBuf>,
+
+        /// Remove /extras/y-cruncher from BURNLOG if present.
+        #[arg(long)]
+        remove_ycruncher: bool,
+
+        /// Allow modifying a non-removable drive or regular file.
+        #[arg(long)]
+        allow_non_removable: bool,
+
+        /// Skip the interactive confirmation prompt.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
 
     /// Inspect a burnstick .img file and validate GPT, BURNBOOT, and BURNLOG.
@@ -101,6 +144,8 @@ mod tests {
                 allow_non_removable,
                 yes,
                 smoke,
+                no_ventoy,
+                ventoy_path,
             } => {
                 assert_eq!(device, PathBuf::from("/dev/sdb"));
                 assert_eq!(image.as_deref(), Some("burnstick.img"));
@@ -110,6 +155,8 @@ mod tests {
                 assert!(allow_non_removable);
                 assert!(yes);
                 assert!(smoke);
+                assert!(!no_ventoy);
+                assert!(ventoy_path.is_none());
             }
             other => panic!("unexpected command: {other:?}"),
         }
