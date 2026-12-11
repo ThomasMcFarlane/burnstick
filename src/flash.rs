@@ -1,8 +1,13 @@
 use crate::config::{BurnstickConfig, Profile};
 use crate::devices::is_device_removable;
 use crate::gpt_fat::{
-    detect_gpt_free_space, install_into_gpt_free_space, patch_burnlog, sync_file_or_device,
+    detect_gpt_free_space, extract_burnboot_efi, install_into_gpt_free_space, patch_burnlog,
+    replace_burnboot_in_place, sync_file_or_device, update_burnlog_in_place,
     MIN_GPT_FREE_SPACE_BYTES, SECTOR_SIZE,
+};
+use crate::ventoy::{
+    fetch_and_extract_latest_ventoy, flash_unified_ventoy_disk, load_ventoy_payload_from_path,
+    update_ventoy_burnstick_launcher,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -26,6 +31,38 @@ pub struct FlashOptions {
     pub allow_non_removable: bool,
     pub yes: bool,
     pub smoke: bool,
+    pub no_ventoy: bool,
+    pub ventoy_path: Option<PathBuf>,
+}
+
+/// Options for updating an existing burnstick USB drive in place without touching
+/// `Ventoy` ISOs or `BURNLOG` run history.
+#[derive(Debug, Clone, Default)]
+pub struct ReconfigureOptions {
+    /// Optional burnstick image path or URL used to replace `BURNBOOT` in place.
+    pub image: Option<String>,
+    /// Optional updated configuration written to `BURNLOG/burnstick.conf`.
+    pub config: Option<BurnstickConfig>,
+    /// Download y-cruncher locally and inject it into `BURNLOG/extras/y-cruncher`.
+    pub with_ycruncher: bool,
+    /// Local y-cruncher `.tar.xz` archive or Linux x86_64 ELF binary to inject.
+    pub ycruncher_path: Option<PathBuf>,
+    /// Remove `BURNLOG/extras/y-cruncher` if present.
+    pub remove_ycruncher: bool,
+    /// Allow modifying a non-removable drive or regular file.
+    pub allow_non_removable: bool,
+    /// Skip the interactive confirmation prompt.
+    pub yes: bool,
+}
+
+/// Summary of changes applied by [`reconfigure_stick`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconfigureReport {
+    pub updated_burnboot: bool,
+    pub updated_config: bool,
+    pub updated_ycruncher: bool,
+    pub removed_ycruncher: bool,
+    pub updated_ventoy_launcher: bool,
 }
 
 pub fn run_flash(opts: FlashOptions) -> Result<()> {
@@ -125,13 +162,140 @@ pub fn run_flash(opts: FlashOptions) -> Result<()> {
 
     let temp_img = stage_and_patch_image(&opts)?;
 
-    // Write raw image to target device with progress, sync_all(), and GPT read-back verification.
+    // Whole-disk flash installs unified Ventoy + Burnstick 4-partition GPT by default.
+    // Disable Ventoy when --no-ventoy is passed, or during headless CI --smoke unless --ventoy-path is given.
+    let use_ventoy = !opts.no_ventoy && (!opts.smoke || opts.ventoy_path.is_some());
+    if use_ventoy {
+        let payload = if let Some(local_ventoy) = &opts.ventoy_path {
+            println!("Loading local Ventoy archive {}...", local_ventoy.display());
+            load_ventoy_payload_from_path(local_ventoy)?
+        } else {
+            let (_rel, payload) = fetch_and_extract_latest_ventoy()?;
+            payload
+        };
+
+        let report = flash_unified_ventoy_disk(temp_img.path(), &opts.device, &payload)?;
+        println!(
+            "Unified Ventoy + Burnstick flash complete on {}.",
+            opts.device.display()
+        );
+        println!(
+            "  Partition {}: 'Ventoy' (LBA {}..{}, {:.1} MiB)",
+            report.ventoy.index,
+            report.ventoy.first_lba,
+            report.ventoy.last_lba,
+            report.ventoy.byte_len() as f64 / (1024.0 * 1024.0)
+        );
+        println!(
+            "  Partition {}: 'VTOYEFI' (LBA {}..{}, {:.1} MiB, EFI)",
+            report.vtoyefi.index,
+            report.vtoyefi.first_lba,
+            report.vtoyefi.last_lba,
+            report.vtoyefi.byte_len() as f64 / (1024.0 * 1024.0)
+        );
+        println!(
+            "  Partition {}: 'BURNBOOT' (LBA {}..{}, {:.1} MiB, EFI)",
+            report.burnboot.index,
+            report.burnboot.first_lba,
+            report.burnboot.last_lba,
+            report.burnboot.byte_len() as f64 / (1024.0 * 1024.0)
+        );
+        println!(
+            "  Partition {}: 'BURNLOG' (LBA {}..{}, {:.1} MiB)",
+            report.burnlog.index,
+            report.burnlog.first_lba,
+            report.burnlog.last_lba,
+            report.burnlog.byte_len() as f64 / (1024.0 * 1024.0)
+        );
+        return Ok(());
+    }
+
+    // Write raw 2-partition image to target device with progress, sync_all(), and GPT read-back verification.
     write_and_verify_device(temp_img.path(), &opts.device)?;
     println!(
         "Flash complete and GPT header verified on {}.",
         opts.device.display()
     );
     Ok(())
+}
+
+/// Update `BURNBOOT`, `burnstick.conf`, or `/extras/y-cruncher` on an existing stick in place
+/// without modifying `Ventoy` ISOs or `BURNLOG` machine/run history.
+pub fn reconfigure_stick(device: &Path, opts: ReconfigureOptions) -> Result<ReconfigureReport> {
+    if opts.image.is_none()
+        && opts.config.is_none()
+        && !opts.with_ycruncher
+        && opts.ycruncher_path.is_none()
+        && !opts.remove_ycruncher
+    {
+        bail!("nothing to reconfigure: specify --image, --profile, --with-ycruncher, --ycruncher-path, or --remove-ycruncher");
+    }
+
+    if opts.remove_ycruncher && (opts.with_ycruncher || opts.ycruncher_path.is_some()) {
+        bail!("cannot combine --remove-ycruncher with --with-ycruncher or --ycruncher-path");
+    }
+
+    guard_device_and_confirm(
+        device,
+        opts.allow_non_removable,
+        opts.yes,
+        "This will update Burnstick boot/config files (preserving Ventoy ISOs and BURNLOG history) on",
+    )?;
+
+    let mut report = ReconfigureReport {
+        updated_burnboot: false,
+        updated_config: false,
+        updated_ycruncher: false,
+        removed_ycruncher: false,
+        updated_ventoy_launcher: false,
+    };
+
+    if let Some(image_spec) = &opts.image {
+        let mut temp_img = NamedTempFile::new().context("create temporary raw image file")?;
+        acquire_raw_image_spec(Some(image_spec), temp_img.as_file_mut())?;
+        temp_img.as_file_mut().flush()?;
+
+        replace_burnboot_in_place(temp_img.path(), device)?;
+        report.updated_burnboot = true;
+
+        if let Some(efi_bytes) = extract_burnboot_efi(temp_img.path())? {
+            if update_ventoy_burnstick_launcher(device, &efi_bytes)? {
+                report.updated_ventoy_launcher = true;
+            }
+        }
+    }
+
+    let ycruncher_bytes = if let Some(local_path) = &opts.ycruncher_path {
+        Some(load_ycruncher_from_path(local_path)?)
+    } else if opts.with_ycruncher {
+        Some(download_and_extract_ycruncher(DEFAULT_YCRUNCHER_URL)?)
+    } else {
+        None
+    };
+
+    if opts.config.is_some() || ycruncher_bytes.is_some() || opts.remove_ycruncher {
+        let conf_text = opts.config.as_ref().map(|c| c.to_conf_string());
+        let grub_override = opts.config.as_ref().map(|cfg| {
+            format!(
+                "set MEMTEST_PASSES={}\nset AUTO_REBOOT_AFTER_MEMTEST={}\n",
+                cfg.memtest_passes,
+                if cfg.auto_reboot_after_memtest { 1 } else { 0 }
+            )
+        });
+
+        let removed = update_burnlog_in_place(
+            device,
+            conf_text.as_deref(),
+            grub_override.as_deref(),
+            ycruncher_bytes.as_deref(),
+            opts.remove_ycruncher,
+        )?;
+        report.updated_config = opts.config.is_some();
+        report.updated_ycruncher = ycruncher_bytes.is_some();
+        report.removed_ycruncher = removed;
+    }
+
+    Ok(report)
 }
 
 fn guard_device_and_confirm(
@@ -210,7 +374,11 @@ fn stage_and_patch_image(opts: &FlashOptions) -> Result<NamedTempFile> {
 }
 
 fn acquire_raw_image(opts: &FlashOptions, dest: &mut File) -> Result<()> {
-    match &opts.image {
+    acquire_raw_image_spec(opts.image.as_deref(), dest)
+}
+
+fn acquire_raw_image_spec(image: Option<&str>, dest: &mut File) -> Result<()> {
+    match image {
         Some(spec) if spec.starts_with("http://") || spec.starts_with("https://") => {
             println!("Downloading image from {spec}...");
             let mut tmp_dl = NamedTempFile::new()?;
@@ -463,5 +631,209 @@ mod tests {
         let elf = b"\x7fELF\x02\x01\x01\x00test";
         let out = extract_ycruncher_bytes(elf, "y-cruncher").unwrap();
         assert_eq!(out, elf);
+    }
+
+    #[test]
+    fn reconfigure_stick_updates_boot_config_and_ycruncher_preserving_ventoy_and_history() {
+        use crate::gpt_fat::{
+            inspect_burnlog, test_helpers::create_synthetic_image, GptTable, SliceIo,
+        };
+        use crate::ventoy::{flash_unified_ventoy_disk, VentoyPayload};
+        use fatfs::{FileSystem, FsOptions};
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let src_v1 = dir.path().join("burnstick-v1.img");
+        let src_v2 = dir.path().join("burnstick-v2.img");
+        let stick = dir.path().join("unified-stick.img");
+
+        create_synthetic_image(&src_v1).unwrap();
+        create_synthetic_image(&src_v2).unwrap();
+
+        // Populate distinct EFI binaries in v1 and v2 BURNBOOT.
+        for (img_path, efi_bytes) in [
+            (&src_v1, b"MZ\x90\x00BURNSTICK_EFI_V1".as_slice()),
+            (&src_v2, b"MZ\x90\x00BURNSTICK_EFI_V2_UPDATED".as_slice()),
+        ] {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(img_path)
+                .unwrap();
+            let gpt = GptTable::read_from(&mut f).unwrap();
+            let boot = gpt.find_by_name("BURNBOOT").unwrap().clone();
+            let slice = SliceIo::new(&mut f, boot.byte_offset(), boot.byte_len()).unwrap();
+            let fs = FileSystem::new(slice, FsOptions::new()).unwrap();
+            {
+                let efi = fs.root_dir().create_dir("EFI").unwrap();
+                let bs = efi.create_dir("burnstick").unwrap();
+                let mut ef = bs.create_file("grubx64.efi").unwrap();
+                ef.write_all(efi_bytes).unwrap();
+            }
+            fs.unmount().unwrap();
+        }
+
+        let initial_cfg = BurnstickConfig::for_profile(Profile::Quick);
+        patch_burnlog(&src_v1, &initial_cfg.to_conf_string(), None, None).unwrap();
+
+        {
+            let f = File::create(&stick).unwrap();
+            f.set_len(128 * 1024 * 1024).unwrap();
+        }
+        let payload = VentoyPayload {
+            boot_img: vec![0x90u8; 512],
+            core_img: None,
+            vtoyefi_img: vec![0x42u8; 2 * 1024 * 1024],
+        };
+        flash_unified_ventoy_disk(&src_v1, &stick, &payload).unwrap();
+
+        // Plant a user ISO on Ventoy and a historical run file in BURNLOG.
+        let iso_data = b"FAKE_LINUX_ISO_CONTENT_MUST_SURVIVE";
+        let history_data = b"{\"run_id\":\"20261210T010000Z\",\"status\":\"PASS\"}";
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&stick)
+                .unwrap();
+            let gpt = GptTable::read_from(&mut f).unwrap();
+
+            let ventoy = gpt.find_by_name("Ventoy").unwrap().clone();
+            {
+                let slice = SliceIo::new(&mut f, ventoy.byte_offset(), ventoy.byte_len()).unwrap();
+                let fs = FileSystem::new(slice, FsOptions::new()).unwrap();
+                {
+                    let mut iso = fs.root_dir().create_file("ubuntu.iso").unwrap();
+                    iso.write_all(iso_data).unwrap();
+                }
+                fs.unmount().unwrap();
+            }
+
+            let burnlog = gpt.find_by_name("BURNLOG").unwrap().clone();
+            {
+                let slice =
+                    SliceIo::new(&mut f, burnlog.byte_offset(), burnlog.byte_len()).unwrap();
+                let fs = FileSystem::new(slice, FsOptions::new()).unwrap();
+                {
+                    let m = fs
+                        .root_dir()
+                        .create_dir("machines")
+                        .unwrap()
+                        .create_dir("deadbeef1234")
+                        .unwrap();
+                    let r = m
+                        .create_dir("runs")
+                        .unwrap()
+                        .create_dir("20261210T010000Z")
+                        .unwrap();
+                    let mut sf = r.create_file("summary.json").unwrap();
+                    sf.write_all(history_data).unwrap();
+                }
+                fs.unmount().unwrap();
+            }
+        }
+
+        // Write a fake y-cruncher ELF on disk.
+        let yc_file = dir.path().join("y-cruncher");
+        let fake_yc = b"\x7fELF_FAKE_YCRUNCHER_BINARY";
+        fs::write(&yc_file, fake_yc).unwrap();
+
+        // 1. Reconfigure BURNBOOT + config + inject y-cruncher.
+        let new_cfg = BurnstickConfig::for_profile(Profile::Thorough);
+        let rep = reconfigure_stick(
+            &stick,
+            ReconfigureOptions {
+                image: Some(src_v2.to_string_lossy().to_string()),
+                config: Some(new_cfg.clone()),
+                with_ycruncher: false,
+                ycruncher_path: Some(yc_file),
+                remove_ycruncher: false,
+                allow_non_removable: true,
+                yes: true,
+            },
+        )
+        .unwrap();
+
+        assert!(rep.updated_burnboot);
+        assert!(rep.updated_config);
+        assert!(rep.updated_ycruncher);
+        assert!(!rep.removed_ycruncher);
+        assert!(rep.updated_ventoy_launcher);
+
+        // Verify updated config + y-cruncher.
+        let (conf_after, yc_after) = inspect_burnlog(&stick).unwrap();
+        assert_eq!(
+            conf_after.as_deref(),
+            Some(new_cfg.to_conf_string().as_str())
+        );
+        assert_eq!(yc_after, Some(fake_yc.len() as u64));
+
+        // Verify Ventoy ISO and BURNLOG history survived, and /burnstick.efi was updated.
+        {
+            let mut f = File::open(&stick).unwrap();
+            let gpt = GptTable::read_from(&mut f).unwrap();
+
+            let ventoy = gpt.find_by_name("Ventoy").unwrap().clone();
+            {
+                let slice = SliceIo::new(&mut f, ventoy.byte_offset(), ventoy.byte_len()).unwrap();
+                let fs = FileSystem::new(slice, FsOptions::new()).unwrap();
+                let mut iso_read = Vec::new();
+                fs.root_dir()
+                    .open_file("ubuntu.iso")
+                    .unwrap()
+                    .read_to_end(&mut iso_read)
+                    .unwrap();
+                assert_eq!(iso_read, iso_data);
+
+                let mut efi_read = Vec::new();
+                fs.root_dir()
+                    .open_file("burnstick.efi")
+                    .unwrap()
+                    .read_to_end(&mut efi_read)
+                    .unwrap();
+                assert_eq!(efi_read, b"MZ\x90\x00BURNSTICK_EFI_V2_UPDATED");
+            }
+
+            let burnlog = gpt.find_by_name("BURNLOG").unwrap().clone();
+            {
+                let slice =
+                    SliceIo::new(&mut f, burnlog.byte_offset(), burnlog.byte_len()).unwrap();
+                let fs = FileSystem::new(slice, FsOptions::new()).unwrap();
+                let mut hist_read = Vec::new();
+                fs.root_dir()
+                    .open_dir("machines")
+                    .unwrap()
+                    .open_dir("deadbeef1234")
+                    .unwrap()
+                    .open_dir("runs")
+                    .unwrap()
+                    .open_dir("20261210T010000Z")
+                    .unwrap()
+                    .open_file("summary.json")
+                    .unwrap()
+                    .read_to_end(&mut hist_read)
+                    .unwrap();
+                assert_eq!(hist_read, history_data);
+            }
+        }
+
+        // 2. Remove y-cruncher via reconfigure_stick.
+        let rep2 = reconfigure_stick(
+            &stick,
+            ReconfigureOptions {
+                remove_ycruncher: true,
+                allow_non_removable: true,
+                yes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rep2.removed_ycruncher);
+        let (conf_after2, yc_after2) = inspect_burnlog(&stick).unwrap();
+        assert_eq!(
+            conf_after2.as_deref(),
+            Some(new_cfg.to_conf_string().as_str())
+        );
+        assert!(yc_after2.is_none());
     }
 }

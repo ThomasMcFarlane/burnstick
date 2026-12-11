@@ -1,15 +1,9 @@
-mod cli;
-mod config;
-mod devices;
-mod doctor;
-mod flash;
-mod gpt_fat;
-mod logs;
-
 use anyhow::Result;
+use burnstick::cli::{Cli, Commands};
+use burnstick::config::{BurnstickConfig, Profile};
+use burnstick::flash::{FlashOptions, ReconfigureOptions};
+use burnstick::{devices, doctor, flash, logs};
 use clap::Parser;
-use cli::{Cli, Commands};
-use flash::FlashOptions;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -36,6 +30,8 @@ fn main() -> Result<()> {
             allow_non_removable,
             yes,
             smoke,
+            no_ventoy,
+            ventoy_path,
         } => flash::run_flash(FlashOptions {
             device,
             image,
@@ -45,7 +41,46 @@ fn main() -> Result<()> {
             allow_non_removable,
             yes,
             smoke,
+            no_ventoy,
+            ventoy_path,
         }),
+        Commands::Reconfigure {
+            device,
+            image,
+            profile,
+            with_ycruncher,
+            ycruncher_path,
+            remove_ycruncher,
+            allow_non_removable,
+            yes,
+        } => {
+            let config = match profile {
+                Some(p) => Some(BurnstickConfig::for_profile(Profile::parse(&p)?)),
+                None => None,
+            };
+            let report = flash::reconfigure_stick(
+                &device,
+                ReconfigureOptions {
+                    image,
+                    config,
+                    with_ycruncher,
+                    ycruncher_path,
+                    remove_ycruncher,
+                    allow_non_removable,
+                    yes,
+                },
+            )?;
+            println!("Reconfigure complete on {}:", device.display());
+            println!("  BURNBOOT updated: {}", report.updated_burnboot);
+            println!(
+                "  Ventoy launcher updated: {}",
+                report.updated_ventoy_launcher
+            );
+            println!("  burnstick.conf updated: {}", report.updated_config);
+            println!("  y-cruncher injected: {}", report.updated_ycruncher);
+            println!("  y-cruncher removed: {}", report.removed_ycruncher);
+            Ok(())
+        }
         Commands::Doctor { image } => doctor::run_doctor(&image),
         Commands::Logs { path, machine } => {
             let passed = logs::run_logs_command(&path, machine.as_deref())?;

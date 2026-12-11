@@ -197,7 +197,7 @@ impl GptTable {
     }
 }
 
-fn encode_utf16le_name(name: &str) -> [u8; 72] {
+pub(crate) fn encode_utf16le_name(name: &str) -> [u8; 72] {
     let mut out = [0u8; 72];
     for (i, u) in name.encode_utf16().take(36).enumerate() {
         let b = u.to_le_bytes();
@@ -207,7 +207,7 @@ fn encode_utf16le_name(name: &str) -> [u8; 72] {
     out
 }
 
-fn derive_partition_guid(disk_guid: &[u8; 16], label: &str) -> [u8; 16] {
+pub(crate) fn derive_partition_guid(disk_guid: &[u8; 16], label: &str) -> [u8; 16] {
     let mut hasher = Sha256::new();
     hasher.update(disk_guid);
     hasher.update(label.as_bytes());
@@ -220,7 +220,7 @@ fn derive_partition_guid(disk_guid: &[u8; 16], label: &str) -> [u8; 16] {
     guid
 }
 
-fn align_up(value: u64, align: u64) -> u64 {
+pub(crate) fn align_up(value: u64, align: u64) -> u64 {
     if align == 0 {
         return value;
     }
@@ -559,7 +559,7 @@ pub fn install_into_gpt_free_space(
     })
 }
 
-fn copy_range(
+pub(crate) fn copy_range(
     src: &mut File,
     src_offset: u64,
     dst: &mut File,
@@ -664,6 +664,25 @@ pub fn patch_burnlog(
     grub_override: Option<&str>,
     ycruncher_binary: Option<&[u8]>,
 ) -> Result<()> {
+    update_burnlog_in_place(
+        image_path,
+        Some(burnstick_conf),
+        grub_override,
+        ycruncher_binary,
+        false,
+    )?;
+    Ok(())
+}
+
+/// Update `BURNLOG` in place without touching existing machine or run history.
+/// Returns `true` if `/extras/y-cruncher` was removed.
+pub fn update_burnlog_in_place(
+    image_path: &Path,
+    burnstick_conf: Option<&str>,
+    grub_override: Option<&str>,
+    ycruncher_binary: Option<&[u8]>,
+    remove_ycruncher: bool,
+) -> Result<bool> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -676,17 +695,18 @@ pub fn patch_burnlog(
         .ok_or_else(|| anyhow!("BURNLOG partition not found in GPT"))?
         .clone();
 
+    let mut removed = false;
     let slice = SliceIo::new(&mut file, burnlog.byte_offset(), burnlog.byte_len())?;
     let fs = FileSystem::new(slice, FsOptions::new()).context("open BURNLOG FAT filesystem")?;
     {
         let root = fs.root_dir();
 
-        {
+        if let Some(conf_text) = burnstick_conf {
             let mut conf_file = root
                 .create_file("burnstick.conf")
                 .context("create /burnstick.conf in BURNLOG")?;
             conf_file.truncate()?;
-            conf_file.write_all(burnstick_conf.as_bytes())?;
+            conf_file.write_all(conf_text.as_bytes())?;
             conf_file.flush()?;
         }
 
@@ -699,7 +719,13 @@ pub fn patch_burnlog(
             grub_file.flush()?;
         }
 
-        if let Some(binary_bytes) = ycruncher_binary {
+        if remove_ycruncher {
+            if let Ok(extras) = root.open_dir("extras") {
+                if extras.remove("y-cruncher").is_ok() {
+                    removed = true;
+                }
+            }
+        } else if let Some(binary_bytes) = ycruncher_binary {
             let extras = root
                 .create_dir("extras")
                 .context("ensure /extras directory in BURNLOG")?;
@@ -714,7 +740,95 @@ pub fn patch_burnlog(
 
     fs.unmount().context("flush BURNLOG filesystem")?;
     sync_file_or_device(&file)?;
+    Ok(removed)
+}
+
+/// Replace the `BURNBOOT` partition payload in place on an existing burnstick device
+/// without modifying `Ventoy`, `VTOYEFI`, or `BURNLOG`.
+pub fn replace_burnboot_in_place(source_img: &Path, target_dev: &Path) -> Result<()> {
+    let mut src =
+        File::open(source_img).with_context(|| format!("open source {}", source_img.display()))?;
+    let src_gpt = GptTable::read_from(&mut src).context("parse source burnstick GPT")?;
+    if !src_gpt.header_crc_valid || !src_gpt.entries_crc_valid {
+        bail!("source burnstick image has invalid GPT CRCs");
+    }
+    let src_burnboot = src_gpt
+        .find_by_name("BURNBOOT")
+        .ok_or_else(|| anyhow!("source image is missing BURNBOOT partition"))?
+        .clone();
+
+    let mut dst = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(target_dev)
+        .with_context(|| format!("open target device {}", target_dev.display()))?;
+    let dst_gpt = GptTable::read_from(&mut dst)
+        .context("target device does not have a valid GPT partition table")?;
+    if !dst_gpt.header_crc_valid || !dst_gpt.entries_crc_valid {
+        bail!("target device GPT CRC validation failed; refusing to modify disk");
+    }
+    let dst_burnboot = dst_gpt
+        .find_by_name("BURNBOOT")
+        .ok_or_else(|| anyhow!("target device is missing BURNBOOT partition"))?
+        .clone();
+
+    if dst_burnboot.sector_len() < src_burnboot.sector_len() {
+        bail!(
+            "existing BURNBOOT partition ({} sectors) is smaller than source ({} sectors)",
+            dst_burnboot.sector_len(),
+            src_burnboot.sector_len()
+        );
+    }
+
+    copy_range(
+        &mut src,
+        src_burnboot.byte_offset(),
+        &mut dst,
+        dst_burnboot.byte_offset(),
+        src_burnboot.byte_len(),
+    )
+    .context("write updated BURNBOOT partition payload")?;
+    dst.flush()?;
+    sync_file_or_device(&dst).context("sync target device")?;
     Ok(())
+}
+
+/// Extract the UEFI bootloader binary (`/EFI/burnstick/grubx64.efi`, falling back to
+/// `/EFI/BOOT/BOOTX64.EFI`) from the `BURNBOOT` partition of a burnstick image.
+pub fn extract_burnboot_efi(source_img: &Path) -> Result<Option<Vec<u8>>> {
+    let mut file =
+        File::open(source_img).with_context(|| format!("open image {}", source_img.display()))?;
+    let gpt = GptTable::read_from(&mut file)?;
+    let burnboot = gpt
+        .find_by_name("BURNBOOT")
+        .ok_or_else(|| anyhow!("BURNBOOT partition not found in GPT"))?
+        .clone();
+
+    let slice = SliceIo::new(&mut file, burnboot.byte_offset(), burnboot.byte_len())?;
+    let fs = FileSystem::new(slice, FsOptions::new()).context("open BURNBOOT FAT filesystem")?;
+    let root = fs.root_dir();
+
+    let Ok(efi_dir) = root.open_dir("EFI") else {
+        return Ok(None);
+    };
+
+    if let Ok(bs_dir) = efi_dir.open_dir("burnstick") {
+        if let Ok(mut f) = bs_dir.open_file("grubx64.efi") {
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes)?;
+            return Ok(Some(bytes));
+        }
+    }
+
+    if let Ok(boot_dir) = efi_dir.open_dir("BOOT") {
+        if let Ok(mut f) = boot_dir.open_file("BOOTX64.EFI") {
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes)?;
+            return Ok(Some(bytes));
+        }
+    }
+
+    Ok(None)
 }
 
 /// Inspect the `BURNLOG` partition in an image: return `burnstick.conf` and whether `/extras/y-cruncher` exists.
