@@ -7,6 +7,64 @@ use std::path::Path;
 use std::process::Command;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DimmInfo {
+    #[serde(default)]
+    pub locator: String,
+    #[serde(default)]
+    pub bank_locator: String,
+    #[serde(default)]
+    pub manufacturer: String,
+    #[serde(default)]
+    pub part_number: String,
+    #[serde(default)]
+    pub serial: String,
+    #[serde(default)]
+    pub size: String,
+    #[serde(default)]
+    pub speed: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CpuInfo {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub socket: String,
+    #[serde(default)]
+    pub serial: String,
+    #[serde(default)]
+    pub processor_id: String,
+    #[serde(default)]
+    pub cores: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BoardInfo {
+    #[serde(default)]
+    pub vendor: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub serial: String,
+    #[serde(default)]
+    pub bios_version: String,
+    #[serde(default)]
+    pub product_uuid: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComponentInventory {
+    #[serde(default)]
+    pub board: BoardInfo,
+    #[serde(default)]
+    pub cpu: CpuInfo,
+    #[serde(default)]
+    pub dimms: Vec<DimmInfo>,
+    #[serde(default)]
+    pub gpus: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HardwareInfo {
     pub machine_hash: String,
     pub product_uuid: String,
@@ -23,23 +81,32 @@ pub struct HardwareInfo {
     pub dimm_sizes: Vec<String>,
     pub dimm_serials: Vec<String>,
     pub pci_gpus: Vec<String>,
+    #[serde(default)]
+    pub components: ComponentInventory,
     pub first_seen: String,
     pub last_seen: String,
 }
 
 impl HardwareInfo {
     /// Compute deterministic 12-character hex `MACHINE_HASH` from DMI, CPU, DIMMs, and GPUs.
-    /// Swapping even a single DIMM (size or serial) changes the hash.
+    /// Swapping even a single DIMM (serial, part number, size, or slot) changes the hash.
     pub fn compute_hash(&self) -> String {
         let mut sizes = self.dimm_sizes.clone();
         sizes.sort();
         let mut serials = self.dimm_serials.clone();
         serials.sort();
+        let mut dimm_details: Vec<String> = self
+            .components
+            .dimms
+            .iter()
+            .map(|d| format!("{}|{}|{}|{}", d.locator, d.part_number, d.serial, d.size))
+            .collect();
+        dimm_details.sort();
         let mut gpus = self.pci_gpus.clone();
         gpus.sort();
 
         let canonical = format!(
-            "product_uuid={}\nboard_serial={}\nboard_name={}\ncpu_model={}\ndimm_count={}\ndimm_sizes={}\ndimm_serials={}\npci_gpus={}\n",
+            "product_uuid={}\nboard_serial={}\nboard_name={}\ncpu_model={}\ndimm_count={}\ndimm_sizes={}\ndimm_serials={}\ndimm_details={}\npci_gpus={}\n",
             self.product_uuid,
             self.board_serial,
             self.board_name,
@@ -47,6 +114,7 @@ impl HardwareInfo {
             self.dimm_count,
             sizes.join(","),
             serials.join(","),
+            dimm_details.join(","),
             gpus.join(","),
         );
         let digest = Sha256::digest(canonical.as_bytes());
@@ -74,37 +142,56 @@ impl HardwareInfo {
     }
 }
 
-/// Parse `dmidecode -t memory` output into `(dimm_count, dimm_sizes, dimm_serials)`.
-pub fn parse_dmidecode_memory(output: &str) -> (u32, Vec<String>, Vec<String>) {
-    let mut dimm_count = 0u32;
-    let mut sizes = Vec::new();
-    let mut serials = Vec::new();
+fn clean_dmi_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let ignored = matches!(
+        lower.as_str(),
+        "not specified"
+            | "none"
+            | "unknown"
+            | "no dimm"
+            | "00000000"
+            | "to be filled by o.e.m."
+            | "default string"
+            | "n/a"
+            | "not present"
+            | "no module installed"
+    );
+    if ignored {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
+}
 
+/// Parse `dmidecode -t memory` output into detailed [`DimmInfo`] entries for every populated slot.
+pub fn parse_dmidecode_dimms(output: &str) -> Vec<DimmInfo> {
+    let mut dimms = Vec::new();
     let mut in_device = false;
     let mut current_size: Option<String> = None;
-    let mut current_serial = String::new();
+    let mut current = DimmInfo::default();
+    let mut configured_speed = String::new();
 
     let flush = |in_dev: bool,
                  cur_size: &mut Option<String>,
-                 cur_serial: &mut String,
-                 count: &mut u32,
-                 out_sizes: &mut Vec<String>,
-                 out_serials: &mut Vec<String>| {
+                 cur: &mut DimmInfo,
+                 cfg_speed: &mut String,
+                 out: &mut Vec<DimmInfo>| {
         if in_dev {
             if let Some(sz) = cur_size.take() {
-                *count += 1;
-                out_sizes.push(sz);
-                let trimmed = cur_serial.trim();
-                let ignored = matches!(
-                    trimmed,
-                    "" | "Not Specified" | "None" | "Unknown" | "NO DIMM" | "00000000"
-                );
-                if !ignored {
-                    out_serials.push(trimmed.to_string());
+                cur.size = sz;
+                if cur.speed.is_empty() && !cfg_speed.is_empty() {
+                    cur.speed = std::mem::take(cfg_speed);
                 }
+                out.push(std::mem::take(cur));
             }
         }
-        cur_serial.clear();
+        *cur = DimmInfo::default();
+        cfg_speed.clear();
     };
 
     for line in output.lines() {
@@ -112,10 +199,9 @@ pub fn parse_dmidecode_memory(output: &str) -> (u32, Vec<String>, Vec<String>) {
             flush(
                 in_device,
                 &mut current_size,
-                &mut current_serial,
-                &mut dimm_count,
-                &mut sizes,
-                &mut serials,
+                &mut current,
+                &mut configured_speed,
+                &mut dimms,
             );
             in_device = true;
             continue;
@@ -124,10 +210,9 @@ pub fn parse_dmidecode_memory(output: &str) -> (u32, Vec<String>, Vec<String>) {
             flush(
                 in_device,
                 &mut current_size,
-                &mut current_serial,
-                &mut dimm_count,
-                &mut sizes,
-                &mut serials,
+                &mut current,
+                &mut configured_speed,
+                &mut dimms,
             );
             in_device = false;
             continue;
@@ -146,23 +231,104 @@ pub fn parse_dmidecode_memory(output: &str) -> (u32, Vec<String>, Vec<String>) {
             {
                 current_size = Some(val.to_string());
             }
+        } else if let Some(rest) = trimmed.strip_prefix("Locator:") {
+            current.locator = clean_dmi_value(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("Bank Locator:") {
+            current.bank_locator = clean_dmi_value(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("Manufacturer:") {
+            current.manufacturer = clean_dmi_value(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("Part Number:") {
+            current.part_number = clean_dmi_value(rest);
         } else if let Some(rest) = trimmed.strip_prefix("Serial Number:") {
-            current_serial = rest.trim().to_string();
+            current.serial = clean_dmi_value(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("Speed:") {
+            current.speed = clean_dmi_value(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("Configured Memory Speed:") {
+            configured_speed = clean_dmi_value(rest);
         }
     }
 
     flush(
         in_device,
         &mut current_size,
-        &mut current_serial,
-        &mut dimm_count,
-        &mut sizes,
-        &mut serials,
+        &mut current,
+        &mut configured_speed,
+        &mut dimms,
     );
 
+    dimms
+}
+
+/// Parse `dmidecode -t memory` output into `(dimm_count, dimm_sizes, dimm_serials)`.
+#[cfg(test)]
+pub fn parse_dmidecode_memory(output: &str) -> (u32, Vec<String>, Vec<String>) {
+    let dimms = parse_dmidecode_dimms(output);
+    let dimm_count = dimms.len() as u32;
+    let mut sizes: Vec<String> = dimms.iter().map(|d| d.size.clone()).collect();
+    let mut serials: Vec<String> = dimms
+        .iter()
+        .filter(|d| !d.serial.is_empty())
+        .map(|d| d.serial.clone())
+        .collect();
     sizes.sort();
     serials.sort();
     (dimm_count, sizes, serials)
+}
+
+/// Parse `dmidecode -t processor` output into [`CpuInfo`] for the first populated processor.
+pub fn parse_dmidecode_processor(output: &str) -> CpuInfo {
+    let mut best: Option<CpuInfo> = None;
+    let mut in_proc = false;
+    let mut populated = true;
+    let mut cur = CpuInfo::default();
+
+    let flush = |in_p: bool, is_pop: bool, current: &mut CpuInfo, chosen: &mut Option<CpuInfo>| {
+        if in_p && is_pop {
+            let has_data = !current.model.is_empty()
+                || !current.socket.is_empty()
+                || !current.serial.is_empty()
+                || !current.processor_id.is_empty();
+            if has_data && chosen.is_none() {
+                *chosen = Some(std::mem::take(current));
+            }
+        }
+        *current = CpuInfo::default();
+    };
+
+    for line in output.lines() {
+        if line.starts_with("Processor Information") {
+            flush(in_proc, populated, &mut cur, &mut best);
+            in_proc = true;
+            populated = true;
+            continue;
+        }
+        if line.trim().is_empty() {
+            flush(in_proc, populated, &mut cur, &mut best);
+            in_proc = false;
+            populated = true;
+            continue;
+        }
+        if !in_proc {
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Status:") {
+            if rest.to_ascii_lowercase().contains("unpopulated") {
+                populated = false;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Socket Designation:") {
+            cur.socket = clean_dmi_value(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("Version:") {
+            cur.model = clean_dmi_value(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("Serial Number:") {
+            cur.serial = clean_dmi_value(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("ID:") {
+            cur.processor_id = clean_dmi_value(rest);
+        }
+    }
+
+    flush(in_proc, populated, &mut cur, &mut best);
+    best.unwrap_or_default()
 }
 
 fn read_dmi_field(dmi_dir: &Path, field: &str) -> String {
@@ -194,6 +360,16 @@ pub fn collect_hardware_info(dmi_dir: &Path) -> HardwareInfo {
             }
         }
     }
+    let mut dmi_cpu = CpuInfo::default();
+    if let Ok(out) = Command::new("dmidecode").args(["-t", "processor"]).output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            dmi_cpu = parse_dmidecode_processor(&text);
+        }
+    }
+    if hw.cpu_model.is_empty() && !dmi_cpu.model.is_empty() {
+        hw.cpu_model = dmi_cpu.model.clone();
+    }
     if hw.cpu_model.is_empty() {
         hw.cpu_model = std::env::consts::ARCH.to_string();
     }
@@ -215,11 +391,20 @@ pub fn collect_hardware_info(dmi_dir: &Path) -> HardwareInfo {
         }
     }
 
+    let mut dimms = Vec::new();
     if let Ok(out) = Command::new("dmidecode").args(["-t", "memory"]).output() {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
-            let (count, sizes, serials) = parse_dmidecode_memory(&text);
-            hw.dimm_count = count;
+            dimms = parse_dmidecode_dimms(&text);
+            hw.dimm_count = dimms.len() as u32;
+            let mut sizes: Vec<String> = dimms.iter().map(|d| d.size.clone()).collect();
+            let mut serials: Vec<String> = dimms
+                .iter()
+                .filter(|d| !d.serial.is_empty())
+                .map(|d| d.serial.clone())
+                .collect();
+            sizes.sort();
+            serials.sort();
             hw.dimm_sizes = sizes;
             hw.dimm_serials = serials;
         }
@@ -243,6 +428,25 @@ pub fn collect_hardware_info(dmi_dir: &Path) -> HardwareInfo {
             hw.pci_gpus = gpus;
         }
     }
+
+    hw.components = ComponentInventory {
+        board: BoardInfo {
+            vendor: hw.board_vendor.clone(),
+            name: hw.board_name.clone(),
+            serial: clean_dmi_value(&hw.board_serial),
+            bios_version: hw.bios_version.clone(),
+            product_uuid: hw.product_uuid.clone(),
+        },
+        cpu: CpuInfo {
+            model: hw.cpu_model.clone(),
+            socket: dmi_cpu.socket,
+            serial: dmi_cpu.serial,
+            processor_id: dmi_cpu.processor_id,
+            cores: hw.cpu_cores,
+        },
+        dimms,
+        gpus: hw.pci_gpus.clone(),
+    };
 
     let now = utc_iso8601_now();
     hw.first_seen = now.clone();
@@ -499,5 +703,112 @@ Memory Device
         diff_size.dimm_sizes = vec!["16 GB".to_string(), "32 GB".to_string()];
         let hash_no_serial_48 = diff_size.compute_hash();
         assert_ne!(hash_no_serial_64, hash_no_serial_48);
+    }
+
+    const SAMPLE_DMIDECODE_DETAILED_MEM: &str = r#"
+Handle 0x0010, DMI type 17, 92 bytes
+Memory Device
+	Total Width: 64 bits
+	Size: 32 GB
+	Locator: DIMM_A2
+	Bank Locator: P0 CHANNEL A
+	Speed: 6000 MT/s
+	Manufacturer: Corsair
+	Serial Number: 00001234
+	Part Number: CMK64GX5M2B6000Z30  
+	Configured Memory Speed: 6000 MT/s
+
+Handle 0x0011, DMI type 17, 92 bytes
+Memory Device
+	Size: No Module Installed
+	Locator: DIMM_B1
+	Bank Locator: P0 CHANNEL B
+	Manufacturer: Not Specified
+	Serial Number: Not Specified
+	Part Number: Not Specified
+
+Handle 0x0012, DMI type 17, 92 bytes
+Memory Device
+	Total Width: 64 bits
+	Size: 32 GB
+	Locator: DIMM_B2
+	Bank Locator: P0 CHANNEL B
+	Speed: Unknown
+	Manufacturer: Corsair
+	Serial Number: 00005678
+	Part Number: CMK64GX5M2B6000Z30
+	Configured Memory Speed: 5600 MT/s
+"#;
+
+    const SAMPLE_DMIDECODE_PROCESSOR: &str = r#"
+Handle 0x0003, DMI type 4, 48 bytes
+Processor Information
+	Socket Designation: CPU2
+	Type: Central Processor
+	Version: Not Specified
+	Status: Unpopulated
+	Serial Number: Not Specified
+
+Handle 0x0004, DMI type 4, 48 bytes
+Processor Information
+	Socket Designation: AM5
+	Type: Central Processor
+	ID: 40 0F B4 00 FF FB 8B 17
+	Version: AMD Ryzen 9 9950X 16-Core Processor
+	Status: Populated, Enabled
+	Serial Number: 9XY123456789
+"#;
+
+    #[test]
+    fn dmidecode_detailed_dimms_and_processor_parsing() {
+        let dimms = parse_dmidecode_dimms(SAMPLE_DMIDECODE_DETAILED_MEM);
+        assert_eq!(dimms.len(), 2);
+        assert_eq!(dimms[0].locator, "DIMM_A2");
+        assert_eq!(dimms[0].bank_locator, "P0 CHANNEL A");
+        assert_eq!(dimms[0].manufacturer, "Corsair");
+        assert_eq!(dimms[0].part_number, "CMK64GX5M2B6000Z30");
+        assert_eq!(dimms[0].serial, "00001234");
+        assert_eq!(dimms[0].size, "32 GB");
+        assert_eq!(dimms[0].speed, "6000 MT/s");
+
+        assert_eq!(dimms[1].locator, "DIMM_B2");
+        assert_eq!(dimms[1].serial, "00005678");
+        assert_eq!(dimms[1].speed, "5600 MT/s");
+
+        let cpu = parse_dmidecode_processor(SAMPLE_DMIDECODE_PROCESSOR);
+        assert_eq!(cpu.socket, "AM5");
+        assert_eq!(cpu.model, "AMD Ryzen 9 9950X 16-Core Processor");
+        assert_eq!(cpu.serial, "9XY123456789");
+        assert_eq!(cpu.processor_id, "40 0F B4 00 FF FB 8B 17");
+    }
+
+    #[test]
+    fn moving_dimm_between_slots_or_changing_part_number_changes_hash() {
+        let dimms = parse_dmidecode_dimms(SAMPLE_DMIDECODE_DETAILED_MEM);
+        let base = HardwareInfo {
+            product_uuid: "11111111-2222-3333-4444-555555555555".to_string(),
+            board_serial: "MB-001".to_string(),
+            board_name: "X670E-PRO".to_string(),
+            cpu_model: "AMD Ryzen 9 9950X".to_string(),
+            dimm_count: 2,
+            dimm_sizes: vec!["32 GB".to_string(), "32 GB".to_string()],
+            dimm_serials: vec!["00001234".to_string(), "00005678".to_string()],
+            components: ComponentInventory {
+                dimms,
+                ..ComponentInventory::default()
+            },
+            ..HardwareInfo::default()
+        };
+        let hash_base = base.compute_hash();
+
+        // Moving the same stick to a different DIMM slot must produce a distinct MACHINE_HASH.
+        let mut moved = base.clone();
+        moved.components.dimms[0].locator = "DIMM_A1".to_string();
+        assert_ne!(hash_base, moved.compute_hash());
+
+        // Changing part number alone must also produce a distinct MACHINE_HASH.
+        let mut diff_part = base;
+        diff_part.components.dimms[0].part_number = "F5-6000J3038F16G".to_string();
+        assert_ne!(hash_base, diff_part.compute_hash());
     }
 }

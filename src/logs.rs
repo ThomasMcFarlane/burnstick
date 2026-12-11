@@ -2,9 +2,68 @@ use crate::gpt_fat::{GptTable, SliceIo};
 use anyhow::{anyhow, Context, Result};
 use fatfs::{FileSystem, FsOptions};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DimmInfo {
+    #[serde(default)]
+    pub locator: String,
+    #[serde(default)]
+    pub bank_locator: String,
+    #[serde(default)]
+    pub manufacturer: String,
+    #[serde(default)]
+    pub part_number: String,
+    #[serde(default)]
+    pub serial: String,
+    #[serde(default)]
+    pub size: String,
+    #[serde(default)]
+    pub speed: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CpuInfo {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub socket: String,
+    #[serde(default)]
+    pub serial: String,
+    #[serde(default)]
+    pub processor_id: String,
+    #[serde(default)]
+    pub cores: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BoardInfo {
+    #[serde(default)]
+    pub vendor: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub serial: String,
+    #[serde(default)]
+    pub bios_version: String,
+    #[serde(default)]
+    pub product_uuid: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComponentInventory {
+    #[serde(default)]
+    pub board: BoardInfo,
+    #[serde(default)]
+    pub cpu: CpuInfo,
+    #[serde(default)]
+    pub dimms: Vec<DimmInfo>,
+    #[serde(default)]
+    pub gpus: Vec<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MachineInfo {
@@ -30,9 +89,13 @@ pub struct MachineInfo {
     #[serde(default)]
     pub dimm_count: u32,
     #[serde(default)]
+    pub dimm_sizes: Vec<String>,
+    #[serde(default)]
     pub dimm_serials: Vec<String>,
     #[serde(default)]
     pub pci_gpus: Vec<String>,
+    #[serde(default)]
+    pub components: ComponentInventory,
     #[serde(default)]
     pub first_seen: String,
     #[serde(default)]
@@ -100,6 +163,8 @@ pub struct RunSummary {
     pub kernel_hw_errors: u64,
     #[serde(default)]
     pub memtest86plus: Option<MemtestResult>,
+    #[serde(default)]
+    pub components: ComponentInventory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +247,229 @@ pub struct RunReport {
 pub struct MachineReport {
     pub machine: MachineInfo,
     pub runs: Vec<RunReport>,
+}
+
+/// Reference to a single burn-in run in which a specific hardware component was tested.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComponentRunRef {
+    pub machine_hash: String,
+    pub run_id: String,
+    pub passed: bool,
+    pub status: String,
+    pub fault_domain: FaultDomain,
+    pub slot: Option<String>,
+}
+
+/// Aggregated PASS/FAIL history for a specific hardware component serial across runs and machines.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComponentHistory {
+    pub kind: String,
+    pub serial: String,
+    pub label: String,
+    pub passes: usize,
+    pub fails: usize,
+    pub runs: Vec<ComponentRunRef>,
+}
+
+struct ComponentSample {
+    kind: String,
+    serial: String,
+    label: String,
+    slot: Option<String>,
+}
+
+fn extract_run_components(machine: &MachineInfo, run: &RunReport) -> Vec<ComponentSample> {
+    let mut out = Vec::new();
+    let rc = &run.summary.components;
+    let mc = &machine.components;
+
+    // 1. Motherboard
+    let board_serial = if !rc.board.serial.is_empty() {
+        rc.board.serial.as_str()
+    } else if !mc.board.serial.is_empty() {
+        mc.board.serial.as_str()
+    } else {
+        machine.board_serial.as_str()
+    };
+    if !board_serial.is_empty() {
+        let vendor = if !rc.board.vendor.is_empty() {
+            rc.board.vendor.as_str()
+        } else if !mc.board.vendor.is_empty() {
+            mc.board.vendor.as_str()
+        } else {
+            machine.board_vendor.as_str()
+        };
+        let name = if !rc.board.name.is_empty() {
+            rc.board.name.as_str()
+        } else if !mc.board.name.is_empty() {
+            mc.board.name.as_str()
+        } else {
+            machine.board_name.as_str()
+        };
+        let label = [vendor, name]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push(ComponentSample {
+            kind: "Motherboard".to_string(),
+            serial: board_serial.to_string(),
+            label: if label.is_empty() {
+                "Motherboard".to_string()
+            } else {
+                label
+            },
+            slot: None,
+        });
+    }
+
+    // 2. CPU
+    let cpu = if !rc.cpu.serial.is_empty() || !rc.cpu.processor_id.is_empty() {
+        &rc.cpu
+    } else {
+        &mc.cpu
+    };
+    let cpu_serial = if !cpu.serial.is_empty() {
+        cpu.serial.as_str()
+    } else {
+        cpu.processor_id.as_str()
+    };
+    if !cpu_serial.is_empty() {
+        let model = if !cpu.model.is_empty() {
+            cpu.model.as_str()
+        } else if !machine.cpu_model.is_empty() {
+            machine.cpu_model.as_str()
+        } else {
+            "CPU"
+        };
+        out.push(ComponentSample {
+            kind: "CPU".to_string(),
+            serial: cpu_serial.to_string(),
+            label: model.to_string(),
+            slot: if cpu.socket.is_empty() {
+                None
+            } else {
+                Some(cpu.socket.clone())
+            },
+        });
+    }
+
+    // 3. RAM DIMMs
+    let dimms: &[DimmInfo] = if !rc.dimms.is_empty() {
+        &rc.dimms
+    } else {
+        &mc.dimms
+    };
+    if !dimms.is_empty() {
+        for dimm in dimms {
+            if dimm.serial.is_empty() {
+                continue;
+            }
+            let label = [
+                dimm.manufacturer.as_str(),
+                dimm.part_number.as_str(),
+                dimm.size.as_str(),
+                dimm.speed.as_str(),
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+            out.push(ComponentSample {
+                kind: "RAM DIMM".to_string(),
+                serial: dimm.serial.clone(),
+                label: if label.is_empty() {
+                    "RAM DIMM".to_string()
+                } else {
+                    label
+                },
+                slot: if dimm.locator.is_empty() {
+                    None
+                } else {
+                    Some(dimm.locator.clone())
+                },
+            });
+        }
+    } else {
+        for serial in &machine.dimm_serials {
+            if serial.is_empty() {
+                continue;
+            }
+            out.push(ComponentSample {
+                kind: "RAM DIMM".to_string(),
+                serial: serial.clone(),
+                label: "RAM DIMM".to_string(),
+                slot: None,
+            });
+        }
+    }
+
+    out
+}
+
+/// Build a serial-indexed PASS/FAIL history across every machine and run so callers
+/// can track individual RAM DIMMs, CPUs, and motherboards across hardware swaps.
+pub fn build_component_history(machines: &[MachineReport]) -> Vec<ComponentHistory> {
+    let mut map: BTreeMap<(String, String), ComponentHistory> = BTreeMap::new();
+
+    for report in machines {
+        let machine_hash = report.machine.machine_hash.clone();
+        for run in &report.runs {
+            let is_incomplete = run.summary.status.eq_ignore_ascii_case("INCOMPLETE")
+                && run.summary.stages.is_empty();
+            let (passed, status, fault_domain) = if is_incomplete {
+                (false, "INCOMPLETE".to_string(), FaultDomain::AbruptCrash)
+            } else {
+                let analysis = analyse_run_with_memtest(&run.summary, run.memtest.as_ref());
+                (
+                    analysis.passed,
+                    if analysis.passed {
+                        "PASS".to_string()
+                    } else {
+                        "FAIL".to_string()
+                    },
+                    analysis.domain,
+                )
+            };
+
+            let mut seen_in_run: BTreeSet<(String, String)> = BTreeSet::new();
+            for sample in extract_run_components(&report.machine, run) {
+                let key = (sample.kind.clone(), sample.serial.clone());
+                if !seen_in_run.insert(key.clone()) {
+                    continue;
+                }
+                let entry = map.entry(key).or_insert_with(|| ComponentHistory {
+                    kind: sample.kind.clone(),
+                    serial: sample.serial.clone(),
+                    label: sample.label.clone(),
+                    passes: 0,
+                    fails: 0,
+                    runs: Vec::new(),
+                });
+                if (entry.label == entry.kind || entry.label.is_empty())
+                    && !sample.label.is_empty()
+                    && sample.label != sample.kind
+                {
+                    entry.label = sample.label;
+                }
+                if passed {
+                    entry.passes += 1;
+                } else {
+                    entry.fails += 1;
+                }
+                entry.runs.push(ComponentRunRef {
+                    machine_hash: machine_hash.clone(),
+                    run_id: run.run_id.clone(),
+                    passed,
+                    status: status.clone(),
+                    fault_domain,
+                    slot: sample.slot,
+                });
+            }
+        }
+    }
+
+    map.into_values().collect()
 }
 
 /// Parse one line from `heartbeat.log` into a [`HeartbeatSample`].
@@ -414,8 +702,10 @@ fn fallback_machine_info(hash: &str) -> MachineInfo {
         cpu_cores: 0,
         ram_total_mb: 0,
         dimm_count: 0,
+        dimm_sizes: Vec::new(),
         dimm_serials: Vec::new(),
         pci_gpus: Vec::new(),
+        components: ComponentInventory::default(),
         first_seen: String::new(),
         last_seen: String::new(),
     }
@@ -439,6 +729,7 @@ fn incomplete_run_summary(
         mce_errors: 0,
         kernel_hw_errors: 0,
         memtest86plus: memtest,
+        components: ComponentInventory::default(),
     }
 }
 
@@ -785,7 +1076,25 @@ fn print_machine_report_header(report: &MachineReport) {
         );
     }
     if !info.cpu_model.is_empty() {
-        println!("  CPU:     {} ({} threads)", info.cpu_model, info.cpu_cores);
+        let mut cpu_extra = Vec::new();
+        if !info.components.cpu.socket.is_empty() {
+            cpu_extra.push(format!("socket {}", info.components.cpu.socket));
+        }
+        if !info.components.cpu.serial.is_empty() {
+            cpu_extra.push(format!("serial {}", info.components.cpu.serial));
+        } else if !info.components.cpu.processor_id.is_empty() {
+            cpu_extra.push(format!("id {}", info.components.cpu.processor_id));
+        }
+        if cpu_extra.is_empty() {
+            println!("  CPU:     {} ({} threads)", info.cpu_model, info.cpu_cores);
+        } else {
+            println!(
+                "  CPU:     {} ({} threads, {})",
+                info.cpu_model,
+                info.cpu_cores,
+                cpu_extra.join(", ")
+            );
+        }
     }
     if info.ram_total_mb > 0 || info.dimm_count > 0 {
         println!(
@@ -793,25 +1102,138 @@ fn print_machine_report_header(report: &MachineReport) {
             info.ram_total_mb, info.dimm_count
         );
     }
+    if !info.components.dimms.is_empty() {
+        for dimm in &info.components.dimms {
+            let slot = if dimm.locator.is_empty() {
+                "DIMM"
+            } else {
+                &dimm.locator
+            };
+            let ident = [
+                dimm.manufacturer.as_str(),
+                dimm.part_number.as_str(),
+                dimm.size.as_str(),
+                dimm.speed.as_str(),
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+            let serial = if dimm.serial.is_empty() {
+                "n/a"
+            } else {
+                &dimm.serial
+            };
+            println!("    - {}: {} (S/N: {})", slot, ident, serial);
+        }
+    } else if !info.dimm_serials.is_empty() {
+        println!("    DIMM S/N: {}", info.dimm_serials.join(", "));
+    }
     if !info.pci_gpus.is_empty() {
         println!("  GPU:     {}", info.pci_gpus.join("; "));
     }
     println!("------------------------------------------------------------");
 }
 
+fn print_run_component_serials(machine: &MachineInfo, run: &RunReport) {
+    let samples = extract_run_components(machine, run);
+    if samples.is_empty() {
+        return;
+    }
+    println!("    Components:");
+    for sample in samples {
+        match sample.slot {
+            Some(slot) => println!(
+                "      - {} [{}]: {} (S/N: {})",
+                sample.kind, slot, sample.label, sample.serial
+            ),
+            None => println!(
+                "      - {}: {} (S/N: {})",
+                sample.kind, sample.label, sample.serial
+            ),
+        }
+    }
+}
+
+fn print_component_history(entries: &[ComponentHistory]) {
+    if entries.is_empty() {
+        return;
+    }
+    println!("============================================================");
+    println!("=== COMPONENT SERIAL HISTORY ===");
+    println!("============================================================");
+    for item in entries {
+        println!(
+            "  [{}] S/N: {} | {} | PASS: {} | FAIL: {}",
+            item.kind, item.serial, item.label, item.passes, item.fails
+        );
+        for r in &item.runs {
+            let slot_str = r
+                .slot
+                .as_deref()
+                .map(|s| format!(" slot={s}"))
+                .unwrap_or_default();
+            println!(
+                "    - {} machine={}{} {} ({})",
+                r.run_id,
+                r.machine_hash,
+                slot_str,
+                r.status,
+                r.fault_domain.label()
+            );
+        }
+    }
+    println!();
+}
+
 /// Print a human-readable PASS/FAIL and fault-isolation report grouped by machine hash.
 /// Returns true if the latest run across displayed groups passed.
-pub fn run_logs_command(path: &Path, machine_filter: Option<&str>) -> Result<bool> {
+pub fn run_logs_command(
+    path: &Path,
+    machine_filter: Option<&str>,
+    serial_filter: Option<&str>,
+) -> Result<bool> {
     let mut reports = load_machine_reports(path)?;
     if let Some(prefix) = machine_filter {
         let p = prefix.to_ascii_lowercase();
         reports.retain(|r| r.machine.machine_hash.to_ascii_lowercase().starts_with(&p));
     }
 
+    let mut matched_history: Vec<ComponentHistory> = Vec::new();
+    if let Some(serial_prefix) = serial_filter {
+        let sp = serial_prefix.to_ascii_lowercase();
+        matched_history = build_component_history(&reports)
+            .into_iter()
+            .filter(|h| h.serial.to_ascii_lowercase().starts_with(&sp))
+            .collect();
+
+        for report in &mut reports {
+            let machine = report.machine.clone();
+            report.runs.retain(|run| {
+                extract_run_components(&machine, run)
+                    .iter()
+                    .any(|c| c.serial.to_ascii_lowercase().starts_with(&sp))
+            });
+        }
+        reports.retain(|r| !r.runs.is_empty());
+    }
+
     let total_runs: usize = reports.iter().map(|r| r.runs.len()).sum();
     if total_runs == 0 {
-        println!("No burn-in runs found in {}.", path.display());
+        if let Some(sp) = serial_filter {
+            println!(
+                "No burn-in runs matching serial prefix '{}' found in {}.",
+                sp,
+                path.display()
+            );
+        } else {
+            println!("No burn-in runs found in {}.", path.display());
+        }
         return Ok(false);
+    }
+
+    if serial_filter.is_some() {
+        print_component_history(&matched_history);
     }
 
     let mut latest_passed = false;
@@ -829,6 +1251,7 @@ pub fn run_logs_command(path: &Path, machine_filter: Option<&str>) -> Result<boo
                     }
                 }
             }
+            print_run_component_serials(&report.machine, run);
             let is_incomplete = run.summary.status.eq_ignore_ascii_case("INCOMPLETE")
                 && run.summary.stages.is_empty();
             if is_incomplete {
@@ -961,6 +1384,7 @@ mod tests {
                 source: "uefi_nvram".into(),
                 detail: String::new(),
             }),
+            components: ComponentInventory::default(),
         }
     }
 
@@ -1064,8 +1488,10 @@ mod tests {
                     cpu_cores: 32,
                     ram_total_mb: 65536,
                     dimm_count: 2,
+                    dimm_sizes: vec![],
                     dimm_serials: vec!["DIMM1".into(), "DIMM2".into()],
                     pci_gpus: vec!["VGA compatible controller: Test GPU".into()],
+                    components: ComponentInventory::default(),
                     first_seen: "2026-12-10T03:00:00Z".into(),
                     last_seen: "2026-12-10T03:00:00Z".into(),
                 };
@@ -1169,8 +1595,10 @@ malformed line without stage
             cpu_cores: 32,
             ram_total_mb: 131072,
             dimm_count: 4,
+            dimm_sizes: vec![],
             dimm_serials: vec![],
             pci_gpus: vec![],
+            components: ComponentInventory::default(),
             first_seen: "2026-12-10T03:00:00Z".into(),
             last_seen: "2026-12-10T04:00:00Z".into(),
         };
@@ -1215,5 +1643,183 @@ malformed line without stage
         assert_eq!(run.stage_logs.len(), 1);
         assert_eq!(run.stage_logs[0].0, "stage1-stressapptest.log");
         assert!(run.stage_logs[0].1.contains("PASS"));
+    }
+
+    #[test]
+    fn parses_legacy_machine_and_summary_json_without_components_field() {
+        let old_machine_json = r#"{
+            "machine_hash": "legacy123456",
+            "board_name": "B650M",
+            "board_serial": "MB-OLD-1",
+            "cpu_model": "AMD Ryzen 7 7700X",
+            "dimm_count": 1,
+            "dimm_serials": ["OLD-DIMM-1"]
+        }"#;
+        let machine: MachineInfo = serde_json::from_str(old_machine_json).unwrap();
+        assert_eq!(machine.machine_hash, "legacy123456");
+        assert!(machine.components.dimms.is_empty());
+
+        let old_summary_json = r#"{
+            "run_id": "20261209T010000Z",
+            "status": "PASS",
+            "profile": "standard"
+        }"#;
+        let summary: RunSummary = serde_json::from_str(old_summary_json).unwrap();
+        assert_eq!(summary.run_id, "20261209T010000Z");
+        assert!(summary.components.dimms.is_empty());
+    }
+
+    #[test]
+    fn build_component_history_tracks_ram_stick_across_machines_and_slots() {
+        let bad_dimm_slot_a2 = DimmInfo {
+            locator: "DIMM_A2".into(),
+            bank_locator: "BANK 0".into(),
+            manufacturer: "Corsair".into(),
+            part_number: "CMK64GX5M2B6000Z30".into(),
+            serial: "DIMM-SN-BAD".into(),
+            size: "32 GB".into(),
+            speed: "6000 MT/s".into(),
+        };
+        let bad_dimm_slot_b1 = DimmInfo {
+            locator: "DIMM_B1".into(),
+            ..bad_dimm_slot_a2.clone()
+        };
+        let good_dimm = DimmInfo {
+            locator: "DIMM_A1".into(),
+            bank_locator: "BANK 0".into(),
+            manufacturer: "Corsair".into(),
+            part_number: "CMK64GX5M2B6000Z30".into(),
+            serial: "DIMM-SN-GOOD".into(),
+            size: "32 GB".into(),
+            speed: "6000 MT/s".into(),
+        };
+
+        let mut fail_summary_1 = sample_pass_summary();
+        fail_summary_1.run_id = "20261210T010000Z".into();
+        fail_summary_1.machine_hash = Some("aaaa11112222".into());
+        fail_summary_1.status = "FAIL".into();
+        fail_summary_1.stages[0].status = "FAIL".into();
+        fail_summary_1.stages[0].exit_code = 1;
+        fail_summary_1.components = ComponentInventory {
+            board: BoardInfo {
+                vendor: "ASUS".into(),
+                name: "X670E".into(),
+                serial: "MB-001".into(),
+                bios_version: "1904".into(),
+                product_uuid: "uuid-1".into(),
+            },
+            cpu: CpuInfo {
+                model: "AMD Ryzen 9 9950X".into(),
+                socket: "AM5".into(),
+                serial: "CPU-001".into(),
+                processor_id: "40 0F B4 00".into(),
+                cores: 32,
+            },
+            dimms: vec![bad_dimm_slot_a2.clone()],
+            gpus: vec![],
+        };
+
+        let mut fail_summary_2 = sample_pass_summary();
+        fail_summary_2.run_id = "20261210T020000Z".into();
+        fail_summary_2.machine_hash = Some("bbbb33334444".into());
+        fail_summary_2.status = "FAIL".into();
+        fail_summary_2.stages[0].status = "FAIL".into();
+        fail_summary_2.stages[0].exit_code = 1;
+        fail_summary_2.components = ComponentInventory {
+            board: BoardInfo {
+                vendor: "MSI".into(),
+                name: "B650M".into(),
+                serial: "MB-002".into(),
+                bios_version: "2.0".into(),
+                product_uuid: "uuid-2".into(),
+            },
+            cpu: CpuInfo {
+                model: "AMD Ryzen 7 7800X3D".into(),
+                socket: "AM5".into(),
+                serial: "CPU-002".into(),
+                processor_id: "50 0F A1 00".into(),
+                cores: 16,
+            },
+            dimms: vec![bad_dimm_slot_b1.clone(), good_dimm.clone()],
+            gpus: vec![],
+        };
+
+        let mut pass_summary_3 = sample_pass_summary();
+        pass_summary_3.run_id = "20261210T030000Z".into();
+        pass_summary_3.machine_hash = Some("cccc55556666".into());
+        pass_summary_3.components = ComponentInventory {
+            board: BoardInfo {
+                vendor: "MSI".into(),
+                name: "B650M".into(),
+                serial: "MB-002".into(),
+                bios_version: "2.0".into(),
+                product_uuid: "uuid-2".into(),
+            },
+            cpu: CpuInfo {
+                model: "AMD Ryzen 7 7800X3D".into(),
+                socket: "AM5".into(),
+                serial: "CPU-002".into(),
+                processor_id: "50 0F A1 00".into(),
+                cores: 16,
+            },
+            dimms: vec![good_dimm.clone()],
+            gpus: vec![],
+        };
+
+        let mk_report = |hash: &str, summary: RunSummary| MachineReport {
+            machine: fallback_machine_info(hash),
+            runs: vec![RunReport {
+                run_id: summary.run_id.clone(),
+                memtest: summary.memtest86plus.clone(),
+                summary,
+                heartbeat: vec![],
+                hardware_txt: None,
+                report_txt: None,
+                stage_logs: vec![],
+            }],
+        };
+
+        let reports = vec![
+            mk_report("aaaa11112222", fail_summary_1),
+            mk_report("bbbb33334444", fail_summary_2),
+            mk_report("cccc55556666", pass_summary_3),
+        ];
+
+        let history = build_component_history(&reports);
+
+        let bad_hist = history
+            .iter()
+            .find(|h| h.kind == "RAM DIMM" && h.serial == "DIMM-SN-BAD")
+            .expect("bad DIMM history");
+        assert_eq!(bad_hist.passes, 0);
+        assert_eq!(bad_hist.fails, 2);
+        assert_eq!(bad_hist.runs.len(), 2);
+        assert_eq!(bad_hist.runs[0].machine_hash, "aaaa11112222");
+        assert_eq!(bad_hist.runs[0].slot.as_deref(), Some("DIMM_A2"));
+        assert_eq!(bad_hist.runs[1].machine_hash, "bbbb33334444");
+        assert_eq!(bad_hist.runs[1].slot.as_deref(), Some("DIMM_B1"));
+
+        let good_hist = history
+            .iter()
+            .find(|h| h.kind == "RAM DIMM" && h.serial == "DIMM-SN-GOOD")
+            .expect("good DIMM history");
+        assert_eq!(good_hist.passes, 1);
+        assert_eq!(good_hist.fails, 1);
+        assert_eq!(good_hist.runs.len(), 2);
+
+        let mb2_hist = history
+            .iter()
+            .find(|h| h.kind == "Motherboard" && h.serial == "MB-002")
+            .expect("MB-002 history");
+        assert_eq!(mb2_hist.passes, 1);
+        assert_eq!(mb2_hist.fails, 1);
+
+        let cpu2_hist = history
+            .iter()
+            .find(|h| h.kind == "CPU" && h.serial == "CPU-002")
+            .expect("CPU-002 history");
+        assert_eq!(cpu2_hist.passes, 1);
+        assert_eq!(cpu2_hist.fails, 1);
+        assert_eq!(cpu2_hist.runs[0].slot.as_deref(), Some("AM5"));
     }
 }
