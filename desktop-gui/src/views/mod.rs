@@ -1,107 +1,221 @@
 pub mod flash;
+pub mod landing;
 pub mod reconfigure;
 pub mod reports;
+pub mod updates;
 
-use crate::state::{AppState, Tab};
+use crate::state::{AppState, SelectedDrive, Tab};
 use crate::theme::{
-    sans, sans_bold, sans_med, sans_semi, ACCENT, ACCENT_SOLID, BG_APP, BG_HEADER, BG_SURFACE,
-    BG_SURFACE_ALT, BORDER_SUBTLE, TEXT_PRIMARY, TEXT_SECONDARY,
+    accent, accent_solid, bg_app, bg_header, bg_selected, bg_surface, bg_surface_alt,
+    border_strong, border_subtle, h_divider, mono, sans_med, sans_semi, text_muted, text_primary,
+    text_secondary,
 };
-use rune::{col, el, row, text, Cx, El};
+use rune::{col, el, row, text, Cx, El, SurfaceFit};
 
-pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
-    let body = match s.tab {
-        Tab::Flash => flash::view(s),
-        Tab::Reconfigure => reconfigure::view(s),
-        Tab::Reports => reports::view(s),
+pub const TITLEBAR_HEIGHT: f32 = 54.0;
+pub const MIN_TRAFFIC_LIGHT_INSET: f32 = 88.0;
+
+pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    let insets = cx.chrome_insets();
+    let left_pad = insets.leading.max(MIN_TRAFFIC_LIGHT_INSET);
+    let right_pad = insets.trailing.max(20.0);
+
+    let body = if s.showing_updates {
+        updates::view(s)
+    } else {
+        match &s.selected_drive {
+            None => landing::view(s),
+            Some(drive) => match s.tab {
+                Tab::Flash => flash::view(s, drive),
+                Tab::Reconfigure => reconfigure::view(s, drive),
+                Tab::Reports => reports::view(s, drive),
+            },
+        }
     };
 
     col()
         .w_full()
         .h_full()
-        .fill(BG_APP)
-        .child(header(s))
-        .child(el().w_full().h(1.0).fill(BORDER_SUBTLE))
-        .child(col().w_full().grow(1.0).min_h(0.0).child(body))
+        .fill(bg_app())
+        .child(header(s, left_pad, right_pad))
+        .child(h_divider())
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .min_w(0.0)
+                .clip_x()
+                .child(body),
+        )
 }
 
-fn header(s: &AppState) -> El {
-    let brand_badge = el()
-        .size(30.0, 30.0)
-        .radius(8.0)
-        .fill(ACCENT_SOLID)
-        .center()
-        .child(text("B").font(sans_bold(15.0)).color(BG_APP));
+fn header(s: &AppState, left_pad: f32, right_pad: f32) -> El {
+    let logo = el()
+        .key("app-logo")
+        .size(28.0, 28.0)
+        .radius(7.0)
+        .clip_rounded(7.0)
+        .pixels_fit(s.logo.pixels(), SurfaceFit::Fit);
 
-    let brand = row().center_y().gap(10.0).child(brand_badge).child(
-        col()
-            .gap(1.0)
-            .child(
-                row()
-                    .center_y()
-                    .gap(8.0)
-                    .child(text("Burnstick").font(sans_semi(16.0)).color(TEXT_PRIMARY))
-                    .child(
-                        row()
-                            .px(6.0)
-                            .py(2.0)
-                            .radius(5.0)
-                            .fill(BG_SURFACE_ALT)
-                            .border(1.0, BORDER_SUBTLE)
-                            .child(
-                                text(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                    .font(sans_med(10.5))
-                                    .color(ACCENT),
-                            ),
-                    ),
-            )
-            .child(
-                text("USB Hardware Burn-in Appliance Manager")
-                    .font(sans(11.0))
-                    .color(TEXT_SECONDARY),
-            ),
-    );
+    let brand = row()
+        .center_y()
+        .gap(9.0)
+        .child(logo)
+        .child(
+            text("Burnstick")
+                .font(sans_semi(15.0))
+                .color(text_primary()),
+        )
+        .child(
+            text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                .font(mono(11.0))
+                .color(text_muted()),
+        );
 
-    let nav = row()
-        .padding(4.0)
-        .gap(4.0)
-        .radius(10.0)
-        .fill(BG_SURFACE)
-        .border(1.0, BORDER_SUBTLE)
-        .child(nav_tab(
-            "tab-flash",
-            "Flash USB",
-            s.tab == Tab::Flash,
-            |s| {
-                s.tab = Tab::Flash;
-            },
-        ))
-        .child(nav_tab(
-            "tab-reconfigure",
-            "Reconfigure Stick",
-            s.tab == Tab::Reconfigure,
-            |s| {
-                s.tab = Tab::Reconfigure;
-            },
-        ))
-        .child(nav_tab(
-            "tab-reports",
-            "Machines & Reports",
-            s.tab == Tab::Reports,
-            |s| {
-                s.tab = Tab::Reports;
-            },
-        ));
-
-    row()
+    let mut bar = row()
+        .key("app-titlebar")
         .w_full()
-        .h(62.0)
-        .px(20.0)
-        .fill(BG_HEADER)
+        .h(TITLEBAR_HEIGHT)
+        .pl(left_pad)
+        .pr(right_pad)
+        .fill(bg_header())
         .center_y()
         .justify_between()
-        .child(brand)
-        .child(nav)
+        .gap(14.0)
+        .window_drag()
+        .child(brand);
+
+    if let Some(drive) = &s.selected_drive {
+        let nav = row()
+            .key("main-tabs")
+            .padding(3.0)
+            .gap(3.0)
+            .radius(8.0)
+            .fill(bg_surface())
+            .border(1.0, border_subtle())
+            .child(nav_tab(
+                "tab-flash",
+                "Flash USB",
+                !s.showing_updates && s.tab == Tab::Flash,
+                |s| {
+                    s.showing_updates = false;
+                    s.tab = Tab::Flash;
+                },
+            ))
+            .child(nav_tab(
+                "tab-reconfigure",
+                "Reconfigure",
+                !s.showing_updates && s.tab == Tab::Reconfigure,
+                |s| {
+                    s.showing_updates = false;
+                    s.tab = Tab::Reconfigure;
+                },
+            ))
+            .child(nav_tab(
+                "tab-reports",
+                "Machines & Reports",
+                !s.showing_updates && s.tab == Tab::Reports,
+                |s| {
+                    s.showing_updates = false;
+                    s.tab = Tab::Reports;
+                    s.ensure_reports_loaded();
+                },
+            ));
+
+        let right = row()
+            .center_y()
+            .gap(8.0)
+            .min_w(0.0)
+            .child(selected_drive_controls(drive))
+            .child(updates_button(s.showing_updates));
+
+        bar = bar.child(nav).child(right);
+    } else {
+        bar = bar.child(updates_button(s.showing_updates));
+    }
+
+    bar
+}
+
+fn updates_button(active: bool) -> El {
+    row()
+        .key("header-updates-btn")
+        .role("button")
+        .focusable(true)
+        .px(10.0)
+        .h(28.0)
+        .radius(6.0)
+        .center()
+        .fill(if active { bg_selected() } else { bg_surface() })
+        .border(
+            1.0,
+            if active {
+                accent().alpha(0.45)
+            } else {
+                border_subtle()
+            },
+        )
+        .on_press(|s: &mut AppState| s.showing_updates = !s.showing_updates)
+        .child(text("Updates").font(sans_med(11.5)).color(if active {
+            accent()
+        } else {
+            text_secondary()
+        }))
+}
+
+fn selected_drive_controls(drive: &SelectedDrive) -> El {
+    let size_suffix = drive
+        .human_size()
+        .map(|sz| format!(" · {sz}"))
+        .unwrap_or_default();
+
+    let drive_label = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .clip_x()
+        .gap(1.0)
+        .child(
+            text(drive.model.clone())
+                .font(sans_med(12.0))
+                .color(text_primary())
+                .w_full()
+                .truncate(),
+        )
+        .child(
+            text(format!("{}{}", drive.path, size_suffix))
+                .font(mono(10.5))
+                .color(text_secondary())
+                .w_full()
+                .truncate(),
+        );
+
+    let change_btn = row()
+        .key("change-drive-btn")
+        .role("button")
+        .focusable(true)
+        .px(10.0)
+        .h(28.0)
+        .radius(6.0)
+        .center()
+        .fill(bg_surface_alt())
+        .border(1.0, border_strong())
+        .on_press(|s: &mut AppState| s.clear_selected_drive())
+        .child(
+            text("Change Drive")
+                .font(sans_med(11.5))
+                .color(text_primary()),
+        );
+
+    row()
+        .key("selected-drive-indicator")
+        .max_w(225.0)
+        .min_w(0.0)
+        .center_y()
+        .gap(8.0)
+        .child(drive_label)
+        .child(change_btn)
 }
 
 fn nav_tab(
@@ -114,15 +228,15 @@ fn nav_tab(
         .key(key)
         .role("tab")
         .focusable(true)
-        .px(14.0)
-        .h(32.0)
-        .radius(7.0)
+        .px(12.0)
+        .h(28.0)
+        .radius(6.0)
         .center()
-        .fill(if active { ACCENT_SOLID } else { BG_SURFACE })
+        .fill(if active { accent_solid() } else { bg_surface() })
         .on_press(on_press)
-        .child(text(label).font(sans_semi(12.5)).color(if active {
-            BG_APP
+        .child(text(label).font(sans_semi(12.0)).color(if active {
+            bg_app()
         } else {
-            TEXT_SECONDARY
+            text_secondary()
         }))
 }

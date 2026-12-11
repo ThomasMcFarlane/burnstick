@@ -1,257 +1,210 @@
-use crate::state::AppState;
+use crate::state::{AppState, SelectedDrive};
 use crate::theme::{
-    card, labeled_input, pill, primary_button, sans, sans_med, sans_semi, secondary_button,
-    section_title, toggle_row, ACCENT, BG_SELECTED, BG_SURFACE_ALT, BORDER_STRONG, BORDER_SUBTLE,
-    DANGER, DANGER_BG, PART_BURNBOOT, PART_BURNLOG, PART_VENTOY, PART_VTOYEFI, SUCCESS, SUCCESS_BG,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN, WARN_BG,
+    accent, bg_selected, bg_surface_alt, danger, danger_bg, h_divider, kv_item, labeled_input,
+    mono, part_burnboot, part_burnlog, part_ventoy, part_vtoyefi, pill, primary_button, sans,
+    sans_med, sans_semi, section_title, success, success_bg, text_muted, text_primary,
+    text_secondary, toggle_row, v_divider, warn, warn_bg,
 };
 use rune::{col, el, row, text, Color, El, ScrollSpec};
 
-pub fn view(s: &AppState) -> El {
+/// Flash USB view operating exclusively on `drive` (no duplicate drive picker).
+pub fn view(s: &AppState, drive: &SelectedDrive) -> El {
     let left_column = col()
-        .grow(1.1)
+        .grow(1.05)
         .min_w(0.0)
-        .gap(16.0)
-        .child(devices_card(s))
-        .child(partition_preview_card(s));
+        .clip_x()
+        .padding(24.0)
+        .gap(20.0)
+        .child(drive_summary_section(drive))
+        .child(h_divider())
+        .child(partition_preview_section(s, drive));
 
     let right_column = col()
         .grow(1.0)
         .min_w(0.0)
-        .gap(16.0)
-        .child(options_card(s))
-        .child(flash_action_card(s));
+        .clip_x()
+        .padding(24.0)
+        .gap(18.0)
+        .child(options_section(s))
+        .child(h_divider())
+        .child(flash_action_section(s, drive));
 
     col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        .min_w(0.0)
         .scroll(ScrollSpec::default())
         .child(
             row()
                 .w_full()
-                .padding(20.0)
-                .gap(16.0)
+                .min_w(0.0)
                 .child(left_column)
+                .child(v_divider())
                 .child(right_column),
         )
 }
 
-fn devices_card(s: &AppState) -> El {
-    let header = row()
-        .w_full()
-        .justify_between()
-        .center_y()
-        .child(section_title(
-            "Target Removable USB Drive",
-            Some("Only removable USB devices are shown by default."),
-        ))
-        .child(secondary_button(
-            "flash-refresh-devices",
-            if s.devices_loading {
-                "Scanning..."
-            } else {
-                "Refresh"
-            },
-            s.devices_loading,
-            |s: &mut AppState| s.refresh_devices(),
-        ));
+fn drive_summary_section(drive: &SelectedDrive) -> El {
+    let capacity = drive
+        .human_size()
+        .unwrap_or_else(|| "Unknown capacity".to_string());
+    let kind_badge = if drive.removable {
+        pill("Removable USB", success(), success_bg())
+    } else {
+        pill("Manual Path", accent(), bg_selected())
+    };
 
-    let mut list = col().w_full().gap(8.0);
-    if s.devices.is_empty() {
-        list = list.child(
+    col()
+        .w_full()
+        .min_w(0.0)
+        .clip_x()
+        .gap(12.0)
+        .child(
             row()
                 .w_full()
-                .padding(14.0)
-                .radius(8.0)
-                .fill(BG_SURFACE_ALT)
-                .border(1.0, BORDER_SUBTLE)
-                .child(
-                    text("No removable USB drives detected. Plug in a USB drive and click Refresh, or enter a raw image path below.")
-                        .font(sans(12.0))
-                        .color(TEXT_SECONDARY),
-                ),
-        );
-    } else {
-        for (idx, dev) in s.devices.iter().enumerate() {
-            let selected =
-                s.selected_device == Some(idx) && s.manual_device_path.text.trim().is_empty();
-            let item = row()
-                .key(format!("usb-device-{idx}"))
-                .w_full()
-                .px(12.0)
-                .py(10.0)
-                .radius(9.0)
-                .fill(if selected {
-                    BG_SELECTED
-                } else {
-                    BG_SURFACE_ALT
-                })
-                .border(1.0, if selected { ACCENT } else { BORDER_SUBTLE })
+                .min_w(0.0)
                 .justify_between()
                 .center_y()
                 .gap(10.0)
-                .on_press(move |s: &mut AppState| {
-                    s.selected_device = Some(idx);
-                    s.manual_device_path.text.clear();
-                    s.reconf_device_path = rune::TextEdit::new(&s.devices[idx].path);
-                })
                 .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .gap(2.0)
-                        .child(
-                            text(dev.model.clone())
-                                .font(sans_semi(13.0))
-                                .color(TEXT_PRIMARY)
-                                .truncate(),
-                        )
-                        .child(
-                            text(dev.path.clone())
-                                .font(sans(11.5))
-                                .color(TEXT_SECONDARY)
-                                .truncate(),
-                        ),
+                    section_title(
+                        "Selected Target Drive",
+                        Some("Use Change Drive in the title bar to switch USB devices."),
+                    )
+                    .grow(1.0),
                 )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(pill(dev.human_size(), ACCENT, BG_SELECTED))
-                        .child(pill("USB", SUCCESS, SUCCESS_BG)),
-                );
-            list = list.child(item);
-        }
-    }
-
-    let mut box_card = card().w_full().child(header).child(list);
-
-    if let Some(err) = &s.devices_error {
-        box_card = box_card.child(
+                .child(kind_badge),
+        )
+        .child(
             row()
                 .w_full()
-                .px(10.0)
-                .py(8.0)
-                .radius(7.0)
-                .fill(DANGER_BG)
-                .child(
-                    text(format!("Device scan error: {err}"))
-                        .font(sans(11.5))
-                        .color(DANGER),
-                ),
-        );
-    }
-
-    box_card.child(labeled_input(
-        "flash-manual-device",
-        "Optional manual device or raw .img path",
-        "/dev/sdX or ./burnstick-test.img",
-        &s.manual_device_path,
-        |s: &mut AppState| &mut s.manual_device_path,
-    ))
+                .min_w(0.0)
+                .gap(16.0)
+                .child(kv_item("MODEL", drive.model.clone()).grow(1.5))
+                .child(kv_item("DEVICE", drive.path.clone()).grow(1.0))
+                .child(kv_item("CAPACITY", capacity).grow(0.8)),
+        )
 }
 
-fn partition_preview_card(s: &AppState) -> El {
-    let total_bytes = s.active_flash_device_size_bytes();
+fn partition_preview_section(s: &AppState, drive: &SelectedDrive) -> El {
     let fixed_mib: f64 = if s.install_ventoy {
         32.0 + 256.0 + 256.0
     } else {
         256.0 + 256.0
     };
-    let total_mib = (total_bytes as f64 / (1024.0 * 1024.0)).max(fixed_mib + 512.0);
-    let ventoy_gib = ((total_mib - fixed_mib) / 1024.0).max(0.5);
+
+    let ventoy_size_label = match drive.size_bytes {
+        Some(total_bytes) => {
+            let total_mib = total_bytes as f64 / (1024.0 * 1024.0);
+            let remaining_mib = (total_mib - fixed_mib).max(0.0);
+            if remaining_mib >= 1024.0 {
+                format!("~{:.1} GiB", remaining_mib / 1024.0)
+            } else {
+                format!("~{remaining_mib:.0} MiB")
+            }
+        }
+        None => "Remaining".to_string(),
+    };
 
     let subtitle = if s.install_ventoy {
-        "Unified 4-partition GPT layout: bootable Ventoy ISO storage plus Burnstick UEFI + logs."
+        "Unified 4-partition GPT layout: Ventoy ISO storage plus Burnstick UEFI and BURNLOG."
     } else {
         "Dedicated 2-partition GPT layout: Burnstick UEFI boot plus persistent BURNLOG storage."
     };
 
     let mut bar = row()
         .w_full()
-        .h(34.0)
-        .radius(8.0)
-        .clip_rounded(8.0)
+        .min_w(0.0)
+        .h(32.0)
+        .radius(7.0)
+        .clip_rounded(7.0)
         .gap(2.0)
-        .fill(BG_SURFACE_ALT);
+        .fill(bg_surface_alt());
 
     if s.install_ventoy {
         bar = bar
-            .child(partition_segment("Ventoy exFAT", PART_VENTOY, 3.4))
-            .child(partition_segment("VTOYEFI", PART_VTOYEFI, 0.85))
-            .child(partition_segment("BURNBOOT", PART_BURNBOOT, 1.15))
-            .child(partition_segment("BURNLOG", PART_BURNLOG, 1.15));
+            .child(partition_segment("Ventoy exFAT", part_ventoy(), 3.2))
+            .child(partition_segment("VTOYEFI", part_vtoyefi(), 0.9))
+            .child(partition_segment("BURNBOOT", part_burnboot(), 1.15))
+            .child(partition_segment("BURNLOG", part_burnlog(), 1.15));
     } else {
         bar = bar
-            .child(partition_segment("BURNBOOT 256 MiB", PART_BURNBOOT, 1.0))
-            .child(partition_segment("BURNLOG 256 MiB", PART_BURNLOG, 1.0));
+            .child(partition_segment("BURNBOOT 256 MiB", part_burnboot(), 1.0))
+            .child(partition_segment("BURNLOG 256 MiB", part_burnlog(), 1.0));
     }
 
-    let mut legend = col().w_full().gap(6.0);
+    let mut rows = col().w_full().min_w(0.0);
     if s.install_ventoy {
-        legend = legend
+        rows = rows
             .child(partition_row(
-                PART_VENTOY,
+                part_ventoy(),
                 "1. Ventoy (exFAT)",
-                format!("~{ventoy_gib:.1} GiB"),
-                "Drop Windows, Linux, and rescue ISOs here",
+                ventoy_size_label,
+                "Bootable Windows, Linux, and rescue ISOs",
             ))
+            .child(h_divider())
             .child(partition_row(
-                PART_VTOYEFI,
-                "2. VTOYEFI (FAT16 EFI)",
+                part_vtoyefi(),
+                "2. VTOYEFI (FAT16)",
                 "32 MiB".into(),
-                "Official Ventoy UEFI bootloader + Burnstick entry",
+                "Ventoy UEFI bootloader and Burnstick menu entry",
             ))
+            .child(h_divider())
             .child(partition_row(
-                PART_BURNBOOT,
-                "3. BURNBOOT (FAT32 EFI)",
+                part_burnboot(),
+                "3. BURNBOOT (FAT32)",
                 "256 MiB".into(),
                 "Burnstick GRUB, Linux kernel, initramfs, MemTest86+",
             ))
+            .child(h_divider())
             .child(partition_row(
-                PART_BURNLOG,
+                part_burnlog(),
                 "4. BURNLOG (FAT32)",
                 "256 MiB".into(),
-                "Persistent per-machine reports, heartbeat, y-cruncher",
+                "Per-machine reports, heartbeat logs, y-cruncher",
             ));
     } else {
-        legend = legend
+        rows = rows
             .child(partition_row(
-                PART_BURNBOOT,
-                "1. BURNBOOT (FAT32 EFI)",
+                part_burnboot(),
+                "1. BURNBOOT (FAT32)",
                 "256 MiB".into(),
                 "Burnstick GRUB, Linux kernel, initramfs, MemTest86+",
             ))
+            .child(h_divider())
             .child(partition_row(
-                PART_BURNLOG,
+                part_burnlog(),
                 "2. BURNLOG (FAT32)",
                 "256 MiB".into(),
-                "Persistent per-machine reports, heartbeat, y-cruncher",
+                "Per-machine reports, heartbeat logs, y-cruncher",
             ));
     }
 
-    card()
+    col()
+        .key("partition-preview")
         .w_full()
-        .child(section_title(
-            "GPT Partition Layout Preview",
-            Some(subtitle),
-        ))
+        .min_w(0.0)
+        .clip_x()
+        .gap(12.0)
+        .child(section_title("GPT Partition Layout", Some(subtitle)))
         .child(bar)
-        .child(legend)
+        .child(rows)
 }
 
 fn partition_segment(label: &str, color: Color, weight: f32) -> El {
     row()
         .grow(weight)
+        .min_w(0.0)
+        .clip_x()
         .h_full()
         .fill(color)
         .center()
         .px(6.0)
         .child(
             text(label.to_string())
-                .font(sans_semi(11.0))
-                .color(TEXT_PRIMARY)
+                .font(sans_semi(10.5))
+                .color(text_primary())
                 .truncate(),
         )
 }
@@ -259,32 +212,42 @@ fn partition_segment(label: &str, color: Color, weight: f32) -> El {
 fn partition_row(color: Color, name: &str, size: String, desc: &str) -> El {
     row()
         .w_full()
-        .px(10.0)
-        .py(7.0)
-        .radius(7.0)
-        .fill(BG_SURFACE_ALT)
+        .min_w(0.0)
+        .py(9.0)
         .center_y()
         .gap(10.0)
-        .child(el().size(10.0, 10.0).radius(3.0).fill(color))
+        .child(el().size(9.0, 9.0).radius(3.0).fill(color))
         .child(
-            text(name.to_string())
-                .font(sans_semi(12.0))
-                .color(TEXT_PRIMARY)
-                .w(150.0),
-        )
-        .child(
-            text(desc.to_string())
-                .font(sans(11.5))
-                .color(TEXT_SECONDARY)
+            col()
                 .grow(1.0)
-                .truncate(),
+                .shrink()
+                .min_w(0.0)
+                .clip_x()
+                .gap(2.0)
+                .child(
+                    text(name.to_string())
+                        .font(sans_semi(12.5))
+                        .color(text_primary())
+                        .w_full()
+                        .truncate(),
+                )
+                .child(
+                    text(desc.to_string())
+                        .font(sans(11.5))
+                        .color(text_secondary())
+                        .w_full()
+                        .truncate(),
+                ),
         )
-        .child(text(size).font(sans_med(11.5)).color(TEXT_MUTED))
+        .child(text(size).font(mono(11.5)).color(text_muted()))
 }
 
-fn options_card(s: &AppState) -> El {
-    let mut c = card()
+fn options_section(s: &AppState) -> El {
+    let mut c = col()
         .w_full()
+        .min_w(0.0)
+        .clip_x()
+        .gap(14.0)
         .child(section_title(
             "Flash Options",
             Some("Configure Ventoy multi-boot, optional y-cruncher VT3, and disk mode."),
@@ -292,7 +255,7 @@ fn options_card(s: &AppState) -> El {
         .child(toggle_row(
             "toggle-ventoy",
             "Install Ventoy ISO Partition",
-            "Unified 4-partition Ventoy + Burnstick drive (downloads latest Ventoy).",
+            "Unified 4-partition Ventoy + Burnstick layout (downloads latest Ventoy if blank).",
             s.install_ventoy,
             |s: &mut AppState| s.install_ventoy = !s.install_ventoy,
         ));
@@ -300,27 +263,25 @@ fn options_card(s: &AppState) -> El {
     if s.install_ventoy {
         c = c.child(labeled_input(
             "flash-ventoy-path",
-            "Optional local Ventoy .tar.gz path (blank downloads latest)",
+            "Optional local Ventoy .tar.gz path",
             "/path/to/ventoy-1.x-linux.tar.gz",
             &s.ventoy_path,
             |s: &mut AppState| &mut s.ventoy_path,
         ));
     }
 
-    c = c
-        .child(el().w_full().h(1.0).fill(BORDER_SUBTLE))
-        .child(toggle_row(
-            "toggle-ycruncher",
-            "Inject y-cruncher VT3",
-            "Inject the Linux x86_64 y-cruncher binary into BURNLOG/extras/y-cruncher.",
-            s.inject_ycruncher,
-            |s: &mut AppState| s.inject_ycruncher = !s.inject_ycruncher,
-        ));
+    c = c.child(h_divider()).child(toggle_row(
+        "toggle-ycruncher",
+        "Inject y-cruncher VT3",
+        "Install Linux x86_64 y-cruncher into BURNLOG/extras/y-cruncher.",
+        s.inject_ycruncher,
+        |s: &mut AppState| s.inject_ycruncher = !s.inject_ycruncher,
+    ));
 
     if s.inject_ycruncher {
         c = c.child(labeled_input(
             "flash-ycruncher-path",
-            "Optional local y-cruncher .tar.xz or ELF path (blank downloads)",
+            "Optional local y-cruncher .tar.xz or ELF path",
             "/path/to/y-cruncher.tar.xz",
             &s.ycruncher_path,
             |s: &mut AppState| &mut s.ycruncher_path,
@@ -328,17 +289,17 @@ fn options_card(s: &AppState) -> El {
     }
 
     c = c
-        .child(el().w_full().h(1.0).fill(BORDER_SUBTLE))
+        .child(h_divider())
         .child(toggle_row(
             "toggle-wipe",
             "Wipe whole disk",
-            "Erase all existing partitions instead of installing into trailing free GPT space.",
+            "Erase all existing partitions instead of using trailing free GPT space.",
             s.wipe_disk,
             |s: &mut AppState| s.wipe_disk = !s.wipe_disk,
         ))
         .child(labeled_input(
             "flash-image-override",
-            "Optional local burnstick .img / .img.zst path (blank downloads latest release)",
+            "Optional local burnstick .img / .img.zst override",
             "/path/to/burnstick-x86_64.img.zst",
             &s.image_override,
             |s: &mut AppState| &mut s.image_override,
@@ -347,15 +308,11 @@ fn options_card(s: &AppState) -> El {
     c
 }
 
-fn flash_action_card(s: &AppState) -> El {
-    let target = s
-        .active_flash_device_path()
-        .unwrap_or_else(|| "No device selected".to_string());
-    let can_flash = !s.flash_busy && s.active_flash_device_path().is_some();
-
-    let mut c = card().w_full().child(
+fn flash_action_section(s: &AppState, drive: &SelectedDrive) -> El {
+    let mut c = col().w_full().min_w(0.0).clip_x().gap(12.0).child(
         row()
             .w_full()
+            .min_w(0.0)
             .justify_between()
             .center_y()
             .gap(12.0)
@@ -364,11 +321,12 @@ fn flash_action_card(s: &AppState) -> El {
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0)
+                    .clip_x()
                     .gap(2.0)
                     .child(
-                        text(format!("Target: {target}"))
+                        text(format!("Target: {}", drive.path))
                             .font(sans_semi(13.0))
-                            .color(TEXT_PRIMARY)
+                            .color(text_primary())
                             .w_full()
                             .truncate(),
                     )
@@ -379,7 +337,11 @@ fn flash_action_card(s: &AppState) -> El {
                             "Keeps existing GPT partitions if >= 520 MiB free space exists."
                         })
                         .font(sans(11.5))
-                        .color(if s.wipe_disk { WARN } else { TEXT_SECONDARY })
+                        .color(if s.wipe_disk {
+                            warn()
+                        } else {
+                            text_secondary()
+                        })
                         .w_full()
                         .truncate(),
                     ),
@@ -391,26 +353,27 @@ fn flash_action_card(s: &AppState) -> El {
                 } else {
                     "Flash USB Drive"
                 },
-                !can_flash,
+                s.flash_busy,
                 |s: &mut AppState| s.start_flash(),
             )),
     );
 
     if let Some(status) = &s.flash_status {
         let (fg, bg) = if s.flash_busy {
-            (WARN, WARN_BG)
+            (warn(), warn_bg())
         } else {
-            (SUCCESS, SUCCESS_BG)
+            (success(), success_bg())
         };
         c = c.child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .px(12.0)
                 .py(9.0)
-                .radius(8.0)
+                .radius(7.0)
                 .fill(bg)
-                .border(1.0, fg.alpha(0.35))
-                .child(text(status.clone()).font(sans_med(12.0)).color(fg)),
+                .border(1.0, fg.alpha(0.32))
+                .child(text(status.clone()).font(sans_med(12.0)).color(fg).w_full()),
         );
     }
 
@@ -418,33 +381,27 @@ fn flash_action_card(s: &AppState) -> El {
         c = c.child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .px(12.0)
                 .py(9.0)
-                .radius(8.0)
-                .fill(DANGER_BG)
-                .border(1.0, DANGER.alpha(0.4))
+                .radius(7.0)
+                .fill(danger_bg())
+                .border(1.0, danger().alpha(0.35))
                 .child(
                     text(format!("Flash failed: {err}"))
                         .font(sans(12.0))
-                        .color(DANGER),
+                        .color(danger())
+                        .w_full(),
                 ),
         );
     }
 
     if s.flash_status.is_none() && s.flash_error.is_none() {
         c = c.child(
-            row()
-                .w_full()
-                .px(12.0)
-                .py(8.0)
-                .radius(8.0)
-                .fill(BG_SURFACE_ALT)
-                .border(1.0, BORDER_STRONG)
-                .child(
-                    text("Flashing runs on a background thread and verifies the GPT header after sync.")
-                        .font(sans(11.5))
-                        .color(TEXT_SECONDARY),
-                ),
+            text("Flashing runs in the background and verifies the GPT header after sync.")
+                .font(sans(11.5))
+                .color(text_muted())
+                .w_full(),
         );
     }
 

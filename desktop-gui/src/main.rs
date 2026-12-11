@@ -4,8 +4,11 @@ mod state;
 mod theme;
 mod views;
 
-use rune::{App, AppSpec, Tx, Waker};
-use state::{scene_flash, scene_reports, AppState};
+use rune::{App, AppSpec, ColorScheme, Titlebar, Tx, Waker};
+use state::{
+    scene_flash, scene_landing, scene_reconfigure, scene_reports, scene_reports_empty,
+    scene_updates, AppState, APP_ICON_PNG,
+};
 use std::path::PathBuf;
 
 const WINDOW_SIZE: (f32, f32) = (1220.0, 800.0);
@@ -13,13 +16,26 @@ const WINDOW_SIZE: (f32, f32) = (1220.0, 800.0);
 fn build_spec() -> AppSpec<AppState> {
     AppSpec {
         min_size: Some((980.0, 640.0)),
-        scenes: &[("flash", scene_flash), ("reports", scene_reports)],
+        scenes: &[
+            ("landing", scene_landing),
+            ("flash", scene_flash),
+            ("reconfigure", scene_reconfigure),
+            ("reports", scene_reports),
+            ("reports-empty", scene_reports_empty),
+            ("updates", scene_updates),
+        ],
         setup: Some(|s: &mut AppState, waker: Waker| {
             s.waker = Some(waker);
         }),
         poll: Some(|s: &mut AppState, _t: f64, _tx: &mut Tx| s.drain_worker_events()),
         ..AppSpec::new("Burnstick", WINDOW_SIZE, AppState::default, views::view)
     }
+}
+
+fn build_app() -> App<AppState> {
+    App::new(build_spec())
+        .titlebar(Titlebar::new(views::TITLEBAR_HEIGHT))
+        .color_scheme(ColorScheme::Dark)
 }
 
 fn render_screenshots(out_dir: &PathBuf) -> Result<(), String> {
@@ -33,7 +49,7 @@ fn render_screenshots(out_dir: &PathBuf) -> Result<(), String> {
 
     for (scene, out_path) in targets {
         let out_str = out_path.to_string_lossy().to_string();
-        App::new(build_spec())
+        build_app()
             .args(["--scene", scene, "--snap", out_str.as_str(), "--scale", "2"].map(String::from))
             .try_run()?;
         println!("Rendered {out_str}");
@@ -42,6 +58,8 @@ fn render_screenshots(out_dir: &PathBuf) -> Result<(), String> {
 }
 
 fn main() {
+    let _ = rune::set_app_icon(APP_ICON_PNG);
+
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--render-screenshots") {
         let out_dir = args
@@ -55,7 +73,7 @@ fn main() {
         return;
     }
 
-    rune::run(build_spec());
+    build_app().run();
 }
 
 #[cfg(test)]
@@ -64,28 +82,75 @@ mod tests {
     use rune::{Env, Runtime};
 
     #[test]
-    fn tabs_switch_between_flash_reconfigure_and_reports() {
+    fn no_drive_selected_hides_tabs_and_partition_preview() {
         let mut state = AppState::default();
-        scene_flash(&mut state);
+        scene_landing(&mut state);
         let env = Env {
             system_dark: true,
             scale: 1.0,
         };
         let mut rt = Runtime::new(state, views::view, WINDOW_SIZE, env);
         rt.frame(0.0);
+
+        assert!(rt.state.selected_drive.is_none());
+        assert!(rt.find("landing-screen").is_some());
+        assert!(rt.find("app-logo").is_some());
+        assert!(rt.find("tab-flash").is_none());
+        assert!(rt.find("tab-reconfigure").is_none());
+        assert!(rt.find("tab-reports").is_none());
+        assert!(rt.find("partition-preview").is_none());
+        assert!(rt.find("change-drive-btn").is_none());
+    }
+
+    #[test]
+    fn selecting_drive_reveals_tabs_and_change_drive_returns_to_landing() {
+        let mut state = AppState::default();
+        scene_landing(&mut state);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(state, views::view, WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        let (dx, dy) = rt.find("usb-device-0").expect("first removable drive");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+
+        let drive = rt
+            .state
+            .selected_drive
+            .as_ref()
+            .expect("selected drive set");
+        assert_eq!(drive.path, "/dev/disk4");
         assert_eq!(rt.state.tab, state::Tab::Flash);
+        assert!(rt.find("partition-preview").is_some());
+        assert!(rt.find("tab-flash").is_some());
+        assert!(rt.find("tab-reconfigure").is_some());
+        assert!(rt.find("tab-reports").is_some());
+        assert!(rt.find("change-drive-btn").is_some());
 
         let (rx, ry) = rt.find("tab-reconfigure").expect("reconfigure tab");
         rt.pointer_down(rx, ry);
         rt.pointer_up(rx, ry);
-        rt.frame(1.0 / 60.0);
+        rt.frame(2.0 / 60.0);
         assert_eq!(rt.state.tab, state::Tab::Reconfigure);
 
         let (px, py) = rt.find("tab-reports").expect("reports tab");
         rt.pointer_down(px, py);
         rt.pointer_up(px, py);
-        rt.frame(1.0 / 60.0);
+        rt.frame(3.0 / 60.0);
         assert_eq!(rt.state.tab, state::Tab::Reports);
+
+        let (cx, cy) = rt.find("change-drive-btn").expect("change drive button");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(4.0 / 60.0);
+        assert!(rt.state.selected_drive.is_none());
+        assert!(rt.find("landing-screen").is_some());
+        assert!(rt.find("tab-flash").is_none());
+        assert!(rt.find("partition-preview").is_none());
     }
 
     #[test]
@@ -127,5 +192,69 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.selected_machine, 1);
+    }
+
+    #[test]
+    fn reports_empty_scene_shows_clean_empty_state() {
+        let mut state = AppState::default();
+        scene_reports_empty(&mut state);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(state, views::view, WINDOW_SIZE, env);
+        rt.frame(0.0);
+        assert!(rt.find("reports-empty-state").is_some());
+        assert!(rt.find("reports-refresh-btn").is_some());
+    }
+
+    #[test]
+    fn updates_accessible_without_and_with_drive() {
+        let mut state = AppState::default();
+        scene_landing(&mut state);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(state, views::view, WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        let (ux, uy) = rt.find("header-updates-btn").expect("updates button");
+        rt.pointer_down(ux, uy);
+        rt.pointer_up(ux, uy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.showing_updates);
+        assert!(rt.find("updates-screen").is_some());
+        assert!(rt.find("updates-check-btn").is_some());
+
+        let (bx, by) = rt.find("updates-back-btn").expect("back button");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(2.0 / 60.0);
+        assert!(!rt.state.showing_updates);
+        assert!(rt.find("landing-screen").is_some());
+
+        // Select a drive, open Updates, and return via a drive tab.
+        let (dx, dy) = rt.find("usb-device-0").expect("first drive");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(3.0 / 60.0);
+        assert!(rt.state.selected_drive.is_some());
+
+        let (ux2, uy2) = rt
+            .find("header-updates-btn")
+            .expect("updates button with drive");
+        rt.pointer_down(ux2, uy2);
+        rt.pointer_up(ux2, uy2);
+        rt.frame(4.0 / 60.0);
+        assert!(rt.state.showing_updates);
+        assert!(rt.find("updates-screen").is_some());
+
+        let (rx, ry) = rt.find("tab-reconfigure").expect("reconfigure tab");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(5.0 / 60.0);
+        assert!(!rt.state.showing_updates);
+        assert_eq!(rt.state.tab, state::Tab::Reconfigure);
     }
 }

@@ -6,10 +6,17 @@ use burnstick::logs::{
     load_machine_reports, BoardInfo, ComponentInventory, CpuInfo, DimmInfo, HeartbeatSample,
     MachineInfo, MachineReport, MemtestResult, RunReport, RunSummary, StageResult,
 };
-use rune::{TextEdit, Waker};
-use std::path::PathBuf;
+use burnstick::updater::{
+    apply_update, check_for_updates, compute_file_sha256, download_and_verify_update, TargetKind,
+    UpdateInfo,
+};
+use rune::{Image, ImageCache, TextEdit, Waker};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
+
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../../favicon.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -31,13 +38,72 @@ pub enum YcruncherAction {
     Remove,
 }
 
+/// The active USB drive or raw image selected by the user.
+/// All three tabs (Flash USB, Reconfigure, Machines & Reports) operate exclusively on this drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedDrive {
+    pub path: String,
+    pub model: String,
+    pub size_bytes: Option<u64>,
+    pub removable: bool,
+}
+
+impl SelectedDrive {
+    pub fn from_device(dev: BlockDevice) -> Self {
+        Self {
+            path: dev.path,
+            model: dev.model,
+            size_bytes: Some(dev.size_bytes),
+            removable: dev.removable,
+        }
+    }
+
+    pub fn from_manual_path(path: String) -> Self {
+        let meta_size = std::fs::metadata(&path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len());
+        let label = Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| path.clone());
+        Self {
+            path,
+            model: label,
+            size_bytes: meta_size,
+            removable: false,
+        }
+    }
+
+    pub fn human_size(&self) -> Option<String> {
+        let bytes = self.size_bytes?;
+        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+        const MIB: f64 = 1024.0 * 1024.0;
+        if bytes as f64 >= GIB {
+            Some(format!("{:.1} GiB", bytes as f64 / GIB))
+        } else {
+            Some(format!("{:.1} MiB", bytes as f64 / MIB))
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum WorkerEvent {
     DevicesLoaded(Result<Vec<BlockDevice>, String>),
     FlashFinished(Result<String, String>),
     ReconfigureFinished(Result<String, String>),
     DoctorFinished(Result<String, String>),
-    ReportsLoaded(Result<Vec<MachineReport>, String>),
+    ReportsLoaded {
+        drive_path: String,
+        result: Result<Vec<MachineReport>, String>,
+    },
+    UpdateCheckFinished(Result<UpdateInfo, String>),
+    UpdateInstallFinished {
+        verified_sha256: Option<String>,
+        result: Result<String, String>,
+    },
 }
 
 pub struct AppState {
@@ -45,15 +111,16 @@ pub struct AppState {
     pub waker: Option<Waker>,
     pub tx: Sender<WorkerEvent>,
     pub rx: Receiver<WorkerEvent>,
+    pub logo: Image,
 
-    // Shared device list
+    // Landing screen / drive selection
     pub devices: Vec<BlockDevice>,
     pub devices_loading: bool,
     pub devices_error: Option<String>,
-
-    // Flash tab
-    pub selected_device: Option<usize>,
+    pub selected_drive: Option<SelectedDrive>,
     pub manual_device_path: TextEdit,
+
+    // Flash tab (scoped to selected_drive)
     pub install_ventoy: bool,
     pub ventoy_path: TextEdit,
     pub inject_ycruncher: bool,
@@ -64,8 +131,7 @@ pub struct AppState {
     pub flash_status: Option<String>,
     pub flash_error: Option<String>,
 
-    // Reconfigure tab
-    pub reconf_device_path: TextEdit,
+    // Reconfigure tab (scoped to selected_drive)
     pub reconf_image_path: TextEdit,
     pub reconf_profile: Profile,
     pub reconf_ycruncher_action: YcruncherAction,
@@ -77,36 +143,48 @@ pub struct AppState {
     pub doctor_report: Option<String>,
     pub doctor_error: Option<String>,
 
-    // Reports tab
-    pub burnlog_path: TextEdit,
+    // Reports tab (scoped exclusively to selected_drive)
+    pub reports_loaded_for: Option<String>,
     pub reports_loading: bool,
-    pub reports_error: Option<String>,
+    pub reports_notice: Option<String>,
     pub reports: Vec<MachineReport>,
     pub selected_machine: usize,
     pub selected_run: usize,
     pub log_expanded: bool,
     pub log_selection: LogSelection,
+
+    // Self-updater (available with or without a selected drive)
+    pub showing_updates: bool,
+    pub update_checking: bool,
+    pub update_installing: bool,
+    pub update_info: Option<UpdateInfo>,
+    pub update_status: Option<String>,
+    pub update_error: Option<String>,
+    pub update_verified_sha256: Option<String>,
+}
+
+fn load_app_logo() -> Image {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let img = cache.load(APP_ICON_PNG);
+    let _ = img.wait();
+    img
 }
 
 impl Default for AppState {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
         let devices = list_removable_devices().unwrap_or_default();
-        let selected_device = if devices.is_empty() { None } else { Some(0) };
-        let initial_reconf = devices
-            .first()
-            .map(|d| d.path.clone())
-            .unwrap_or_else(|| "/dev/disk4".to_string());
 
         Self {
             tab: Tab::Flash,
             waker: None,
             tx,
             rx,
+            logo: load_app_logo(),
             devices,
             devices_loading: false,
             devices_error: None,
-            selected_device,
+            selected_drive: None,
             manual_device_path: TextEdit::new(""),
             install_ventoy: true,
             ventoy_path: TextEdit::new(""),
@@ -117,7 +195,6 @@ impl Default for AppState {
             flash_busy: false,
             flash_status: None,
             flash_error: None,
-            reconf_device_path: TextEdit::new(&initial_reconf),
             reconf_image_path: TextEdit::new(""),
             reconf_profile: Profile::Standard,
             reconf_ycruncher_action: YcruncherAction::Keep,
@@ -128,14 +205,21 @@ impl Default for AppState {
             doctor_busy: false,
             doctor_report: None,
             doctor_error: None,
-            burnlog_path: TextEdit::new("/Volumes/BURNLOG"),
+            reports_loaded_for: None,
             reports_loading: false,
-            reports_error: None,
+            reports_notice: None,
             reports: Vec::new(),
             selected_machine: 0,
             selected_run: 0,
             log_expanded: true,
             log_selection: LogSelection::ReportTxt,
+            showing_updates: false,
+            update_checking: false,
+            update_installing: false,
+            update_info: None,
+            update_status: None,
+            update_error: None,
+            update_verified_sha256: None,
         }
     }
 }
@@ -152,19 +236,6 @@ impl AppState {
                         Ok(devs) => {
                             self.devices_error = None;
                             self.devices = devs;
-                            if self.devices.is_empty() {
-                                self.selected_device = None;
-                            } else if self
-                                .selected_device
-                                .is_none_or(|idx| idx >= self.devices.len())
-                            {
-                                self.selected_device = Some(0);
-                            }
-                            if self.reconf_device_path.text.trim().is_empty() {
-                                if let Some(first) = self.devices.first() {
-                                    self.reconf_device_path = TextEdit::new(&first.path);
-                                }
-                            }
                         }
                         Err(e) => {
                             self.devices_error = Some(e);
@@ -207,18 +278,64 @@ impl AppState {
                         }
                     }
                 }
-                WorkerEvent::ReportsLoaded(res) => {
+                WorkerEvent::ReportsLoaded { drive_path, result } => {
+                    if self.selected_drive.as_ref().map(|d| d.path.as_str())
+                        != Some(drive_path.as_str())
+                    {
+                        continue;
+                    }
                     self.reports_loading = false;
-                    match res {
+                    self.reports_loaded_for = Some(drive_path);
+                    match result {
                         Ok(reports) => {
-                            self.reports_error = None;
+                            self.reports_notice = None;
                             self.reports = reports;
                             self.selected_machine = 0;
                             self.selected_run = 0;
                             self.log_selection = LogSelection::ReportTxt;
                         }
+                        Err(note) => {
+                            self.reports.clear();
+                            self.reports_notice = Some(note);
+                        }
+                    }
+                }
+                WorkerEvent::UpdateCheckFinished(res) => {
+                    self.update_checking = false;
+                    match res {
+                        Ok(info) => {
+                            self.update_error = None;
+                            self.update_verified_sha256 = None;
+                            self.update_status = Some(if info.update_available {
+                                format!(
+                                    "Update v{} is available (current: v{}).",
+                                    info.latest_version, info.current_version
+                                )
+                            } else {
+                                format!("Burnstick v{} is up to date.", info.current_version)
+                            });
+                            self.update_info = Some(info);
+                        }
                         Err(e) => {
-                            self.reports_error = Some(e);
+                            self.update_error = Some(e);
+                        }
+                    }
+                }
+                WorkerEvent::UpdateInstallFinished {
+                    verified_sha256,
+                    result,
+                } => {
+                    self.update_installing = false;
+                    if let Some(hash) = verified_sha256 {
+                        self.update_verified_sha256 = Some(hash);
+                    }
+                    match result {
+                        Ok(msg) => {
+                            self.update_error = None;
+                            self.update_status = Some(msg);
+                        }
+                        Err(e) => {
+                            self.update_error = Some(e);
                         }
                     }
                 }
@@ -227,21 +344,64 @@ impl AppState {
         changed
     }
 
-    pub fn active_flash_device_path(&self) -> Option<String> {
-        let manual = self.manual_device_path.text.trim();
-        if !manual.is_empty() {
-            return Some(manual.to_string());
-        }
-        self.selected_device
-            .and_then(|idx| self.devices.get(idx))
-            .map(|d| d.path.clone())
+    pub fn select_device(&mut self, idx: usize) {
+        let Some(dev) = self.devices.get(idx).cloned() else {
+            return;
+        };
+        self.set_selected_drive(SelectedDrive::from_device(dev));
     }
 
-    pub fn active_flash_device_size_bytes(&self) -> u64 {
-        self.selected_device
-            .and_then(|idx| self.devices.get(idx))
-            .map(|d| d.size_bytes)
-            .unwrap_or(64 * 1024 * 1024 * 1024)
+    pub fn select_manual_path(&mut self) {
+        let raw = self.manual_device_path.text.trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        self.set_selected_drive(SelectedDrive::from_manual_path(raw));
+    }
+
+    pub fn set_selected_drive(&mut self, drive: SelectedDrive) {
+        self.selected_drive = Some(drive);
+        self.showing_updates = false;
+        self.tab = Tab::Flash;
+        self.flash_status = None;
+        self.flash_error = None;
+        self.reconf_status = None;
+        self.reconf_error = None;
+        self.doctor_report = None;
+        self.doctor_error = None;
+        self.reports.clear();
+        self.reports_notice = None;
+        self.reports_loaded_for = None;
+        self.selected_machine = 0;
+        self.selected_run = 0;
+        self.log_selection = LogSelection::ReportTxt;
+        self.start_load_reports_for_selected_drive();
+    }
+
+    pub fn clear_selected_drive(&mut self) {
+        self.selected_drive = None;
+        self.showing_updates = false;
+        self.tab = Tab::Flash;
+        self.flash_status = None;
+        self.flash_error = None;
+        self.reconf_status = None;
+        self.reconf_error = None;
+        self.doctor_report = None;
+        self.doctor_error = None;
+        self.reports.clear();
+        self.reports_notice = None;
+        self.reports_loaded_for = None;
+        self.reports_loading = false;
+    }
+
+    pub fn ensure_reports_loaded(&mut self) {
+        let Some(drive) = &self.selected_drive else {
+            return;
+        };
+        if self.reports_loaded_for.as_deref() != Some(drive.path.as_str()) && !self.reports_loading
+        {
+            self.start_load_reports_for_selected_drive();
+        }
     }
 
     pub fn refresh_devices(&mut self) {
@@ -265,12 +425,12 @@ impl AppState {
         if self.flash_busy {
             return;
         }
-        let Some(dev_path) = self.active_flash_device_path() else {
-            self.flash_error = Some("Select a removable USB drive or enter a target path.".into());
+        let Some(drive) = self.selected_drive.clone() else {
             return;
         };
 
-        let allow_non_removable = !self.manual_device_path.text.trim().is_empty();
+        let dev_path = drive.path.clone();
+        let allow_non_removable = !drive.removable;
         let image = non_empty(&self.image_override.text);
         let ventoy_path = non_empty(&self.ventoy_path.text).map(PathBuf::from);
         let ycruncher_path = non_empty(&self.ycruncher_path.text).map(PathBuf::from);
@@ -323,11 +483,10 @@ impl AppState {
         if self.reconf_busy {
             return;
         }
-        let dev = self.reconf_device_path.text.trim().to_string();
-        if dev.is_empty() {
-            self.reconf_error = Some("Enter a target burnstick device or image path.".into());
+        let Some(drive) = self.selected_drive.clone() else {
             return;
-        }
+        };
+        let dev = drive.path;
 
         let image = non_empty(&self.reconf_image_path.text);
         let yc_local = non_empty(&self.reconf_ycruncher_path.text).map(PathBuf::from);
@@ -392,11 +551,10 @@ impl AppState {
         if self.doctor_busy {
             return;
         }
-        let dev = self.reconf_device_path.text.trim().to_string();
-        if dev.is_empty() {
-            self.doctor_error = Some("Enter a device or image path to inspect.".into());
+        let Some(drive) = self.selected_drive.clone() else {
             return;
-        }
+        };
+        let dev = drive.path;
 
         self.doctor_busy = true;
         self.doctor_error = None;
@@ -412,28 +570,164 @@ impl AppState {
         });
     }
 
-    pub fn start_load_reports(&mut self) {
+    pub fn start_load_reports_for_selected_drive(&mut self) {
         if self.reports_loading {
             return;
         }
-        let path = self.burnlog_path.text.trim().to_string();
-        if path.is_empty() {
-            self.reports_error = Some("Enter a mounted BURNLOG directory or raw .img path.".into());
+        let Some(drive) = self.selected_drive.clone() else {
             return;
-        }
+        };
+        let drive_path = drive.path;
         self.reports_loading = true;
-        self.reports_error = None;
+        self.reports_notice = None;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         thread::spawn(move || {
-            let res =
-                load_machine_reports(PathBuf::from(&path).as_path()).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(WorkerEvent::ReportsLoaded(res));
+            let source = resolve_burnlog_source_for_drive(&drive_path);
+            let result = load_machine_reports(&source).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(WorkerEvent::ReportsLoaded { drive_path, result });
             if let Some(w) = waker {
                 w();
             }
         });
     }
+
+    pub fn start_check_updates(&mut self) {
+        if self.update_checking || self.update_installing {
+            return;
+        }
+        self.update_checking = true;
+        self.update_error = None;
+        self.update_status = Some("Checking GitHub Releases for updates...".into());
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        thread::spawn(move || {
+            let res = check_for_updates(TargetKind::Gui).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(WorkerEvent::UpdateCheckFinished(res));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn start_install_update(&mut self) {
+        if self.update_checking || self.update_installing {
+            return;
+        }
+        let Some(info) = self.update_info.clone() else {
+            return;
+        };
+        if !info.update_available {
+            return;
+        }
+        self.update_installing = true;
+        self.update_error = None;
+        self.update_status = Some(format!(
+            "Downloading {} and verifying SHA-256...",
+            info.asset_name
+        ));
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        thread::spawn(move || {
+            let stage_dir =
+                std::env::temp_dir().join(format!("burnstick-gui-update-{}", std::process::id()));
+            let mut verified_sha256 = None;
+            let result = match download_and_verify_update(&info, &stage_dir) {
+                Ok(downloaded) => {
+                    if info.checksums_url.is_some() {
+                        verified_sha256 = compute_file_sha256(&downloaded).ok();
+                    }
+                    let apply_res = apply_update(&info, &downloaded, TargetKind::Gui)
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    apply_res
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    Err(format!("{e:#}"))
+                }
+            };
+            let _ = tx.send(WorkerEvent::UpdateInstallFinished {
+                verified_sha256,
+                result,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+}
+
+/// Resolve the BURNLOG mount point belonging exclusively to `drive_path` when mounted,
+/// falling back to `drive_path` itself (for raw `.img` files or directly readable devices).
+fn resolve_burnlog_source_for_drive(drive_path: &str) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(mount) = find_macos_burnlog_mount(drive_path) {
+        return mount;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(mount) = find_linux_burnlog_mount(drive_path) {
+        return mount;
+    }
+    PathBuf::from(drive_path)
+}
+
+#[cfg(target_os = "macos")]
+fn find_macos_burnlog_mount(drive_path: &str) -> Option<PathBuf> {
+    use std::process::Command;
+
+    let normalized = drive_path
+        .strip_prefix("/dev/rdisk")
+        .map(|rest| format!("/dev/disk{rest}"))
+        .unwrap_or_else(|| drive_path.to_string());
+    let part_prefix = format!("{normalized}s");
+
+    let out = Command::new("mount").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        // Format: `/dev/disk4s4 on /Volumes/BURNLOG (msdos, local, ...)`
+        let Some((dev, rest)) = line.split_once(" on ") else {
+            continue;
+        };
+        if !dev.starts_with(&part_prefix) {
+            continue;
+        }
+        let mount_path = rest.split(" (").next().unwrap_or("").trim();
+        let name = Path::new(mount_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if name.starts_with("BURNLOG") && Path::new(mount_path).is_dir() {
+            return Some(PathBuf::from(mount_path));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_linux_burnlog_mount(drive_path: &str) -> Option<PathBuf> {
+    use std::process::Command;
+
+    let out = Command::new("lsblk")
+        .args(["-nrpo", "LABEL,MOUNTPOINT", drive_path])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let mut parts = line.splitn(2, ' ');
+        let label = parts.next().unwrap_or("").trim();
+        let mp = parts.next().unwrap_or("").trim();
+        if label.eq_ignore_ascii_case("BURNLOG") && !mp.is_empty() && Path::new(mp).is_dir() {
+            return Some(PathBuf::from(mp));
+        }
+    }
+    None
 }
 
 fn non_empty(s: &str) -> Option<String> {
@@ -445,10 +739,8 @@ fn non_empty(s: &str) -> Option<String> {
     }
 }
 
-/// Populate realistic USB drives and ready state for the `flash` headless screenshot scene.
-pub fn scene_flash(s: &mut AppState) {
-    s.tab = Tab::Flash;
-    s.devices = vec![
+fn demo_devices() -> Vec<BlockDevice> {
+    vec![
         BlockDevice {
             path: "/dev/disk4".into(),
             size_bytes: 64 * 1024 * 1024 * 1024,
@@ -461,8 +753,53 @@ pub fn scene_flash(s: &mut AppState) {
             model: "Samsung BAR Plus 32GB".into(),
             removable: true,
         },
-    ];
-    s.selected_device = Some(0);
+    ]
+}
+
+/// Populate removable USB drives with NO drive selected for the `landing` screenshot scene.
+pub fn scene_landing(s: &mut AppState) {
+    s.devices = demo_devices();
+    s.selected_drive = None;
+    s.showing_updates = false;
+    s.tab = Tab::Flash;
+    s.devices_error = None;
+}
+
+/// Populate the Self-Updates screen with a sample release for the `updates` screenshot scene.
+pub fn scene_updates(s: &mut AppState) {
+    s.devices = demo_devices();
+    s.selected_drive = None;
+    s.showing_updates = true;
+    s.update_checking = false;
+    s.update_installing = false;
+    s.update_error = None;
+    s.update_verified_sha256 = None;
+    s.update_status = Some("Update v0.4.2 is available (current: v0.4.1).".into());
+    s.update_info = Some(UpdateInfo {
+        current_version: env!("CARGO_PKG_VERSION").into(),
+        latest_version: "0.4.2".into(),
+        tag_name: "v0.4.2".into(),
+        update_available: true,
+        release_notes: "Highlights:\n\
+            - Drive-first Rune desktop UI with native macOS layout.\n\
+            - Built-in GitHub Release self-updater with SHA-256 verification.\n\
+            - Improved BURNLOG telemetry and hardware serial reporting."
+            .into(),
+        release_url: "https://github.com/ThomasMcFarlane/burnstick/releases/tag/v0.4.2".into(),
+        asset_name: "Burnstick-macos-aarch64.dmg".into(),
+        asset_url: "https://github.com/ThomasMcFarlane/burnstick/releases/download/v0.4.2/Burnstick-macos-aarch64.dmg".into(),
+        checksums_url: Some("https://github.com/ThomasMcFarlane/burnstick/releases/download/v0.4.2/SHA256SUMS.txt".into()),
+    });
+}
+
+/// Populate a selected USB drive and ready state for the `flash` headless screenshot scene.
+pub fn scene_flash(s: &mut AppState) {
+    let devs = demo_devices();
+    let chosen = SelectedDrive::from_device(devs[0].clone());
+    s.devices = devs;
+    s.selected_drive = Some(chosen.clone());
+    s.reports_loaded_for = Some(chosen.path);
+    s.tab = Tab::Flash;
     s.install_ventoy = true;
     s.inject_ycruncher = true;
     s.wipe_disk = false;
@@ -472,16 +809,52 @@ pub fn scene_flash(s: &mut AppState) {
     s.flash_error = None;
 }
 
-/// Populate realistic multi-machine telemetry and heartbeat data for the `reports` screenshot scene.
+/// Populate a selected USB drive and realistic doctor output for the `reconfigure` scene.
+pub fn scene_reconfigure(s: &mut AppState) {
+    let devs = demo_devices();
+    let chosen = SelectedDrive::from_device(devs[0].clone());
+    s.devices = devs;
+    s.selected_drive = Some(chosen.clone());
+    s.reports_loaded_for = Some(chosen.path);
+    s.tab = Tab::Reconfigure;
+    s.doctor_report = Some(
+        "Image: /dev/disk4 (61056.0 MiB)\n\
+         GPT: header CRC OK, entries CRC OK, 4 partition(s)\n\
+         BURNBOOT: FAT OK, EFI/BOOT/BOOTX64.EFI present, EFI/burnstick/grubx64.efi present\n\
+         BURNLOG: FAT32 OK\n\
+           Profile: Standard\n\
+           MemTest86+ passes: 4\n\
+           y-cruncher: /extras/y-cruncher present\n"
+            .into(),
+    );
+}
+
+/// Populate a selected USB drive with multi-machine BURNLOG telemetry for the `reports` scene.
 pub fn scene_reports(s: &mut AppState) {
+    let devs = demo_devices();
+    let chosen = SelectedDrive::from_device(devs[0].clone());
+    s.devices = devs;
+    s.selected_drive = Some(chosen.clone());
+    s.reports_loaded_for = Some(chosen.path);
     s.tab = Tab::Reports;
-    s.burnlog_path = TextEdit::new("/Volumes/BURNLOG");
     s.reports = demo_machine_reports();
     s.selected_machine = 0;
     s.selected_run = 0;
     s.log_expanded = true;
     s.log_selection = LogSelection::ReportTxt;
-    s.reports_error = None;
+    s.reports_notice = None;
+}
+
+/// Populate a selected USB drive with no BURNLOG history for empty-state verification.
+pub fn scene_reports_empty(s: &mut AppState) {
+    let devs = demo_devices();
+    let chosen = SelectedDrive::from_device(devs[1].clone());
+    s.devices = devs;
+    s.selected_drive = Some(chosen.clone());
+    s.reports_loaded_for = Some(chosen.path);
+    s.tab = Tab::Reports;
+    s.reports = Vec::new();
+    s.reports_notice = Some("No BURNLOG partition found on /dev/disk5.".into());
 }
 
 pub fn demo_machine_reports() -> Vec<MachineReport> {
