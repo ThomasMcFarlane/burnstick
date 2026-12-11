@@ -1,20 +1,30 @@
 use rune::tok::motion;
 use rune::{col, el, row, text, text_input, Color, El, TextEdit, TextStyle};
 
-pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
+/// Convert an 8-bit sRGB channel to linear sRGB for Rune's linear `Color`.
+fn srgb_u8(v: u8) -> f32 {
+    let x = v as f32 / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
+        r: srgb_u8(r),
+        g: srgb_u8(g),
+        b: srgb_u8(b),
         a: 1.0,
     }
 }
 
-pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
+pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
     Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
+        r: srgb_u8(r),
+        g: srgb_u8(g),
+        b: srgb_u8(b),
         a,
     }
 }
@@ -31,10 +41,6 @@ pub const fn sans_semi(size: f32) -> TextStyle {
     TextStyle::new(size, 600.0)
 }
 
-pub const fn sans_bold(size: f32) -> TextStyle {
-    TextStyle::new(size, 700.0)
-}
-
 pub const fn mono(size: f32) -> TextStyle {
     TextStyle::new(size, 400.0).mono()
 }
@@ -47,102 +53,163 @@ pub const fn mono_semi(size: f32) -> TextStyle {
     TextStyle::new(size, 600.0).mono()
 }
 
-// Dark surface palette
-pub const BG_APP: Color = rgb(13, 16, 23);
-pub const BG_HEADER: Color = rgb(18, 22, 31);
-pub const BG_SURFACE: Color = rgb(22, 27, 38);
-pub const BG_SURFACE_ALT: Color = rgb(28, 34, 48);
-pub const BG_INPUT: Color = rgb(15, 19, 28);
-pub const BG_SELECTED: Color = rgba(56, 189, 248, 0.14);
+// Calm native macOS dark palette (linear sRGB via srgb_u8)
+pub fn bg_app() -> Color {
+    rgb(18, 20, 26)
+}
+pub fn bg_header() -> Color {
+    rgb(24, 27, 35)
+}
+pub fn bg_surface() -> Color {
+    rgb(27, 31, 41)
+}
+pub fn bg_surface_alt() -> Color {
+    rgb(35, 40, 53)
+}
+pub fn bg_input() -> Color {
+    rgb(14, 16, 22)
+}
+pub fn bg_selected() -> Color {
+    rgba(56, 189, 248, 0.14)
+}
 
-pub const BORDER_SUBTLE: Color = rgba(148, 163, 184, 0.16);
-pub const BORDER_STRONG: Color = rgba(148, 163, 184, 0.30);
+pub fn border_subtle() -> Color {
+    rgba(226, 232, 240, 0.10)
+}
+pub fn border_strong() -> Color {
+    rgba(226, 232, 240, 0.20)
+}
 
-pub const TEXT_PRIMARY: Color = rgb(241, 245, 249);
-pub const TEXT_SECONDARY: Color = rgb(148, 163, 184);
-pub const TEXT_MUTED: Color = rgb(100, 116, 139);
+pub fn text_primary() -> Color {
+    rgb(241, 245, 249)
+}
+pub fn text_secondary() -> Color {
+    rgb(156, 167, 184)
+}
+pub fn text_muted() -> Color {
+    rgb(107, 119, 138)
+}
 
 // Semantic & partition accents
-pub const ACCENT: Color = rgb(56, 189, 248); // Sky 400
-pub const ACCENT_SOLID: Color = rgb(14, 165, 233); // Sky 500
+pub fn accent() -> Color {
+    rgb(56, 189, 248) // Sky 400
+}
+pub fn accent_solid() -> Color {
+    rgb(14, 165, 233) // Sky 500
+}
 
-pub const SUCCESS: Color = rgb(52, 211, 153); // Emerald 400
-pub const SUCCESS_BG: Color = rgba(16, 185, 129, 0.15);
+pub fn success() -> Color {
+    rgb(52, 211, 153) // Emerald 400
+}
+pub fn success_bg() -> Color {
+    rgba(16, 185, 129, 0.16)
+}
 
-pub const DANGER: Color = rgb(248, 113, 113); // Red 400
-pub const DANGER_BG: Color = rgba(239, 68, 68, 0.16);
+pub fn danger() -> Color {
+    rgb(248, 113, 113) // Red 400
+}
+pub fn danger_bg() -> Color {
+    rgba(239, 68, 68, 0.16)
+}
 
-pub const WARN: Color = rgb(251, 191, 36); // Amber 400
-pub const WARN_BG: Color = rgba(245, 158, 11, 0.16);
+pub fn warn() -> Color {
+    rgb(251, 191, 36) // Amber 400
+}
+pub fn warn_bg() -> Color {
+    rgba(245, 158, 11, 0.16)
+}
 
-pub const PURPLE: Color = rgb(167, 139, 250); // Violet 400
-pub const PART_VENTOY: Color = rgb(59, 130, 246); // Blue 500
-pub const PART_VTOYEFI: Color = rgb(99, 102, 241); // Indigo 500
-pub const PART_BURNBOOT: Color = rgb(245, 158, 11); // Amber 500
-pub const PART_BURNLOG: Color = rgb(16, 185, 129); // Emerald 500
+pub fn purple() -> Color {
+    rgb(167, 139, 250) // Violet 400
+}
+pub fn part_ventoy() -> Color {
+    rgb(59, 130, 246) // Blue 500
+}
+pub fn part_vtoyefi() -> Color {
+    rgb(99, 102, 241) // Indigo 500
+}
+pub fn part_burnboot() -> Color {
+    rgb(245, 158, 11) // Amber 500
+}
+pub fn part_burnlog() -> Color {
+    rgb(16, 185, 129) // Emerald 500
+}
 
-pub const CONTROL_OFF: Color = rgb(51, 65, 85);
-pub const KNOB_WHITE: Color = rgb(248, 250, 252);
+pub fn control_off() -> Color {
+    rgb(58, 66, 84)
+}
+pub fn knob_white() -> Color {
+    rgb(248, 250, 252)
+}
 
-pub fn card() -> El {
-    col()
-        .fill(BG_SURFACE)
-        .border(1.0, BORDER_SUBTLE)
-        .radius(12.0)
-        .padding(16.0)
-        .gap(12.0)
+pub fn h_divider() -> El {
+    el().w_full().h(1.0).fill(border_subtle())
+}
+
+pub fn v_divider() -> El {
+    el().w(1.0).h_full().fill(border_subtle())
 }
 
 pub fn section_title(title: impl Into<String>, subtitle: Option<&str>) -> El {
-    let mut header = col()
-        .gap(2.0)
-        .child(text(title.into()).font(sans_semi(14.0)).color(TEXT_PRIMARY));
+    let mut header = col().min_w(0.0).clip_x().gap(3.0).child(
+        text(title.into())
+            .font(sans_semi(14.5))
+            .color(text_primary())
+            .w_full()
+            .truncate(),
+    );
     if let Some(sub) = subtitle {
-        header = header.child(text(sub.to_string()).font(sans(12.0)).color(TEXT_SECONDARY));
+        header = header.child(
+            text(sub.to_string())
+                .font(sans(12.0))
+                .color(text_secondary())
+                .w_full(),
+        );
     }
     header
 }
 
 pub fn pill(label: impl Into<String>, fg: Color, bg: Color) -> El {
     row()
-        .px(8.0)
-        .py(3.0)
-        .radius(6.0)
+        .px(7.0)
+        .py(2.5)
+        .radius(5.0)
         .fill(bg)
-        .border(1.0, fg.alpha(0.35))
+        .border(1.0, fg.alpha(0.32))
         .center()
-        .child(text(label.into()).font(sans_semi(11.0)).color(fg))
+        .child(text(label.into()).font(sans_semi(10.5)).color(fg))
 }
 
 pub fn status_badge(status: &str) -> El {
     if status.eq_ignore_ascii_case("PASS") {
-        pill("PASS", SUCCESS, SUCCESS_BG)
+        pill("PASS", success(), success_bg())
     } else if status.eq_ignore_ascii_case("SKIPPED") {
-        pill("SKIPPED", TEXT_SECONDARY, BG_SURFACE_ALT)
+        pill("SKIPPED", text_secondary(), bg_surface_alt())
     } else if status.eq_ignore_ascii_case("INCOMPLETE") {
-        pill("INCOMPLETE", WARN, WARN_BG)
+        pill("INCOMPLETE", warn(), warn_bg())
     } else {
-        pill(status.to_uppercase(), DANGER, DANGER_BG)
+        pill(status.to_uppercase(), danger(), danger_bg())
     }
 }
 
-pub fn kv_chip(label: &str, value: impl Into<String>) -> El {
+/// Flat key-value column without an enclosing card or border.
+pub fn kv_item(label: &str, value: impl Into<String>) -> El {
     col()
-        .fill(BG_SURFACE_ALT)
-        .border(1.0, BORDER_SUBTLE)
-        .radius(8.0)
-        .px(10.0)
-        .py(7.0)
+        .min_w(0.0)
+        .clip_x()
         .gap(2.0)
         .child(
             text(label.to_string())
-                .font(sans_semi(10.5))
-                .color(TEXT_MUTED),
+                .font(sans_semi(10.0))
+                .color(text_muted())
+                .w_full()
+                .truncate(),
         )
         .child(
             text(value.into())
                 .font(sans_med(12.5))
-                .color(TEXT_PRIMARY)
+                .color(text_primary())
+                .w_full()
                 .truncate(),
         )
 }
@@ -158,7 +225,7 @@ pub fn toggle_row<S: 'static>(
         .key(format!("{key}-knob"))
         .size(16.0, 16.0)
         .radius(8.0)
-        .fill(KNOB_WHITE)
+        .fill(knob_white())
         .absolute(if on { 20.0 } else { 3.0 }, 3.0);
 
     let switch = el()
@@ -169,34 +236,36 @@ pub fn toggle_row<S: 'static>(
         .focusable(true)
         .size(40.0, 22.0)
         .radius(11.0)
-        .fill(if on { ACCENT_SOLID } else { CONTROL_OFF })
+        .fill(if on { accent_solid() } else { control_off() })
         .motion(motion::SNAPPY)
         .on_press(on_toggle)
         .child(knob);
 
     row()
         .w_full()
+        .min_w(0.0)
         .justify_between()
         .center_y()
-        .gap(12.0)
+        .gap(14.0)
         .child(
             col()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
+                .clip_x()
                 .gap(2.0)
                 .child(
                     text(title.to_string())
                         .font(sans_med(13.0))
-                        .color(TEXT_PRIMARY)
-                        .w_full(),
+                        .color(text_primary())
+                        .w_full()
+                        .truncate(),
                 )
                 .child(
                     text(description.to_string())
                         .font(sans(11.5))
-                        .color(TEXT_SECONDARY)
-                        .w_full()
-                        .truncate(),
+                        .color(text_secondary())
+                        .w_full(),
                 ),
         )
         .child(switch)
@@ -213,14 +282,18 @@ pub fn primary_button<S: 'static>(
         .role("button")
         .focusable(!disabled)
         .px(16.0)
-        .h(36.0)
-        .radius(8.0)
+        .h(34.0)
+        .radius(7.0)
         .center()
-        .fill(if disabled { CONTROL_OFF } else { ACCENT_SOLID })
-        .child(text(label.into()).font(sans_semi(13.0)).color(if disabled {
-            TEXT_MUTED
+        .fill(if disabled {
+            control_off()
         } else {
-            BG_APP
+            accent_solid()
+        })
+        .child(text(label.into()).font(sans_semi(12.5)).color(if disabled {
+            text_muted()
+        } else {
+            bg_app()
         }));
     if disabled {
         base
@@ -240,15 +313,15 @@ pub fn secondary_button<S: 'static>(
         .role("button")
         .focusable(!disabled)
         .px(12.0)
-        .h(32.0)
-        .radius(8.0)
+        .h(30.0)
+        .radius(7.0)
         .center()
-        .fill(BG_SURFACE_ALT)
-        .border(1.0, BORDER_STRONG)
+        .fill(bg_surface_alt())
+        .border(1.0, border_strong())
         .child(text(label.into()).font(sans_med(12.0)).color(if disabled {
-            TEXT_MUTED
+            text_muted()
         } else {
-            TEXT_PRIMARY
+            text_primary()
         }));
     if disabled {
         base
@@ -266,29 +339,36 @@ pub fn labeled_input<S: 'static>(
 ) -> El {
     col()
         .w_full()
+        .min_w(0.0)
+        .clip_x()
         .gap(5.0)
         .child(
             text(label.to_string())
                 .font(sans_med(11.5))
-                .color(TEXT_SECONDARY),
+                .color(text_secondary())
+                .w_full()
+                .truncate(),
         )
         .child(
             row()
                 .w_full()
-                .h(34.0)
+                .min_w(0.0)
+                .h(32.0)
                 .px(10.0)
                 .center_y()
-                .radius(8.0)
-                .fill(BG_INPUT)
-                .border(1.0, BORDER_STRONG)
+                .radius(7.0)
+                .fill(bg_input())
+                .border(1.0, border_strong())
+                .clip_x()
                 .child(
-                    text_input(edit, sans(12.5).lh(20.0))
+                    text_input(edit, sans(12.0).lh(18.0))
                         .key(key)
                         .label(label)
                         .single_line()
                         .grow(1.0)
-                        .color(TEXT_PRIMARY)
-                        .placeholder(placeholder, TEXT_MUTED)
+                        .min_w(0.0)
+                        .color(text_primary())
+                        .placeholder(placeholder, text_muted())
                         .on_edit(accessor),
                 ),
         )

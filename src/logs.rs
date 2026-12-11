@@ -772,7 +772,7 @@ pub fn load_machine_reports(path: &Path) -> Result<Vec<MachineReport>> {
 pub fn load_machine_groups(path: &Path) -> Result<Vec<MachineGroup>> {
     if path.is_dir() {
         load_groups_from_dir(path)
-    } else if path.is_file() {
+    } else if path.exists() {
         load_groups_from_image(path)
     } else {
         Err(anyhow!("path does not exist: {}", path.display()))

@@ -1,108 +1,56 @@
-use crate::state::{AppState, YcruncherAction};
+use crate::state::{AppState, SelectedDrive, YcruncherAction};
 use crate::theme::{
-    card, labeled_input, mono, pill, primary_button, sans, sans_med, sans_semi, secondary_button,
-    section_title, ACCENT, ACCENT_SOLID, BG_APP, BG_INPUT, BG_SELECTED, BG_SURFACE_ALT,
-    BORDER_STRONG, BORDER_SUBTLE, DANGER, DANGER_BG, SUCCESS, SUCCESS_BG, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, WARN, WARN_BG,
+    accent, accent_solid, bg_app, bg_input, bg_selected, bg_surface_alt, border_strong,
+    border_subtle, danger, danger_bg, h_divider, labeled_input, mono, pill, primary_button, sans,
+    sans_med, sans_semi, section_title, success, success_bg, text_muted, text_primary,
+    text_secondary, v_divider, warn, warn_bg,
 };
 use burnstick::config::Profile;
 use rune::{col, row, text, El, ScrollSpec};
 
-pub fn view(s: &AppState) -> El {
+/// Reconfigure and Doctor view scoped exclusively to `drive`.
+pub fn view(s: &AppState, drive: &SelectedDrive) -> El {
     let left = col()
         .grow(1.0)
         .min_w(0.0)
-        .gap(16.0)
-        .child(target_card(s))
-        .child(update_options_card(s));
+        .clip_x()
+        .padding(24.0)
+        .gap(18.0)
+        .child(update_options_section(s, drive));
 
-    let right = col().grow(1.0).min_w(0.0).gap(16.0).child(doctor_card(s));
+    let right = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .clip_x()
+        .padding(24.0)
+        .gap(16.0)
+        .child(doctor_section(s, drive));
 
     col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        .min_w(0.0)
         .scroll(ScrollSpec::default())
         .child(
             row()
                 .w_full()
-                .padding(20.0)
-                .gap(16.0)
+                .min_w(0.0)
                 .child(left)
+                .child(v_divider())
                 .child(right),
         )
 }
 
-fn target_card(s: &AppState) -> El {
-    let mut quick_picks = row().w_full().gap(8.0).wrap();
-    for (idx, dev) in s.devices.iter().enumerate() {
-        let active = s.reconf_device_path.text.trim() == dev.path;
-        let path_clone = dev.path.clone();
-        quick_picks = quick_picks.child(
-            row()
-                .key(format!("reconf-pick-{idx}"))
-                .px(10.0)
-                .py(6.0)
-                .radius(7.0)
-                .fill(if active { BG_SELECTED } else { BG_SURFACE_ALT })
-                .border(1.0, if active { ACCENT } else { BORDER_SUBTLE })
-                .gap(6.0)
-                .center_y()
-                .on_press(move |s: &mut AppState| {
-                    s.reconf_device_path = rune::TextEdit::new(&path_clone);
-                })
-                .child(
-                    text(dev.path.clone())
-                        .font(sans_semi(12.0))
-                        .color(TEXT_PRIMARY),
-                )
-                .child(
-                    text(dev.human_size())
-                        .font(sans(11.0))
-                        .color(TEXT_SECONDARY),
-                ),
-        );
-    }
+fn update_options_section(s: &AppState, drive: &SelectedDrive) -> El {
+    let subtitle = format!(
+        "Update BURNBOOT, default profile, or y-cruncher on {} without touching Ventoy ISOs or BURNLOG history.",
+        drive.path
+    );
 
-    let mut c = card()
-        .w_full()
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .center_y()
-                .child(section_title(
-                    "Existing Burnstick Drive or Image",
-                    Some("Update BURNBOOT and config in place without touching Ventoy ISOs or BURNLOG history."),
-                ))
-                .child(secondary_button(
-                    "reconf-refresh",
-                    if s.devices_loading {
-                        "Scanning..."
-                    } else {
-                        "Refresh"
-                    },
-                    s.devices_loading,
-                    |s: &mut AppState| s.refresh_devices(),
-                )),
-        )
-        .child(labeled_input(
-            "reconf-device-input",
-            "Device path or raw .img file",
-            "/dev/disk4 or ./burnstick-x86_64.img",
-            &s.reconf_device_path,
-            |s: &mut AppState| &mut s.reconf_device_path,
-        ));
-
-    if !s.devices.is_empty() {
-        c = c.child(quick_picks);
-    }
-    c
-}
-
-fn update_options_card(s: &AppState) -> El {
     let profiles = row()
         .w_full()
+        .min_w(0.0)
         .gap(8.0)
         .child(choice_chip(
             "reconf-prof-quick",
@@ -125,10 +73,11 @@ fn update_options_card(s: &AppState) -> El {
 
     let yc_actions = row()
         .w_full()
+        .min_w(0.0)
         .gap(8.0)
         .child(choice_chip(
             "reconf-yc-keep",
-            "Keep y-cruncher",
+            "Keep",
             s.reconf_ycruncher_action == YcruncherAction::Keep,
             |s| s.reconf_ycruncher_action = YcruncherAction::Keep,
         ))
@@ -145,15 +94,15 @@ fn update_options_card(s: &AppState) -> El {
             |s| s.reconf_ycruncher_action = YcruncherAction::Remove,
         ));
 
-    let mut c = card()
+    let mut c = col()
         .w_full()
-        .child(section_title(
-            "In-Place Reconfiguration",
-            Some("Replace BURNBOOT, change default burn-in profile, or manage y-cruncher VT3."),
-        ))
+        .min_w(0.0)
+        .clip_x()
+        .gap(16.0)
+        .child(section_title("In-Place Reconfiguration", Some(&subtitle)))
         .child(labeled_input(
             "reconf-image-input",
-            "Optional BURNBOOT replacement image path or URL (blank keeps current BURNBOOT)",
+            "Optional BURNBOOT replacement image path or URL (blank keeps current)",
             "/path/to/burnstick-x86_64.img.zst",
             &s.reconf_image_path,
             |s: &mut AppState| &mut s.reconf_image_path,
@@ -161,22 +110,28 @@ fn update_options_card(s: &AppState) -> El {
         .child(
             col()
                 .w_full()
+                .min_w(0.0)
                 .gap(6.0)
                 .child(
                     text("Default boot profile written to BURNLOG/burnstick.conf")
                         .font(sans_med(11.5))
-                        .color(TEXT_SECONDARY),
+                        .color(text_secondary())
+                        .w_full()
+                        .truncate(),
                 )
                 .child(profiles),
         )
         .child(
             col()
                 .w_full()
+                .min_w(0.0)
                 .gap(6.0)
                 .child(
                     text("y-cruncher VT3 payload")
                         .font(sans_med(11.5))
-                        .color(TEXT_SECONDARY),
+                        .color(text_secondary())
+                        .w_full()
+                        .truncate(),
                 )
                 .child(yc_actions),
         );
@@ -191,16 +146,20 @@ fn update_options_card(s: &AppState) -> El {
         ));
     }
 
-    c = c.child(
+    c = c.child(h_divider()).child(
         row()
             .w_full()
+            .min_w(0.0)
             .justify_between()
             .center_y()
-            .gap(10.0)
+            .gap(12.0)
             .child(
-                text("Ventoy ISOs and BURNLOG machine runs are never erased.")
+                text("Ventoy ISOs and BURNLOG machine runs are preserved.")
                     .font(sans(11.5))
-                    .color(TEXT_MUTED),
+                    .color(text_muted())
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
             )
             .child(primary_button(
                 "reconf-apply-btn",
@@ -216,18 +175,19 @@ fn update_options_card(s: &AppState) -> El {
 
     if let Some(msg) = &s.reconf_status {
         let (fg, bg) = if s.reconf_busy {
-            (WARN, WARN_BG)
+            (warn(), warn_bg())
         } else {
-            (SUCCESS, SUCCESS_BG)
+            (success(), success_bg())
         };
         c = c.child(
             row()
                 .w_full()
-                .px(10.0)
-                .py(8.0)
+                .min_w(0.0)
+                .px(12.0)
+                .py(9.0)
                 .radius(7.0)
                 .fill(bg)
-                .child(text(msg.clone()).font(sans(12.0)).color(fg)),
+                .child(text(msg.clone()).font(sans(12.0)).color(fg).w_full()),
         );
     }
 
@@ -235,14 +195,16 @@ fn update_options_card(s: &AppState) -> El {
         c = c.child(
             row()
                 .w_full()
-                .px(10.0)
-                .py(8.0)
+                .min_w(0.0)
+                .px(12.0)
+                .py(9.0)
                 .radius(7.0)
-                .fill(DANGER_BG)
+                .fill(danger_bg())
                 .child(
                     text(format!("Reconfigure failed: {err}"))
                         .font(sans(12.0))
-                        .color(DANGER),
+                        .color(danger())
+                        .w_full(),
                 ),
         );
     }
@@ -250,24 +212,28 @@ fn update_options_card(s: &AppState) -> El {
     c
 }
 
-fn doctor_card(s: &AppState) -> El {
+fn doctor_section(s: &AppState, drive: &SelectedDrive) -> El {
     let badge = if s.doctor_error.is_some() {
-        pill("FAIL", DANGER, DANGER_BG)
+        pill("FAIL", danger(), danger_bg())
     } else if s.doctor_report.is_some() {
-        pill("HEALTHY", SUCCESS, SUCCESS_BG)
+        pill("HEALTHY", success(), success_bg())
     } else {
-        pill("READY", ACCENT, BG_SELECTED)
+        pill("READY", accent(), bg_selected())
     };
 
-    let mut c = card().w_full().child(
+    let subtitle = format!(
+        "Verify GPT CRCs, BURNBOOT UEFI loaders, BURNLOG FAT32, and y-cruncher on {}.",
+        drive.path
+    );
+
+    let mut c = col().w_full().min_w(0.0).clip_x().gap(14.0).child(
         row()
             .w_full()
+            .min_w(0.0)
             .justify_between()
             .center_y()
-            .child(section_title(
-                "Burnstick Doctor Validation",
-                Some("Verify GPT CRCs, BURNBOOT UEFI loaders, BURNLOG FAT32, and y-cruncher."),
-            ))
+            .gap(12.0)
+            .child(section_title("Doctor Validation", Some(&subtitle)).grow(1.0))
             .child(row().gap(8.0).center_y().child(badge).child(primary_button(
                 "reconf-run-doctor",
                 if s.doctor_busy {
@@ -284,38 +250,47 @@ fn doctor_card(s: &AppState) -> El {
         c = c.child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .px(12.0)
-                .py(10.0)
-                .radius(8.0)
-                .fill(DANGER_BG)
-                .border(1.0, DANGER.alpha(0.4))
+                .py(9.0)
+                .radius(7.0)
+                .fill(danger_bg())
+                .border(1.0, danger().alpha(0.35))
                 .child(
                     text(format!("Doctor check failed: {err}"))
                         .font(sans(12.0))
-                        .color(DANGER),
+                        .color(danger())
+                        .w_full(),
                 ),
         );
     }
 
     let report_body = s.doctor_report.clone().unwrap_or_else(|| {
-        "Click Run Doctor to inspect GPT headers, BURNBOOT EFI files, BURNLOG/burnstick.conf, and /extras/y-cruncher without mounting."
-            .to_string()
+        format!(
+            "Click Run Doctor to inspect GPT headers, BURNBOOT EFI loaders, BURNLOG/burnstick.conf, and /extras/y-cruncher on {}.",
+            drive.path
+        )
     });
 
     c.child(
         col()
             .w_full()
+            .min_w(0.0)
+            .clip_x()
             .padding(14.0)
-            .radius(9.0)
-            .fill(BG_INPUT)
-            .border(1.0, BORDER_STRONG)
-            .child(text(report_body).font(mono(12.0).lh(18.0)).color(
-                if s.doctor_report.is_some() {
-                    TEXT_PRIMARY
-                } else {
-                    TEXT_SECONDARY
-                },
-            )),
+            .radius(8.0)
+            .fill(bg_input())
+            .border(1.0, border_strong())
+            .child(
+                text(report_body)
+                    .font(mono(12.0).lh(18.0))
+                    .color(if s.doctor_report.is_some() {
+                        text_primary()
+                    } else {
+                        text_secondary()
+                    })
+                    .w_full(),
+            ),
     )
 }
 
@@ -330,15 +305,23 @@ fn choice_chip(
         .role("button")
         .focusable(true)
         .grow(1.0)
-        .h(32.0)
-        .radius(7.0)
+        .min_w(0.0)
+        .clip_x()
+        .h(30.0)
+        .px(8.0)
+        .radius(6.0)
         .center()
-        .fill(if active { ACCENT_SOLID } else { BG_SURFACE_ALT })
-        .border(1.0, if active { ACCENT } else { BORDER_SUBTLE })
+        .fill(if active {
+            accent_solid()
+        } else {
+            bg_surface_alt()
+        })
+        .border(1.0, if active { accent() } else { border_subtle() })
         .on_press(on_press)
         .child(
             text(label)
-                .font(sans_semi(12.0))
-                .color(if active { BG_APP } else { TEXT_PRIMARY }),
+                .font(sans_semi(11.5))
+                .color(if active { bg_app() } else { text_primary() })
+                .truncate(),
         )
 }
