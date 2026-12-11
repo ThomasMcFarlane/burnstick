@@ -5,72 +5,76 @@
 <h1 align="center">burnstick</h1>
 
 <p align="center">
-  <strong>Autonomous bootable USB appliance for RAM and CPU hardware burn-in.</strong>
+  <strong>Autonomous bootable USB appliance and native desktop app for RAM and CPU hardware burn-in.</strong>
 </p>
 
 `burnstick` validates new builds, used hardware, and memory overclocks from a single UEFI USB drive.
-It combines a minimal Linux stress suite, bare-metal **MemTest86+**, and a persistent `BURNLOG` FAT32 partition.
+It combines a unified **Ventoy + Burnstick** 4-partition USB layout, a full-screen bootable Rust TUI, bare-metal **MemTest86+**, a minimal Linux stress suite, and a persistent `BURNLOG` FAT32 partition.
 Every stage writes live logs to the USB drive and flushes them with `sync`.
 Hard lockups and kernel panics still leave fault evidence behind.
 
-## Why burnstick exists
+## Native Rune desktop app
 
-Manual hardware burn-in requires separate USB sticks, manual reboots, and handwritten notes.
-`burnstick` runs the full stress and memory test cycle automatically from one USB drive.
-It groups every run by a deterministic 12-character SHA-256 hardware fingerprint.
-You can test several machines with the same USB stick and read every report later from any computer.
+Use the native `Burnstick` desktop app (built with Rust and [Rune](https://github.com/anomalyco/rune)) to flash USB drives, reconfigure existing sticks in place, and inspect multi-machine burn-in reports with temperature and EDAC charts.
 
-## How the autonomous boot loop works
+![Burnstick native desktop app showing the Flash USB tab with removable drives and 4-partition Ventoy + Burnstick layout preview](docs/screenshots/desktop-flash.png)
 
-1. Boot the target machine from the USB drive in UEFI mode.
-2. Select a profile (`Quick`, `Standard`, `Thorough`, or `Custom`) on the boot console.
-3. The Linux harness computes the machine fingerprint and saves `machine.json` on `BURNLOG`.
-4. Linux runs the stress suite (`stressapptest`, optional `y-cruncher` VT3, `stress-ng` RAM, all-core CPU, and per-core sweep).
-5. Linux records `dmesg -wT`, EDAC counters, and a 10-second `heartbeat.log` flushed to USB.
-6. Linux sets UEFI `BootNext` to `BootCurrent`, arms `next_boot=memtest`, and reboots into bare-metal **MemTest86+**.
-7. MemTest86+ completes the configured passes, writes a compact result struct to UEFI NVRAM (`BurnstickMemtestResult`), sets `BootNext`, and reboots back into Linux.
-8. Linux reads the NVRAM result into `memtest86plus.json`, clears the NVRAM variable, computes the combined `PASS`/`FAIL` verdict, and displays the report.
+![Burnstick native desktop app showing the Machines & Reports tab with hardware inventory, MemTest86+ results, temperature and EDAC chart, and stage logs](docs/screenshots/desktop-reports.png)
+
+### Download the desktop app or CLI
+
+Download signed releases from [GitHub Releases](https://github.com/ThomasMcFarlane/burnstick/releases):
+
+- **macOS (Apple Silicon):** `Burnstick-macos-aarch64.dmg` (Developer ID signed, notarised, and stapled; includes `Burnstick.app` and the `burnstick` CLI).
+- **macOS (Intel):** `Burnstick-macos-x86_64.dmg` (Developer ID signed, notarised, and stapled).
+- **Linux (`x86_64`):** `burnstick-gui-linux-x86_64` and `burnstick-linux-x86_64`.
+- **Windows (`x86_64`):** `burnstick-gui-windows-x86_64.exe` and `burnstick-windows-x86_64.exe`.
+
+For the standalone signed macOS CLI binary (Apple Silicon):
+
+```bash
+curl -fsSL -o burnstick https://github.com/ThomasMcFarlane/burnstick/releases/latest/download/burnstick-macos-aarch64
+chmod +x burnstick
+```
+
+For the Linux (`x86_64`) CLI binary:
+
+```bash
+curl -fsSL -o burnstick https://github.com/ThomasMcFarlane/burnstick/releases/latest/download/burnstick-linux-x86_64
+chmod +x burnstick
+```
+
+## Unified Ventoy + Burnstick USB layout
+
+Flashing a whole disk creates a unified 4-partition GPT drive by default:
+
+1. **`Ventoy` (exFAT):** Uses the remaining drive capacity for your Windows, Linux, and rescue ISOs.
+2. **`VTOYEFI` (32 MiB FAT16 EFI):** Runs the official Ventoy UEFI bootloader with a Burnstick launcher entry.
+3. **`BURNBOOT` (256 MiB FAT32 EFI):** Holds Burnstick GRUB, the Linux kernel, initramfs, and MemTest86+.
+4. **`BURNLOG` (256 MiB FAT32):** Stores per-machine hardware reports, heartbeat logs, `burnstick.conf`, and optional `/extras/y-cruncher`.
+
+You can pass `--no-ventoy` (or toggle **Install Ventoy ISO Partition** off in the desktop app) to write a dedicated 2-partition `BURNBOOT` + `BURNLOG` drive.
+When an existing GPT USB drive already has `520 MiB` or more of trailing free space, `burnstick flash` appends `BURNBOOT` and `BURNLOG` there and preserves your existing partitions.
+
+## Bootable Rust TUI and autonomous boot loop
+
+When you boot a target `x86_64` PC from the USB drive in UEFI mode, the full-screen `burnstick-tui` appliance guides the run:
+
+1. Choose a profile (`Quick`, `Standard`, `Thorough`, or `Custom`) or open the built-in **Power Menu** to reboot or power off safely.
+2. When MemTest86+ passes are greater than `0`, the appliance runs bare-metal **MemTest86+** first, pins UEFI `BootNext` to `BootCurrent`, and auto-resumes into Linux when MemTest86+ finishes.
+3. MemTest86+ writes a compact result struct to UEFI NVRAM (`BurnstickMemtestResult`), which Linux reads into `memtest86plus.json` and clears.
+4. Linux computes the deterministic 12-character SHA-256 machine fingerprint and saves `machine.json` on `BURNLOG`.
+5. Linux runs the stress suite (`stressapptest`, optional `y-cruncher` VT3, `stress-ng` RAM, all-core CPU, and per-core sweep) while recording `dmesg -wT`, EDAC counters, and a 10-second `heartbeat.log`.
+6. The TUI displays live progress, temperatures, the combined `PASS`/`FAIL` verdict, fault-isolation guidance, and the **Power Menu** on completion.
 
 Because both Linux and MemTest86+ pin UEFI `BootNext` to `BootCurrent`, reboots stay inside `burnstick`.
 Your existing Windows, Linux, or Ventoy bootloaders remain untouched.
 
 ![Plain-text Linux console output of the boot-time profile selector and Custom parameter prompt](docs/screenshots/boot-profile-picker.png)
 
-## Quick start
+## Quick start (CLI)
 
-### 1. Download the CLI binary
-
-Download the precompiled binary for your operating system from [GitHub Releases](https://github.com/ThomasMcFarlane/burnstick/releases).
-On macOS (Apple Silicon):
-
-```bash
-curl -fsSL -o burnstick https://github.com/ThomasMcFarlane/burnstick/releases/latest/download/burnstick-aarch64-apple-darwin
-chmod +x burnstick
-```
-
-On Linux (`x86_64`):
-
-```bash
-curl -fsSL -o burnstick https://github.com/ThomasMcFarlane/burnstick/releases/latest/download/burnstick-x86_64-unknown-linux-gnu
-chmod +x burnstick
-```
-
-### 2. Prepare a USB drive
-
-You can install `burnstick` onto an existing GPT USB drive without erasing your data, or onto a dedicated USB stick.
-
-- **Existing USB drive (macOS):** Leave at least `600 MB` of unallocated space at the end of the GPT disk.
-  - In **Disk Utility**, select the USB drive, click **Partition**, and shrink the existing partition by at least `600 MB`.
-  - Or shrink an existing APFS or JHFS+ partition from the terminal with `diskutil` (replace `disk4s2` and the target size with your values):
-
-```bash
-diskutil list external
-diskutil resizeVolume /dev/disk4s2 60G
-```
-
-- **Dedicated USB drive:** Plug in any USB stick of `1 GB` or larger.
-
-### 3. List drives and flash burnstick
+### 1. List drives and flash burnstick
 
 List removable USB drives on your computer:
 
@@ -78,38 +82,37 @@ List removable USB drives on your computer:
 ./burnstick list
 ```
 
-Flash `burnstick` onto the target device (replace `/dev/disk4` with your device path, such as `/dev/sdX` on Linux):
-
-```bash
-sudo ./burnstick flash --device /dev/disk4
-```
-
-`burnstick flash` detects trailing free GPT space automatically.
-When `600 MB` or more of trailing free space exists, it creates `BURNBOOT` and `BURNLOG` there and leaves existing partitions untouched.
-To erase a dedicated USB stick and write a full-disk image, add `--wipe`:
+Flash a unified Ventoy + Burnstick drive (replace `/dev/disk4` with your device path, such as `/dev/sdX` on Linux):
 
 ```bash
 sudo ./burnstick flash --device /dev/disk4 --wipe
 ```
 
+To install into trailing free GPT space on an existing USB drive without wiping existing partitions, omit `--wipe`:
+
+```bash
+sudo ./burnstick flash --device /dev/disk4
+```
+
 ![Terminal output of burnstick --version, burnstick --help, and burnstick flash --help](docs/screenshots/cli-overview.png)
 
-### 4. Boot and run
+### 2. Reconfigure an existing stick in place
 
-1. Plug the USB drive into the target `x86_64` PC.
-2. Open the UEFI boot menu and select `burnstick` (or the USB drive).
-3. Choose `Quick`, `Standard`, `Thorough`, or `Custom` on the boot console.
-4. Wait for the autonomous Linux and MemTest86+ cycle to finish.
+Update `BURNBOOT`, change the default boot profile, or inject/remove `y-cruncher` without touching your `Ventoy` ISOs or `BURNLOG` history:
 
-### 5. Read the report
+```bash
+sudo ./burnstick reconfigure --device /dev/disk4 --profile thorough --with-ycruncher
+```
 
-Plug the USB drive into any computer and run `burnstick logs` against the mounted `BURNLOG` volume:
+### 3. Read reports
+
+Plug the USB drive into any computer and open `BURNLOG` in the **Machines & Reports** tab of the desktop app, or run `burnstick logs`:
 
 ```bash
 ./burnstick logs --path /Volumes/BURNLOG
 ```
 
-On Linux, pass the mount point such as `/mnt/BURNLOG`.
+On Linux, pass the mount point such as `/mnt/BURNLOG`, or pass a raw `.img` path directly.
 Filter output to one machine by passing a hash prefix:
 
 ```bash
@@ -120,8 +123,8 @@ Filter output to one machine by passing a hash prefix:
 
 ## Profiles
 
-Select a profile on the boot console when the appliance starts.
-Choose `[4] Custom` on boot to edit individual stage durations and the MemTest86+ pass count.
+Select a profile in the boot TUI when the appliance starts.
+Choose `Custom` to edit individual stage durations and the MemTest86+ pass count.
 
 | Profile | MemTest86+ passes | `stressapptest` | `y-cruncher` VT3 | `stress-ng` RAM | CPU all-core | Per-core sweep |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -135,7 +138,7 @@ Set MemTest86+ passes to `0` in `Custom` mode to skip the bare-metal MemTest86+ 
 ## Optional y-cruncher VT3 injection
 
 The public repository and release image contain only open-source software.
-You can download `y-cruncher` locally and inject the Linux `x86_64` binary into `/extras/y-cruncher` on `BURNLOG` during `flash`:
+You can download `y-cruncher` locally and inject the Linux `x86_64` binary into `/extras/y-cruncher` on `BURNLOG` during `flash` or `reconfigure`:
 
 ```bash
 sudo ./burnstick flash --device /dev/disk4 --with-ycruncher
@@ -160,11 +163,11 @@ Each tested machine receives `machines/<hash>/machine.json` and per-run director
 - `memtest86plus.json`: MemTest86+ pass count, error count, elapsed time, and failing address range.
 - `summary.json` and `REPORT.txt`: Machine-readable and human-readable combined `PASS`/`FAIL` summaries.
 
-`burnstick logs` also reads legacy v0.1.x flat `BURNLOG/runs/` directories.
+`burnstick logs` and the desktop app also read legacy v0.1.x flat `BURNLOG/runs/` directories.
 
 ### Fault-isolation domains
 
-`burnstick logs` classifies failures into four actionable domains:
+`burnstick` classifies failures into four actionable domains:
 
 - **RAM DIMM / Memory Stick:** MemTest86+, `stressapptest`, `stress-ng-mem`, or EDAC uncorrectable errors failed while CPU stages passed. Test one DIMM at a time in the primary slot.
 - **Single CPU Core:** The per-core sweep failed on specific logical cores while memory passed. Check CPU cooling, core voltage, or replace the processor.
@@ -186,6 +189,19 @@ Build and test the Rust CLI:
 ```bash
 cargo build --release
 cargo test
+```
+
+Build and test the native Rune desktop app:
+
+```bash
+cargo build --release --manifest-path desktop-gui/Cargo.toml
+cargo test --manifest-path desktop-gui/Cargo.toml
+```
+
+Render headless desktop screenshots:
+
+```bash
+cargo run --manifest-path desktop-gui/Cargo.toml -- --render-screenshots docs/screenshots
 ```
 
 Build the bootable `x86_64` USB image on Ubuntu:
