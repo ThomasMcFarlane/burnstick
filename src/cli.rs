@@ -115,6 +115,13 @@ pub enum Commands {
         #[arg(long)]
         serial: Option<String>,
     },
+
+    /// Check for or install the latest Burnstick CLI release from GitHub.
+    Update {
+        /// Check for updates without downloading or installing.
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 #[cfg(test)]
@@ -233,6 +240,22 @@ mod tests {
                 assert_eq!(machine.as_deref(), Some("deadbeef"));
                 assert_eq!(serial.as_deref(), Some("DIMM-SN"));
             }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_update_subcommand_flags() {
+        let cli = Cli::try_parse_from(["burnstick", "update"]).expect("parse update");
+        match cli.command {
+            Commands::Update { check } => assert!(!check),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli_check =
+            Cli::try_parse_from(["burnstick", "update", "--check"]).expect("parse update --check");
+        match cli_check.command {
+            Commands::Update { check } => assert!(check),
             other => panic!("unexpected command: {other:?}"),
         }
     }

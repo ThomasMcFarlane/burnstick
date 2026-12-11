@@ -5,4 +5,5 @@ pub mod doctor;
 pub mod flash;
 pub mod gpt_fat;
 pub mod logs;
+pub mod updater;
 pub mod ventoy;

@@ -2,7 +2,8 @@ use anyhow::Result;
 use burnstick::cli::{Cli, Commands};
 use burnstick::config::{BurnstickConfig, Profile};
 use burnstick::flash::{FlashOptions, ReconfigureOptions};
-use burnstick::{devices, doctor, flash, logs};
+use burnstick::updater::TargetKind;
+use burnstick::{devices, doctor, flash, logs, updater};
 use clap::Parser;
 
 fn main() -> Result<()> {
@@ -91,6 +92,43 @@ fn main() -> Result<()> {
             if !passed {
                 std::process::exit(1);
             }
+            Ok(())
+        }
+        Commands::Update { check } => {
+            let info = updater::check_for_updates(TargetKind::Cli)?;
+            println!("Current version: {}", info.current_version);
+            println!(
+                "Latest release:  {} ({})",
+                info.latest_version, info.tag_name
+            );
+            if !info.release_url.is_empty() {
+                println!("Release URL:     {}", info.release_url);
+            }
+
+            if !info.update_available {
+                println!("Burnstick is already up to date.");
+                return Ok(());
+            }
+
+            if check {
+                println!(
+                    "Update available: {} -> {} ({}).",
+                    info.current_version, info.latest_version, info.asset_name
+                );
+                if !info.release_notes.trim().is_empty() {
+                    println!("\nRelease notes:\n{}", info.release_notes.trim());
+                }
+                return Ok(());
+            }
+
+            let staging_dir = tempfile::tempdir()?;
+            println!("Downloading {}...", info.asset_name);
+            let downloaded = updater::download_and_verify_update(&info, staging_dir.path())?;
+            if info.checksums_url.is_some() {
+                println!("SHA-256 checksum verified.");
+            }
+            let status = updater::apply_update(&info, &downloaded, TargetKind::Cli)?;
+            println!("{status}");
             Ok(())
         }
     }
