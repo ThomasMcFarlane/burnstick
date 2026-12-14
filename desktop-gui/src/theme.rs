@@ -163,7 +163,9 @@ pub fn section_title(title: impl Into<String>, subtitle: Option<&str>) -> El {
             text(sub.to_string())
                 .font(sans(12.0))
                 .color(text_secondary())
-                .w_full(),
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
         );
     }
     header
@@ -265,7 +267,9 @@ pub fn toggle_row<S: 'static>(
                     text(description.to_string())
                         .font(sans(11.5))
                         .color(text_secondary())
-                        .w_full(),
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap(),
                 ),
         )
         .child(switch)
@@ -408,7 +412,8 @@ pub fn wrapped_banner(
                 .font(sans(12.0).lh(17.0))
                 .color(fg)
                 .w_full()
-                .min_w(0.0),
+                .min_w(0.0)
+                .wrap(),
         );
     if let Some(k) = key {
         box_el = box_el.key(k);

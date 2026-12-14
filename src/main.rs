@@ -8,7 +8,18 @@ use clap::Parser;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let errors_to_stdout = cli.errors_to_stdout;
+    if let Err(err) = run(cli) {
+        if errors_to_stdout {
+            println!("Error: {err:?}");
+            std::process::exit(1);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
 
+fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::List => {
             let devs = devices::list_removable_devices()?;

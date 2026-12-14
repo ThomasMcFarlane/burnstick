@@ -2,8 +2,8 @@ use crate::state::{AppState, SelectedDrive, YcruncherAction};
 use crate::theme::{
     accent, accent_solid, bg_app, bg_input, bg_selected, bg_surface_alt, border_strong,
     border_subtle, danger, danger_bg, h_divider, labeled_input, mono, pill, primary_button, sans,
-    sans_med, sans_semi, section_title, success, success_bg, text_muted, text_primary,
-    text_secondary, v_divider, warn, warn_bg, wrapped_banner,
+    sans_med, sans_semi, secondary_button, section_title, success, success_bg, text_muted,
+    text_primary, text_secondary, v_divider, warn, warn_bg, wrapped_banner,
 };
 use burnstick::config::Profile;
 use rune::{col, row, text, El, ScrollSpec};
@@ -181,6 +181,14 @@ fn update_options_section(s: &AppState, drive: &SelectedDrive) -> El {
             danger_bg(),
             0.35,
         ));
+        if err.contains("Full Disk Access") {
+            c = c.child(row().w_full().justify_end().child(secondary_button(
+                "reconf-open-privacy-btn",
+                "Open Full Disk Access Settings",
+                false,
+                |s: &mut AppState| s.open_macos_privacy_settings(),
+            )));
+        }
     } else if let Some(msg) = &s.reconf_status {
         let (fg, bg) = if s.reconf_busy {
             (warn(), warn_bg())
@@ -241,6 +249,14 @@ fn doctor_section(s: &AppState, drive: &SelectedDrive) -> El {
             danger_bg(),
             0.35,
         ));
+        if err.contains("Full Disk Access") {
+            c = c.child(row().w_full().justify_end().child(secondary_button(
+                "doctor-open-privacy-btn",
+                "Open Full Disk Access Settings",
+                false,
+                |s: &mut AppState| s.open_macos_privacy_settings(),
+            )));
+        }
     }
 
     let report_body = s.doctor_report.clone().unwrap_or_else(|| {
@@ -267,7 +283,9 @@ fn doctor_section(s: &AppState, drive: &SelectedDrive) -> El {
                     } else {
                         text_secondary()
                     })
-                    .w_full(),
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap(),
             ),
     )
 }

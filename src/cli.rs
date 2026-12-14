@@ -8,6 +8,10 @@ use std::path::PathBuf;
     about = "Flash, inspect, and read logs from the burnstick USB hardware burn-in appliance"
 )]
 pub struct Cli {
+    /// Mirror fatal errors to stdout so macOS Security.framework pipe capture receives them.
+    #[arg(long, global = true, hide = true)]
+    pub errors_to_stdout: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }

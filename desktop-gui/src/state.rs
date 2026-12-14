@@ -498,6 +498,12 @@ impl AppState {
             YcruncherAction::Inject => (yc_local.is_none(), yc_local, false),
             YcruncherAction::Remove => (false, None, true),
         };
+        let profile_name = match self.reconf_profile {
+            Profile::Quick => "quick",
+            Profile::Standard => "standard",
+            Profile::Thorough => "thorough",
+            Profile::Smoke => "smoke",
+        };
         let cfg = BurnstickConfig::for_profile(self.reconf_profile);
 
         let opts = ReconfigureOptions {
@@ -517,31 +523,7 @@ impl AppState {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         thread::spawn(move || {
-            let res = reconfigure_stick(PathBuf::from(&dev).as_path(), opts)
-                .map(|rep| {
-                    let mut parts = Vec::new();
-                    if rep.updated_burnboot {
-                        parts.push("BURNBOOT");
-                    }
-                    if rep.updated_ventoy_launcher {
-                        parts.push("Ventoy launcher");
-                    }
-                    if rep.updated_config {
-                        parts.push("burnstick.conf");
-                    }
-                    if rep.updated_ycruncher {
-                        parts.push("y-cruncher injected");
-                    }
-                    if rep.removed_ycruncher {
-                        parts.push("y-cruncher removed");
-                    }
-                    format!(
-                        "Updated {} ({}). Ventoy ISOs and BURNLOG history preserved.",
-                        dev,
-                        parts.join(", ")
-                    )
-                })
-                .map_err(|e| format!("{e:#}"));
+            let res = run_reconfigure_with_platform_auth(&dev, profile_name, opts);
             let _ = tx.send(WorkerEvent::ReconfigureFinished(res));
             if let Some(w) = waker {
                 w();
@@ -563,8 +545,7 @@ impl AppState {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         thread::spawn(move || {
-            let res =
-                inspect_doctor_report(PathBuf::from(&dev).as_path()).map_err(|e| format!("{e:#}"));
+            let res = run_doctor_with_platform_auth(&dev);
             let _ = tx.send(WorkerEvent::DoctorFinished(res));
             if let Some(w) = waker {
                 w();
@@ -1424,14 +1405,76 @@ fn bundled_cli_path() -> Option<PathBuf> {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn shell_quote(arg: &str) -> String {
-    format!("'{}'", arg.replace('\'', "'\\''"))
+fn run_reconfigure_with_platform_auth(
+    dev_path: &str,
+    profile_name: &str,
+    opts: ReconfigureOptions,
+) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if dev_path.starts_with("/dev/disk") || dev_path.starts_with("/dev/rdisk") {
+            if let Some(cli_bin) = bundled_cli_path() {
+                return run_macos_privileged_reconfigure(&cli_bin, dev_path, profile_name, &opts);
+            }
+        }
+    }
+    let _ = profile_name;
+
+    reconfigure_stick(PathBuf::from(dev_path).as_path(), opts)
+        .map(|rep| {
+            let mut parts = Vec::new();
+            if rep.updated_burnboot {
+                parts.push("BURNBOOT");
+            }
+            if rep.updated_ventoy_launcher {
+                parts.push("Ventoy launcher");
+            }
+            if rep.updated_config {
+                parts.push("burnstick.conf");
+            }
+            if rep.updated_ycruncher {
+                parts.push("y-cruncher injected");
+            }
+            if rep.removed_ycruncher {
+                parts.push("y-cruncher removed");
+            }
+            format!(
+                "Updated {} ({}). Ventoy ISOs and BURNLOG history preserved.",
+                dev_path,
+                parts.join(", ")
+            )
+        })
+        .map_err(|e| format!("{e:#}"))
+}
+
+fn run_doctor_with_platform_auth(dev_path: &str) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if dev_path.starts_with("/dev/disk") || dev_path.starts_with("/dev/rdisk") {
+            if let Some(cli_bin) = bundled_cli_path() {
+                let args = vec![
+                    "--errors-to-stdout".to_string(),
+                    "doctor".to_string(),
+                    dev_path.to_string(),
+                ];
+                return burnstick::macos_auth::execute_privileged(&cli_bin, &args)
+                    .map_err(|err| format_macos_auth_error(dev_path, &format!("{err:#}")));
+            }
+        }
+    }
+
+    inspect_doctor_report(PathBuf::from(dev_path).as_path()).map_err(|e| format!("{e:#}"))
 }
 
 #[cfg(target_os = "macos")]
-fn applescript_escape(script: &str) -> String {
-    script.replace('\\', "\\\\").replace('"', "\\\"")
+fn format_macos_auth_error(dev_path: &str, detail: &str) -> String {
+    if detail.contains("Operation not permitted") || detail.contains("os error 1") {
+        format!(
+            "macOS blocked raw disk access on {dev_path} (TCC). Enable Burnstick in System Settings > Privacy & Security > Full Disk Access, relaunch Burnstick, and retry.\n\nOriginal error: {detail}"
+        )
+    } else {
+        detail.to_string()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1440,74 +1483,82 @@ fn run_macos_privileged_flash(
     opts: &FlashOptions,
     dev_path: &str,
 ) -> Result<String, String> {
-    let mut cmd_parts = vec![
-        shell_quote(&cli_bin.to_string_lossy()),
+    let mut args = vec![
+        "--errors-to-stdout".to_string(),
         "flash".to_string(),
         "--device".to_string(),
-        shell_quote(dev_path),
+        dev_path.to_string(),
         "--yes".to_string(),
     ];
     if let Some(img) = &opts.image {
-        cmd_parts.push("--image".to_string());
-        cmd_parts.push(shell_quote(img));
+        args.push("--image".to_string());
+        args.push(img.clone());
     }
     if opts.with_ycruncher {
-        cmd_parts.push("--with-ycruncher".to_string());
+        args.push("--with-ycruncher".to_string());
     }
     if let Some(yc) = &opts.ycruncher_path {
-        cmd_parts.push("--ycruncher-path".to_string());
-        cmd_parts.push(shell_quote(&yc.to_string_lossy()));
+        args.push("--ycruncher-path".to_string());
+        args.push(yc.to_string_lossy().to_string());
     }
     if opts.wipe {
-        cmd_parts.push("--wipe".to_string());
+        args.push("--wipe".to_string());
     }
     if opts.allow_non_removable {
-        cmd_parts.push("--allow-non-removable".to_string());
+        args.push("--allow-non-removable".to_string());
     }
     if opts.no_ventoy {
-        cmd_parts.push("--no-ventoy".to_string());
+        args.push("--no-ventoy".to_string());
     }
     if let Some(vp) = &opts.ventoy_path {
-        cmd_parts.push("--ventoy-path".to_string());
-        cmd_parts.push(shell_quote(&vp.to_string_lossy()));
+        args.push("--ventoy-path".to_string());
+        args.push(vp.to_string_lossy().to_string());
     }
 
-    let disk_arg = dev_path.replace("/dev/rdisk", "/dev/disk");
-    let shell_cmd = format!(
-        "diskutil unmountDisk force {} >/dev/null 2>&1 || true; {}",
-        shell_quote(&disk_arg),
-        cmd_parts.join(" ")
-    );
-    let osa = format!(
-        "do shell script \"{}\" with administrator privileges",
-        applescript_escape(&shell_cmd)
-    );
-
-    let output = std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(osa)
-        .output()
-        .map_err(|e| format!("launch macOS administrator prompt: {e}"))?;
-
-    if output.status.success() {
-        Ok(format!(
+    match burnstick::macos_auth::execute_privileged(cli_bin, &args) {
+        Ok(_) => Ok(format!(
             "Flash completed and GPT header verified on {dev_path}."
-        ))
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("osascript exited with status {}", output.status)
-        };
-        if detail.contains("Operation not permitted") || detail.contains("os error 1") {
-            return Err(format!(
-                "macOS blocked raw disk access on {dev_path} (TCC). Enable Burnstick in System Settings > Privacy & Security > Full Disk Access, relaunch Burnstick, and retry.\n\nOriginal error: {detail}"
-            ));
-        }
-        Err(detail)
+        )),
+        Err(err) => Err(format_macos_auth_error(dev_path, &format!("{err:#}"))),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_privileged_reconfigure(
+    cli_bin: &Path,
+    dev_path: &str,
+    profile_name: &str,
+    opts: &ReconfigureOptions,
+) -> Result<String, String> {
+    let mut args = vec![
+        "--errors-to-stdout".to_string(),
+        "reconfigure".to_string(),
+        "--device".to_string(),
+        dev_path.to_string(),
+        "--profile".to_string(),
+        profile_name.to_string(),
+        "--allow-non-removable".to_string(),
+        "--yes".to_string(),
+    ];
+    if let Some(img) = &opts.image {
+        args.push("--image".to_string());
+        args.push(img.clone());
+    }
+    if opts.with_ycruncher {
+        args.push("--with-ycruncher".to_string());
+    }
+    if let Some(yc) = &opts.ycruncher_path {
+        args.push("--ycruncher-path".to_string());
+        args.push(yc.to_string_lossy().to_string());
+    }
+    if opts.remove_ycruncher {
+        args.push("--remove-ycruncher".to_string());
+    }
+
+    match burnstick::macos_auth::execute_privileged(cli_bin, &args) {
+        Ok(_) => Ok(format!(
+            "Updated {dev_path}. Ventoy ISOs and BURNLOG history preserved."
+        )),
+        Err(err) => Err(format_macos_auth_error(dev_path, &format!("{err:#}"))),
     }
 }

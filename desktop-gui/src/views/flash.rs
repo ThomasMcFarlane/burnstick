@@ -394,7 +394,9 @@ fn flash_action_section(s: &AppState, drive: &SelectedDrive) -> El {
             text("Flashing runs in the background and verifies the GPT header after sync.")
                 .font(sans(11.5))
                 .color(text_muted())
-                .w_full(),
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
         );
     }
 
