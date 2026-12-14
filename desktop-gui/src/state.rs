@@ -612,6 +612,15 @@ impl AppState {
         });
     }
 
+    pub fn open_macos_privacy_settings(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                .spawn();
+        }
+    }
+
     pub fn start_install_update(&mut self) {
         if self.update_checking || self.update_installing {
             return;
@@ -642,6 +651,16 @@ impl AppState {
                     let apply_res = apply_update(&info, &downloaded, TargetKind::Gui)
                         .map_err(|e| format!("{e:#}"));
                     let _ = std::fs::remove_dir_all(&stage_dir);
+                    #[cfg(target_os = "macos")]
+                    if let Ok(ref msg) = apply_res {
+                        if msg.contains("/Applications/Burnstick.app") {
+                            let _ = std::process::Command::new("sh")
+                                .arg("-c")
+                                .arg("sleep 1 && open -n /Applications/Burnstick.app")
+                                .spawn();
+                            std::process::exit(0);
+                        }
+                    }
                     apply_res
                 }
                 Err(e) => {
@@ -1455,7 +1474,7 @@ fn run_macos_privileged_flash(
 
     let disk_arg = dev_path.replace("/dev/rdisk", "/dev/disk");
     let shell_cmd = format!(
-        "diskutil unmountDisk {} >/dev/null 2>&1 || true; {}",
+        "diskutil unmountDisk force {} >/dev/null 2>&1 || true; {}",
         shell_quote(&disk_arg),
         cmd_parts.join(" ")
     );
@@ -1484,6 +1503,11 @@ fn run_macos_privileged_flash(
         } else {
             format!("osascript exited with status {}", output.status)
         };
+        if detail.contains("Operation not permitted") || detail.contains("os error 1") {
+            return Err(format!(
+                "macOS blocked raw disk access on {dev_path} (TCC). Enable Burnstick in System Settings > Privacy & Security > Full Disk Access, relaunch Burnstick, and retry.\n\nOriginal error: {detail}"
+            ));
+        }
         Err(detail)
     }
 }

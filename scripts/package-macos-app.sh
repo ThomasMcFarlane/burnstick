@@ -68,6 +68,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<PLIST
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>Burnstick needs access to removable USB drives to flash bootable images, reconfigure partitions, and read BURNLOG reports.</string>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
 </dict>
