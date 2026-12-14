@@ -2,8 +2,8 @@ use crate::state::{AppState, SelectedDrive};
 use crate::theme::{
     accent, bg_selected, bg_surface_alt, danger, danger_bg, h_divider, kv_item, labeled_input,
     mono, part_burnboot, part_burnlog, part_ventoy, part_vtoyefi, pill, primary_button, sans,
-    sans_semi, section_title, success, success_bg, text_muted, text_primary, text_secondary,
-    toggle_row, v_divider, warn, warn_bg, wrapped_banner,
+    sans_semi, secondary_button, section_title, success, success_bg, text_muted, text_primary,
+    text_secondary, toggle_row, v_divider, warn, warn_bg, wrapped_banner,
 };
 use rune::{col, el, row, text, Color, El, ScrollSpec};
 
@@ -366,6 +366,14 @@ fn flash_action_section(s: &AppState, drive: &SelectedDrive) -> El {
             danger_bg(),
             0.35,
         ));
+        if err.contains("Full Disk Access") {
+            c = c.child(row().w_full().justify_end().child(secondary_button(
+                "flash-open-privacy-btn",
+                "Open Full Disk Access Settings",
+                false,
+                |s: &mut AppState| s.open_macos_privacy_settings(),
+            )));
+        }
     } else if let Some(status) = &s.flash_status {
         let (fg, bg) = if s.flash_busy {
             (warn(), warn_bg())
