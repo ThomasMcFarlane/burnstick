@@ -5,5 +5,7 @@ pub mod doctor;
 pub mod flash;
 pub mod gpt_fat;
 pub mod logs;
+#[cfg(target_os = "macos")]
+pub mod macos_auth;
 pub mod updater;
 pub mod ventoy;

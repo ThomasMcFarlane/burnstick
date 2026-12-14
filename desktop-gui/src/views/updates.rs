@@ -190,9 +190,11 @@ pub fn view(s: &AppState) -> El {
             .child(section_title("Release Notes", None))
             .child(
                 text(notes_body)
-                    .font(sans(12.5))
+                    .font(sans(12.5).lh(18.0))
                     .color(text_secondary())
-                    .w_full(),
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap(),
             );
 
         let install_disabled = !info.update_available || busy;

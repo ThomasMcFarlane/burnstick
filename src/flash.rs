@@ -331,7 +331,25 @@ fn guard_device_and_confirm(
             bail!("aborted by user");
         }
     }
+    unmount_macos_disk_if_needed(device);
     Ok(())
+}
+
+fn unmount_macos_disk_if_needed(device: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let raw = device.to_string_lossy();
+        if raw.starts_with("/dev/disk") || raw.starts_with("/dev/rdisk") {
+            let disk_arg = raw.replace("/dev/rdisk", "/dev/disk");
+            let _ = std::process::Command::new("diskutil")
+                .args(["unmountDisk", "force", &disk_arg])
+                .status();
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = device;
+    }
 }
 
 fn stage_and_patch_image(opts: &FlashOptions) -> Result<NamedTempFile> {
