@@ -19,8 +19,9 @@ use tempfile::NamedTempFile;
 
 pub const DEFAULT_RELEASE_REPO: &str = "https://github.com/ThomasMcFarlane/burnstick";
 pub const DEFAULT_IMAGE_ASSET: &str = "burnstick-x86_64.img.zst";
+const YCRUNCHER_INDEX_URL: &str = "https://www.numberworld.org/y-cruncher/";
 const DEFAULT_YCRUNCHER_URL: &str =
-    "https://www.numberworld.org/y-cruncher/y-cruncher%20v0.8.5.9543-static.tar.xz";
+    "https://cdn.numberworld.org/y-cruncher-downloads/y-cruncher%20v0.8.7.9547-static.tar.xz";
 
 pub struct FlashOptions {
     pub device: PathBuf,
@@ -268,7 +269,9 @@ pub fn reconfigure_stick(device: &Path, opts: ReconfigureOptions) -> Result<Reco
     let ycruncher_bytes = if let Some(local_path) = &opts.ycruncher_path {
         Some(load_ycruncher_from_path(local_path)?)
     } else if opts.with_ycruncher {
-        Some(download_and_extract_ycruncher(DEFAULT_YCRUNCHER_URL)?)
+        Some(download_and_extract_ycruncher(
+            &resolve_latest_ycruncher_url(),
+        )?)
     } else {
         None
     };
@@ -348,7 +351,9 @@ fn stage_and_patch_image(opts: &FlashOptions) -> Result<NamedTempFile> {
     let ycruncher_bytes = if let Some(local_path) = &opts.ycruncher_path {
         Some(load_ycruncher_from_path(local_path)?)
     } else if opts.with_ycruncher {
-        Some(download_and_extract_ycruncher(DEFAULT_YCRUNCHER_URL)?)
+        Some(download_and_extract_ycruncher(
+            &resolve_latest_ycruncher_url(),
+        )?)
     } else {
         None
     };
@@ -484,6 +489,33 @@ fn decompress_zst(src: &mut File, dest: &mut File) -> Result<()> {
     io::copy(&mut decoder, dest).context("decompress zstd image")?;
     dest.flush()?;
     Ok(())
+}
+
+/// Extract the latest Linux static `.tar.xz` download URL from the y-cruncher homepage HTML.
+pub fn parse_latest_ycruncher_url(html: &str) -> Option<String> {
+    let mut search_start = 0;
+    while let Some(rel) = html[search_start..].find("https://") {
+        let abs = search_start + rel;
+        let rest = &html[abs..];
+        let end = rest
+            .find(['"', '\'', '<', '>', '\n', '\r'])
+            .unwrap_or(rest.len());
+        let candidate = &rest[..end];
+        if candidate.contains("y-cruncher") && candidate.ends_with("-static.tar.xz") {
+            return Some(candidate.replace(' ', "%20"));
+        }
+        search_start = abs + 8;
+    }
+    None
+}
+
+fn resolve_latest_ycruncher_url() -> String {
+    if let Ok(html) = download_to_string(YCRUNCHER_INDEX_URL) {
+        if let Some(url) = parse_latest_ycruncher_url(&html) {
+            return url;
+        }
+    }
+    DEFAULT_YCRUNCHER_URL.to_string()
 }
 
 fn download_and_extract_ycruncher(url: &str) -> Result<Vec<u8>> {
@@ -835,5 +867,19 @@ mod tests {
             Some(new_cfg.to_conf_string().as_str())
         );
         assert!(yc_after2.is_none());
+    }
+
+    #[test]
+    fn parses_latest_ycruncher_url_from_homepage_html() {
+        let html = r#"
+            <a href="https://cdn.numberworld.org/y-cruncher-downloads/y-cruncher%20v0.8.7.9547-static.tar.xz">
+              y-cruncher v0.8.7.9547-static.tar.xz
+            </a>
+        "#;
+        assert_eq!(
+            parse_latest_ycruncher_url(html).as_deref(),
+            Some("https://cdn.numberworld.org/y-cruncher-downloads/y-cruncher%20v0.8.7.9547-static.tar.xz")
+        );
+        assert_eq!(parse_latest_ycruncher_url("<html>no links</html>"), None);
     }
 }

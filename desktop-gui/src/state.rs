@@ -250,6 +250,7 @@ impl AppState {
                             self.flash_error = None;
                         }
                         Err(e) => {
+                            self.flash_status = None;
                             self.flash_error = Some(e);
                         }
                     }
@@ -262,6 +263,7 @@ impl AppState {
                             self.reconf_error = None;
                         }
                         Err(e) => {
+                            self.reconf_status = None;
                             self.reconf_error = Some(e);
                         }
                     }
@@ -317,6 +319,7 @@ impl AppState {
                             self.update_info = Some(info);
                         }
                         Err(e) => {
+                            self.update_status = None;
                             self.update_error = Some(e);
                         }
                     }
@@ -335,6 +338,7 @@ impl AppState {
                             self.update_status = Some(msg);
                         }
                         Err(e) => {
+                            self.update_status = None;
                             self.update_error = Some(e);
                         }
                     }
@@ -469,9 +473,7 @@ impl AppState {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         thread::spawn(move || {
-            let res = run_flash(opts)
-                .map(|()| format!("Flash completed and GPT header verified on {dev_path}."))
-                .map_err(|e| format!("{e:#}"));
+            let res = run_flash_with_platform_auth(opts, &dev_path);
             let _ = tx.send(WorkerEvent::FlashFinished(res));
             if let Some(w) = waker {
                 w();
@@ -1375,4 +1377,113 @@ pub fn demo_machine_reports() -> Vec<MachineReport> {
     };
 
     vec![machine_a, machine_b]
+}
+
+fn run_flash_with_platform_auth(opts: FlashOptions, dev_path: &str) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if dev_path.starts_with("/dev/disk") || dev_path.starts_with("/dev/rdisk") {
+            if let Some(cli_bin) = bundled_cli_path() {
+                return run_macos_privileged_flash(&cli_bin, &opts, dev_path);
+            }
+        }
+    }
+
+    run_flash(opts)
+        .map(|()| format!("Flash completed and GPT header verified on {dev_path}."))
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[cfg(target_os = "macos")]
+fn bundled_cli_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let candidate = exe.parent()?.join("burnstick");
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn shell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+#[cfg(target_os = "macos")]
+fn applescript_escape(script: &str) -> String {
+    script.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_privileged_flash(
+    cli_bin: &Path,
+    opts: &FlashOptions,
+    dev_path: &str,
+) -> Result<String, String> {
+    let mut cmd_parts = vec![
+        shell_quote(&cli_bin.to_string_lossy()),
+        "flash".to_string(),
+        "--device".to_string(),
+        shell_quote(dev_path),
+        "--yes".to_string(),
+    ];
+    if let Some(img) = &opts.image {
+        cmd_parts.push("--image".to_string());
+        cmd_parts.push(shell_quote(img));
+    }
+    if opts.with_ycruncher {
+        cmd_parts.push("--with-ycruncher".to_string());
+    }
+    if let Some(yc) = &opts.ycruncher_path {
+        cmd_parts.push("--ycruncher-path".to_string());
+        cmd_parts.push(shell_quote(&yc.to_string_lossy()));
+    }
+    if opts.wipe {
+        cmd_parts.push("--wipe".to_string());
+    }
+    if opts.allow_non_removable {
+        cmd_parts.push("--allow-non-removable".to_string());
+    }
+    if opts.no_ventoy {
+        cmd_parts.push("--no-ventoy".to_string());
+    }
+    if let Some(vp) = &opts.ventoy_path {
+        cmd_parts.push("--ventoy-path".to_string());
+        cmd_parts.push(shell_quote(&vp.to_string_lossy()));
+    }
+
+    let disk_arg = dev_path.replace("/dev/rdisk", "/dev/disk");
+    let shell_cmd = format!(
+        "diskutil unmountDisk {} >/dev/null 2>&1 || true; {}",
+        shell_quote(&disk_arg),
+        cmd_parts.join(" ")
+    );
+    let osa = format!(
+        "do shell script \"{}\" with administrator privileges",
+        applescript_escape(&shell_cmd)
+    );
+
+    let output = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(osa)
+        .output()
+        .map_err(|e| format!("launch macOS administrator prompt: {e}"))?;
+
+    if output.status.success() {
+        Ok(format!(
+            "Flash completed and GPT header verified on {dev_path}."
+        ))
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("osascript exited with status {}", output.status)
+        };
+        Err(detail)
+    }
 }

@@ -373,3 +373,45 @@ pub fn labeled_input<S: 'static>(
                 ),
         )
 }
+
+/// Insert zero-width break opportunities inside long URLs and file paths so
+/// wrapped status/error banners never clip horizontally.
+pub fn insert_wrap_opportunities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 32);
+    for ch in input.chars() {
+        out.push(ch);
+        if matches!(ch, '/' | '?' | '&' | '=' | ':') {
+            out.push('\u{200B}');
+        }
+    }
+    out
+}
+
+/// Multi-line wrapped status or error banner.
+pub fn wrapped_banner(
+    key: Option<&'static str>,
+    message: String,
+    fg: Color,
+    bg: Color,
+    border_alpha: f32,
+) -> El {
+    let mut box_el = col()
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(9.0)
+        .radius(7.0)
+        .fill(bg)
+        .border(1.0, fg.alpha(border_alpha))
+        .child(
+            text(insert_wrap_opportunities(&message))
+                .font(sans(12.0).lh(17.0))
+                .color(fg)
+                .w_full()
+                .min_w(0.0),
+        );
+    if let Some(k) = key {
+        box_el = box_el.key(k);
+    }
+    box_el
+}
