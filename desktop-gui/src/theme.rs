@@ -391,6 +391,17 @@ pub fn insert_wrap_opportunities(input: &str) -> String {
     out
 }
 
+/// Multi-line wrapped text that always stays inside its container width,
+/// including long URLs, paths, and error chains.
+pub fn wrapped_text(content: impl AsRef<str>, style: TextStyle, color: Color) -> El {
+    text(insert_wrap_opportunities(content.as_ref()))
+        .font(style)
+        .color(color)
+        .w_full()
+        .min_w(0.0)
+        .wrap()
+}
+
 /// Multi-line wrapped status or error banner.
 pub fn wrapped_banner(
     key: Option<&'static str>,
@@ -402,21 +413,79 @@ pub fn wrapped_banner(
     let mut box_el = col()
         .w_full()
         .min_w(0.0)
+        .clip_x()
         .px(12.0)
         .py(9.0)
         .radius(7.0)
         .fill(bg)
         .border(1.0, fg.alpha(border_alpha))
-        .child(
-            text(insert_wrap_opportunities(&message))
-                .font(sans(12.0).lh(17.0))
-                .color(fg)
-                .w_full()
-                .min_w(0.0)
-                .wrap(),
-        );
+        .child(wrapped_text(&message, sans(12.0).lh(17.0), fg));
     if let Some(k) = key {
         box_el = box_el.key(k);
     }
     box_el
+}
+
+#[cfg(test)]
+mod tests {
+    use super::insert_wrap_opportunities;
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn wrap_opportunities_break_urls_and_paths() {
+        let s = insert_wrap_opportunities("https://github.com/ThomasMcFarlane/burnstick/pull/19");
+        assert!(s.contains("/\u{200B}"));
+        assert!(s.contains(":\u{200B}"));
+    }
+
+    #[test]
+    fn views_have_no_unbounded_long_text_calls() {
+        // Every multi-line or long text() call in desktop-gui/src/views/ must use
+        // wrapped_text(), wrapped_banner(), .wrap(), or .truncate() so text never
+        // overflows its container or window horizontally.
+        let views_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views");
+        let mut violations = Vec::new();
+        for entry in fs::read_dir(&views_dir).expect("read views dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let src = fs::read_to_string(&path).expect("read view file");
+            let lines: Vec<&str> = src.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                if !line.contains("text(")
+                    || line.contains("wrapped_text(")
+                    || line.contains("text_input(")
+                    || line.contains("text_primary")
+                    || line.contains("text_secondary")
+                    || line.contains("text_muted")
+                {
+                    continue;
+                }
+                // Inspect the statement window (up to 10 lines) for .wrap() or .truncate().
+                let end = (idx + 12).min(lines.len());
+                let chunk = lines[idx..end].join("\n");
+                let is_short_static_badge = chunk.contains("sans_semi(10")
+                    || chunk.contains("sans_med(11")
+                    || chunk.contains("sans_med(12")
+                    || chunk.contains("sans_semi(12")
+                    || chunk.contains("mono_med(11")
+                    || chunk.contains("mono(11")
+                    || chunk.contains("mono(10")
+                    || chunk.contains("sans(10")
+                    || chunk.contains("text(\"Burnstick\")");
+                if !chunk.contains(".wrap()")
+                    && !chunk.contains(".truncate()")
+                    && !is_short_static_badge
+                {
+                    violations.push(format!("{}:{}", path.display(), idx + 1));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "Found text() calls without .wrap() or .truncate(): {violations:?}"
+        );
+    }
 }

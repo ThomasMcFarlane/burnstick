@@ -3,7 +3,7 @@ use crate::theme::{
     accent, accent_solid, bg_app, bg_input, bg_selected, bg_surface_alt, border_strong,
     border_subtle, danger, danger_bg, h_divider, labeled_input, mono, pill, primary_button, sans,
     sans_med, sans_semi, secondary_button, section_title, success, success_bg, text_muted,
-    text_primary, text_secondary, v_divider, warn, warn_bg, wrapped_banner,
+    text_primary, text_secondary, v_divider, warn, warn_bg, wrapped_banner, wrapped_text,
 };
 use burnstick::config::Profile;
 use rune::{col, row, text, El, ScrollSpec};
@@ -275,18 +275,15 @@ fn doctor_section(s: &AppState, drive: &SelectedDrive) -> El {
             .radius(8.0)
             .fill(bg_input())
             .border(1.0, border_strong())
-            .child(
-                text(report_body)
-                    .font(mono(12.0).lh(18.0))
-                    .color(if s.doctor_report.is_some() {
-                        text_primary()
-                    } else {
-                        text_secondary()
-                    })
-                    .w_full()
-                    .min_w(0.0)
-                    .wrap(),
-            ),
+            .child(wrapped_text(
+                &report_body,
+                mono(12.0).lh(18.0),
+                if s.doctor_report.is_some() {
+                    text_primary()
+                } else {
+                    text_secondary()
+                },
+            )),
     )
 }
 

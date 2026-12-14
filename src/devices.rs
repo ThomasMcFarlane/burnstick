@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::path::Path;
 
 /// A removable USB block device discovered on the host OS.
@@ -257,4 +257,91 @@ fn list_windows_devices() -> Result<Vec<BlockDevice>> {
             removable: true,
         })
         .collect())
+}
+
+/// Safely flush and eject a removable block device so the user can unplug it.
+pub fn eject_device(device: &Path) -> Result<String> {
+    use std::process::Command;
+
+    if device.is_file() {
+        bail!(
+            "Cannot eject a regular disk image file ({}).",
+            device.display()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let raw = device.to_string_lossy();
+        let normalized = raw
+            .strip_prefix("/dev/rdisk")
+            .map(|rest| format!("/dev/disk{rest}"))
+            .unwrap_or_else(|| raw.to_string());
+        let out = Command::new("diskutil")
+            .args(["eject", &normalized])
+            .output()
+            .with_context(|| format!("run diskutil eject {normalized}"))?;
+        if out.status.success() {
+            return Ok(format!("Safe to unplug: {normalized} has been ejected."));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        bail!("diskutil eject {normalized} failed: {detail}");
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("sync").status();
+        let dev_str = device.to_string_lossy().to_string();
+        if let Ok(out) = Command::new("udisksctl")
+            .args(["power-off", "-b", &dev_str])
+            .output()
+        {
+            if out.status.success() {
+                return Ok(format!(
+                    "Safe to unplug: {dev_str} has been powered off and ejected."
+                ));
+            }
+        }
+        let out = Command::new("eject")
+            .arg(&dev_str)
+            .output()
+            .with_context(|| format!("run eject {dev_str}"))?;
+        if out.status.success() {
+            return Ok(format!("Safe to unplug: {dev_str} has been ejected."));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("eject {dev_str} failed: {stderr}");
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let dev_str = device.to_string_lossy().to_string();
+        let num = dev_str
+            .trim_start_matches(r"\\.\PhysicalDrive")
+            .trim_start_matches(r"\\.\PHYSICALDRIVE");
+        let ps = format!(
+            "$vols = Get-Partition -DiskNumber {num} -ErrorAction SilentlyContinue | Where-Object {{ $_.DriveLetter }}; \
+             $shell = New-Object -ComObject Shell.Application; \
+             foreach ($v in $vols) {{ $shell.Namespace(17).ParseName(($v.DriveLetter + ':')).InvokeVerb('Eject') }}"
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps])
+            .output()
+            .context("run PowerShell eject")?;
+        if out.status.success() {
+            return Ok(format!("Safe to unplug: {dev_str} has been ejected."));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("Windows eject failed for {dev_str}: {stderr}");
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        bail!(
+            "Eject is not supported on this platform for {}.",
+            device.display()
+        );
+    }
 }

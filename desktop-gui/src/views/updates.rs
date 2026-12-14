@@ -2,7 +2,7 @@ use crate::state::AppState;
 use crate::theme::{
     accent, bg_selected, danger, danger_bg, h_divider, kv_item, mono, pill, primary_button, sans,
     sans_med, sans_semi, secondary_button, section_title, success, success_bg, text_muted,
-    text_primary, text_secondary, warn, warn_bg, wrapped_banner,
+    text_primary, text_secondary, warn, warn_bg, wrapped_banner, wrapped_text,
 };
 use burnstick::updater::{expected_asset_name, TargetKind};
 use rune::{col, row, text, El, ScrollSpec};
@@ -29,12 +29,11 @@ pub fn view(s: &AppState) -> El {
                         .w_full()
                         .truncate(),
                 )
-                .child(
-                    text("Check GitHub Releases and install SHA-256 verified Burnstick updates.")
-                        .font(sans(12.5))
-                        .color(text_secondary())
-                        .w_full(),
-                ),
+                .child(wrapped_text(
+                    "Check GitHub Releases and install SHA-256 verified Burnstick updates.",
+                    sans(12.5),
+                    text_secondary(),
+                )),
         )
         .child(secondary_button(
             "updates-back-btn",
@@ -79,6 +78,7 @@ pub fn view(s: &AppState) -> El {
         .w_full()
         .max_w(720.0)
         .min_w(0.0)
+        .clip_x()
         .py(32.0)
         .px(28.0)
         .gap(20.0)
@@ -186,16 +186,14 @@ pub fn view(s: &AppState) -> El {
         let notes_section = col()
             .w_full()
             .min_w(0.0)
+            .clip_x()
             .gap(8.0)
             .child(section_title("Release Notes", None))
-            .child(
-                text(notes_body)
-                    .font(sans(12.5).lh(18.0))
-                    .color(text_secondary())
-                    .w_full()
-                    .min_w(0.0)
-                    .wrap(),
-            );
+            .child(wrapped_text(
+                &notes_body,
+                sans(12.5).lh(18.0),
+                text_secondary(),
+            ));
 
         let install_disabled = !info.update_available || busy;
         let install_row = row()
@@ -205,16 +203,20 @@ pub fn view(s: &AppState) -> El {
             .center_y()
             .gap(16.0)
             .child(
-                text(if info.update_available {
-                    "Download the verified package and install it in place."
-                } else {
-                    "You are already running the latest Burnstick release."
-                })
-                .font(sans_med(12.0))
-                .color(text_secondary())
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .clip_x()
+                    .child(wrapped_text(
+                        if info.update_available {
+                            "Download the verified package and install it in place."
+                        } else {
+                            "You are already running the latest Burnstick release."
+                        },
+                        sans_med(12.0),
+                        text_secondary(),
+                    )),
             )
             .child(primary_button(
                 "updates-install-btn",
@@ -239,19 +241,22 @@ pub fn view(s: &AppState) -> El {
             col()
                 .key("updates-empty-state")
                 .w_full()
+                .min_w(0.0)
+                .clip_x()
                 .py(18.0)
                 .gap(6.0)
                 .child(
                     text("No update check run yet")
                         .font(sans_semi(14.0))
-                        .color(text_primary()),
+                        .color(text_primary())
+                        .w_full()
+                        .truncate(),
                 )
-                .child(
-                    text("Click Check for Updates to query GitHub Releases for a newer Burnstick desktop build.")
-                        .font(sans(12.5))
-                        .color(text_secondary())
-                        .w_full(),
-                ),
+                .child(wrapped_text(
+                    "Click Check for Updates to query GitHub Releases for a newer Burnstick desktop build.",
+                    sans(12.5),
+                    text_secondary(),
+                )),
         );
     }
 
@@ -273,18 +278,25 @@ pub fn view(s: &AppState) -> El {
         ));
     }
 
-    content = content.child(
-        text("Updates are fetched directly from GitHub Releases and verified with SHA-256 before applying.")
-            .font(sans(11.5))
-            .color(text_muted())
-            .w_full(),
-    );
+    content = content.child(wrapped_text(
+        "Updates are fetched directly from GitHub Releases and verified with SHA-256 before applying.",
+        sans(11.5),
+        text_muted(),
+    ));
 
     col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .min_w(0.0)
+        .clip_x()
         .scroll(ScrollSpec::default())
-        .child(row().w_full().justify_center().child(content))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .clip_x()
+                .justify_center()
+                .child(content),
+        )
 }
