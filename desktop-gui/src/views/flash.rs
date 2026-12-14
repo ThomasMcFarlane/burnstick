@@ -2,8 +2,8 @@ use crate::state::{AppState, SelectedDrive};
 use crate::theme::{
     accent, bg_selected, bg_surface_alt, danger, danger_bg, h_divider, kv_item, labeled_input,
     mono, part_burnboot, part_burnlog, part_ventoy, part_vtoyefi, pill, primary_button, sans,
-    sans_med, sans_semi, section_title, success, success_bg, text_muted, text_primary,
-    text_secondary, toggle_row, v_divider, warn, warn_bg,
+    sans_semi, section_title, success, success_bg, text_muted, text_primary, text_secondary,
+    toggle_row, v_divider, warn, warn_bg, wrapped_banner,
 };
 use rune::{col, el, row, text, Color, El, ScrollSpec};
 
@@ -358,42 +358,27 @@ fn flash_action_section(s: &AppState, drive: &SelectedDrive) -> El {
             )),
     );
 
-    if let Some(status) = &s.flash_status {
+    if let Some(err) = &s.flash_error {
+        c = c.child(wrapped_banner(
+            Some("flash-error-banner"),
+            format!("Flash failed: {err}"),
+            danger(),
+            danger_bg(),
+            0.35,
+        ));
+    } else if let Some(status) = &s.flash_status {
         let (fg, bg) = if s.flash_busy {
             (warn(), warn_bg())
         } else {
             (success(), success_bg())
         };
-        c = c.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .px(12.0)
-                .py(9.0)
-                .radius(7.0)
-                .fill(bg)
-                .border(1.0, fg.alpha(0.32))
-                .child(text(status.clone()).font(sans_med(12.0)).color(fg).w_full()),
-        );
-    }
-
-    if let Some(err) = &s.flash_error {
-        c = c.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .px(12.0)
-                .py(9.0)
-                .radius(7.0)
-                .fill(danger_bg())
-                .border(1.0, danger().alpha(0.35))
-                .child(
-                    text(format!("Flash failed: {err}"))
-                        .font(sans(12.0))
-                        .color(danger())
-                        .w_full(),
-                ),
-        );
+        c = c.child(wrapped_banner(
+            Some("flash-status-banner"),
+            status.clone(),
+            fg,
+            bg,
+            0.32,
+        ));
     }
 
     if s.flash_status.is_none() && s.flash_error.is_none() {

@@ -2,7 +2,7 @@ use crate::state::AppState;
 use crate::theme::{
     accent, bg_selected, danger, danger_bg, h_divider, kv_item, mono, pill, primary_button, sans,
     sans_med, sans_semi, secondary_button, section_title, success, success_bg, text_muted,
-    text_primary, text_secondary, warn, warn_bg,
+    text_primary, text_secondary, warn, warn_bg, wrapped_banner,
 };
 use burnstick::updater::{expected_asset_name, TargetKind};
 use rune::{col, row, text, El, ScrollSpec};
@@ -254,34 +254,21 @@ pub fn view(s: &AppState) -> El {
     }
 
     if let Some(err) = &s.update_error {
-        content = content.child(
-            row()
-                .key("updates-error-banner")
-                .w_full()
-                .min_w(0.0)
-                .px(12.0)
-                .py(9.0)
-                .radius(7.0)
-                .fill(danger_bg())
-                .child(
-                    text(format!("Update error: {err}"))
-                        .font(sans(12.0))
-                        .color(danger())
-                        .w_full(),
-                ),
-        );
+        content = content.child(wrapped_banner(
+            Some("updates-error-banner"),
+            format!("Update error: {err}"),
+            danger(),
+            danger_bg(),
+            0.35,
+        ));
     } else if let Some(msg) = &s.update_status {
-        content = content.child(
-            row()
-                .key("updates-status-banner")
-                .w_full()
-                .min_w(0.0)
-                .px(12.0)
-                .py(9.0)
-                .radius(7.0)
-                .fill(success_bg())
-                .child(text(msg.clone()).font(sans(12.0)).color(success()).w_full()),
-        );
+        content = content.child(wrapped_banner(
+            Some("updates-status-banner"),
+            msg.clone(),
+            success(),
+            success_bg(),
+            0.32,
+        ));
     }
 
     content = content.child(

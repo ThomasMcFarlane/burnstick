@@ -3,7 +3,7 @@ use crate::theme::{
     accent, accent_solid, bg_app, bg_input, bg_selected, bg_surface_alt, border_strong,
     border_subtle, danger, danger_bg, h_divider, labeled_input, mono, pill, primary_button, sans,
     sans_med, sans_semi, section_title, success, success_bg, text_muted, text_primary,
-    text_secondary, v_divider, warn, warn_bg,
+    text_secondary, v_divider, warn, warn_bg, wrapped_banner,
 };
 use burnstick::config::Profile;
 use rune::{col, row, text, El, ScrollSpec};
@@ -173,40 +173,27 @@ fn update_options_section(s: &AppState, drive: &SelectedDrive) -> El {
             )),
     );
 
-    if let Some(msg) = &s.reconf_status {
+    if let Some(err) = &s.reconf_error {
+        c = c.child(wrapped_banner(
+            Some("reconf-error-banner"),
+            format!("Reconfigure failed: {err}"),
+            danger(),
+            danger_bg(),
+            0.35,
+        ));
+    } else if let Some(msg) = &s.reconf_status {
         let (fg, bg) = if s.reconf_busy {
             (warn(), warn_bg())
         } else {
             (success(), success_bg())
         };
-        c = c.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .px(12.0)
-                .py(9.0)
-                .radius(7.0)
-                .fill(bg)
-                .child(text(msg.clone()).font(sans(12.0)).color(fg).w_full()),
-        );
-    }
-
-    if let Some(err) = &s.reconf_error {
-        c = c.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .px(12.0)
-                .py(9.0)
-                .radius(7.0)
-                .fill(danger_bg())
-                .child(
-                    text(format!("Reconfigure failed: {err}"))
-                        .font(sans(12.0))
-                        .color(danger())
-                        .w_full(),
-                ),
-        );
+        c = c.child(wrapped_banner(
+            Some("reconf-status-banner"),
+            msg.clone(),
+            fg,
+            bg,
+            0.32,
+        ));
     }
 
     c
@@ -247,22 +234,13 @@ fn doctor_section(s: &AppState, drive: &SelectedDrive) -> El {
     );
 
     if let Some(err) = &s.doctor_error {
-        c = c.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .px(12.0)
-                .py(9.0)
-                .radius(7.0)
-                .fill(danger_bg())
-                .border(1.0, danger().alpha(0.35))
-                .child(
-                    text(format!("Doctor check failed: {err}"))
-                        .font(sans(12.0))
-                        .color(danger())
-                        .w_full(),
-                ),
-        );
+        c = c.child(wrapped_banner(
+            Some("doctor-error-banner"),
+            format!("Doctor check failed: {err}"),
+            danger(),
+            danger_bg(),
+            0.35,
+        ));
     }
 
     let report_body = s.doctor_report.clone().unwrap_or_else(|| {
