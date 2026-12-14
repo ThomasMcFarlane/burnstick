@@ -3,7 +3,7 @@ use crate::theme::{
     accent, bg_selected, bg_surface_alt, danger, danger_bg, h_divider, kv_item, labeled_input,
     mono, part_burnboot, part_burnlog, part_ventoy, part_vtoyefi, pill, primary_button, sans,
     sans_semi, secondary_button, section_title, success, success_bg, text_muted, text_primary,
-    text_secondary, toggle_row, v_divider, warn, warn_bg, wrapped_banner,
+    text_secondary, toggle_row, v_divider, warn, warn_bg, wrapped_banner, wrapped_text,
 };
 use rune::{col, el, row, text, Color, El, ScrollSpec};
 
@@ -330,21 +330,19 @@ fn flash_action_section(s: &AppState, drive: &SelectedDrive) -> El {
                             .w_full()
                             .truncate(),
                     )
-                    .child(
-                        text(if s.wipe_disk {
+                    .child(wrapped_text(
+                        if s.wipe_disk {
                             "Whole disk will be erased and rewritten."
                         } else {
                             "Keeps existing GPT partitions if >= 520 MiB free space exists."
-                        })
-                        .font(sans(11.5))
-                        .color(if s.wipe_disk {
+                        },
+                        sans(11.5),
+                        if s.wipe_disk {
                             warn()
                         } else {
                             text_secondary()
-                        })
-                        .w_full()
-                        .truncate(),
-                    ),
+                        },
+                    )),
             )
             .child(primary_button(
                 "flash-start-button",
@@ -389,15 +387,78 @@ fn flash_action_section(s: &AppState, drive: &SelectedDrive) -> El {
         ));
     }
 
-    if s.flash_status.is_none() && s.flash_error.is_none() {
+    if s.flash_completed && !s.flash_busy && s.flash_error.is_none() {
+        let ejected = s
+            .eject_status
+            .as_deref()
+            .is_some_and(|m| m.starts_with("Safe to unplug"));
         c = c.child(
-            text("Flashing runs in the background and verifies the GPT header after sync.")
-                .font(sans(11.5))
-                .color(text_muted())
+            row()
                 .w_full()
                 .min_w(0.0)
-                .wrap(),
+                .justify_between()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .clip_x()
+                        .child(wrapped_text(
+                            if ejected {
+                                "Drive ejected. You can safely unplug the USB drive now."
+                            } else {
+                                "Eject the USB drive before unplugging it from this computer."
+                            },
+                            sans(11.5),
+                            if ejected { success() } else { text_secondary() },
+                        )),
+                )
+                .child(secondary_button(
+                    "flash-eject-button",
+                    if s.eject_busy {
+                        "Ejecting..."
+                    } else if ejected {
+                        "Ejected"
+                    } else {
+                        "Eject Drive Now"
+                    },
+                    s.eject_busy || ejected,
+                    |s: &mut AppState| s.start_eject(),
+                )),
         );
+    }
+
+    if let Some(err) = &s.eject_error {
+        c = c.child(wrapped_banner(
+            Some("flash-eject-error-banner"),
+            format!("Eject failed: {err}"),
+            danger(),
+            danger_bg(),
+            0.35,
+        ));
+    } else if let Some(msg) = &s.eject_status {
+        let (fg, bg) = if s.eject_busy {
+            (warn(), warn_bg())
+        } else {
+            (success(), success_bg())
+        };
+        c = c.child(wrapped_banner(
+            Some("flash-eject-status-banner"),
+            msg.clone(),
+            fg,
+            bg,
+            0.32,
+        ));
+    }
+
+    if s.flash_status.is_none() && s.flash_error.is_none() {
+        c = c.child(wrapped_text(
+            "Flashing runs in the background and verifies the GPT header after sync.",
+            sans(11.5),
+            text_muted(),
+        ));
     }
 
     c

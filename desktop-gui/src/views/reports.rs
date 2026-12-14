@@ -3,7 +3,7 @@ use crate::theme::{
     accent, accent_solid, bg_app, bg_input, bg_selected, bg_surface_alt, border_strong,
     border_subtle, danger, danger_bg, h_divider, kv_item, mono, mono_med, mono_semi, pill, purple,
     sans, sans_med, sans_semi, secondary_button, section_title, status_badge, success, success_bg,
-    text_muted, text_primary, text_secondary, v_divider, warn, warn_bg,
+    text_muted, text_primary, text_secondary, v_divider, warn, warn_bg, wrapped_text,
 };
 use burnstick::logs::{
     analyse_run_with_memtest, build_component_history, ComponentHistory, DimmInfo, HeartbeatSample,
@@ -132,11 +132,13 @@ fn empty_state(s: &AppState, drive: &SelectedDrive) -> El {
         .child(
             col()
                 .max_w(460.0)
+                .w_full()
                 .min_w(0.0)
+                .clip_x()
                 .gap(10.0)
                 .center()
-                .child(text(headline).font(sans_semi(15.0)).color(text_primary()))
-                .child(text(detail).font(sans(12.5)).color(text_secondary())),
+                .child(wrapped_text(headline, sans_semi(15.0), text_primary()))
+                .child(wrapped_text(detail, sans(12.5), text_secondary())),
         )
 }
 
@@ -286,13 +288,13 @@ fn component_serials_section(s: &AppState) -> El {
 
     let mut list = col().w_full().min_w(0.0);
     if history.is_empty() {
-        list = list.child(
-            col().w_full().px(14.0).py(12.0).child(
-                text("No component serials recorded yet.")
-                    .font(sans(11.5))
-                    .color(text_secondary()),
+        list = list.child(col().w_full().min_w(0.0).clip_x().px(14.0).py(12.0).child(
+            wrapped_text(
+                "No component serials recorded yet.",
+                sans(11.5),
+                text_secondary(),
             ),
-        );
+        ));
     } else {
         for (idx, item) in history.iter().enumerate() {
             if idx > 0 {
@@ -448,11 +450,11 @@ fn detail_pane(s: &AppState) -> El {
             .h_full()
             .center()
             .padding(24.0)
-            .child(
-                text("Select a machine on the left to inspect hardware inventory, telemetry charts, and stage logs.")
-                    .font(sans(13.0))
-                    .color(text_secondary()),
-            );
+            .child(wrapped_text(
+                "Select a machine on the left to inspect hardware inventory, telemetry charts, and stage logs.",
+                sans(13.0),
+                text_secondary(),
+            ));
     };
 
     let active_run = machine_report.runs.get(s.selected_run);
@@ -731,12 +733,14 @@ fn run_selector_bar(report: &MachineReport, selected_run: usize) -> El {
                 .child(
                     text(run.run_id.clone())
                         .font(mono_semi(11.5))
-                        .color(text_primary()),
+                        .color(text_primary())
+                        .truncate(),
                 )
                 .child(
                     text(profile.to_string())
                         .font(sans(11.0))
-                        .color(text_secondary()),
+                        .color(text_secondary())
+                        .truncate(),
                 )
                 .child(status_badge(&run.summary.status)),
         );
@@ -785,12 +789,11 @@ fn verdict_and_memtest_section(run: &RunReport) -> El {
                 .w_full()
                 .truncate(),
         )
-        .child(
-            text(analysis.domain.guidance().to_string())
-                .font(sans(11.5))
-                .color(text_secondary())
-                .w_full(),
-        );
+        .child(wrapped_text(
+            analysis.domain.guidance(),
+            sans(11.5),
+            text_secondary(),
+        ));
 
     let mt = run.memtest.as_ref().or(run.summary.memtest86plus.as_ref());
     let memtest_col = if let Some(mt) = mt {
@@ -826,8 +829,8 @@ fn verdict_and_memtest_section(run: &RunReport) -> El {
                     .child(kv_item("ERRORS", format!("{}", mt.error_count)).grow(1.0))
                     .child(kv_item("ELAPSED", format_duration(mt.elapsed_secs)).grow(1.0)),
             )
-            .child(
-                text(if mt.error_count > 0 {
+            .child(wrapped_text(
+                if mt.error_count > 0 {
                     format!(
                         "Failing range: {} .. {}",
                         non_blank(&mt.first_err_addr, "n/a"),
@@ -839,16 +842,14 @@ fn verdict_and_memtest_section(run: &RunReport) -> El {
                         "All bare-metal passes completed with zero errors.",
                     )
                     .to_string()
-                })
-                .font(mono(11.0))
-                .color(if mt.error_count > 0 {
+                },
+                mono(11.0),
+                if mt.error_count > 0 {
                     danger()
                 } else {
                     text_secondary()
-                })
-                .w_full()
-                .truncate(),
-            )
+                },
+            ))
     } else {
         col()
             .grow(1.0)
@@ -859,14 +860,15 @@ fn verdict_and_memtest_section(run: &RunReport) -> El {
             .child(
                 text("Bare-Metal MemTest86+")
                     .font(sans_semi(13.0))
-                    .color(text_primary()),
+                    .color(text_primary())
+                    .w_full()
+                    .truncate(),
             )
-            .child(
-                text("No MemTest86+ NVRAM result recorded for this run.")
-                    .font(sans(11.5))
-                    .color(text_secondary())
-                    .w_full(),
-            )
+            .child(wrapped_text(
+                "No MemTest86+ NVRAM result recorded for this run.",
+                sans(11.5),
+                text_secondary(),
+            ))
     };
 
     row()
@@ -927,16 +929,19 @@ fn telemetry_chart_section(samples: &[HeartbeatSample]) -> El {
         return col().w_full().min_w(0.0).gap(10.0).child(header).child(
             row()
                 .w_full()
+                .min_w(0.0)
+                .clip_x()
                 .h(110.0)
+                .px(16.0)
                 .radius(8.0)
                 .fill(bg_input())
                 .border(1.0, border_subtle())
                 .center()
-                .child(
-                    text("Not enough heartbeat.log samples to plot a temperature curve.")
-                        .font(sans(12.0))
-                        .color(text_muted()),
-                ),
+                .child(wrapped_text(
+                    "Not enough heartbeat.log samples to plot a temperature curve.",
+                    sans(12.0),
+                    text_muted(),
+                )),
         );
     }
 
@@ -1262,12 +1267,7 @@ fn logs_viewer_section(run: &RunReport, expanded: bool, selection: LogSelection)
                 .radius(8.0)
                 .fill(bg_input())
                 .border(1.0, border_strong())
-                .child(
-                    text(log_body)
-                        .font(mono(11.5).lh(17.0))
-                        .color(text_primary())
-                        .w_full(),
-                ),
+                .child(wrapped_text(&log_body, mono(11.5).lh(17.0), text_primary())),
         );
     }
 

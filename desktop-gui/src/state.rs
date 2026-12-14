@@ -93,6 +93,7 @@ impl SelectedDrive {
 pub enum WorkerEvent {
     DevicesLoaded(Result<Vec<BlockDevice>, String>),
     FlashFinished(Result<String, String>),
+    EjectFinished(Result<String, String>),
     ReconfigureFinished(Result<String, String>),
     DoctorFinished(Result<String, String>),
     ReportsLoaded {
@@ -128,8 +129,12 @@ pub struct AppState {
     pub wipe_disk: bool,
     pub image_override: TextEdit,
     pub flash_busy: bool,
+    pub flash_completed: bool,
     pub flash_status: Option<String>,
     pub flash_error: Option<String>,
+    pub eject_busy: bool,
+    pub eject_status: Option<String>,
+    pub eject_error: Option<String>,
 
     // Reconfigure tab (scoped to selected_drive)
     pub reconf_image_path: TextEdit,
@@ -193,8 +198,12 @@ impl Default for AppState {
             wipe_disk: false,
             image_override: TextEdit::new(""),
             flash_busy: false,
+            flash_completed: false,
             flash_status: None,
             flash_error: None,
+            eject_busy: false,
+            eject_status: None,
+            eject_error: None,
             reconf_image_path: TextEdit::new(""),
             reconf_profile: Profile::Standard,
             reconf_ycruncher_action: YcruncherAction::Keep,
@@ -246,12 +255,30 @@ impl AppState {
                     self.flash_busy = false;
                     match res {
                         Ok(msg) => {
+                            self.flash_completed = true;
                             self.flash_status = Some(msg);
                             self.flash_error = None;
+                            self.eject_status = None;
+                            self.eject_error = None;
                         }
                         Err(e) => {
+                            self.flash_completed = false;
                             self.flash_status = None;
                             self.flash_error = Some(e);
+                        }
+                    }
+                }
+                WorkerEvent::EjectFinished(res) => {
+                    self.eject_busy = false;
+                    match res {
+                        Ok(msg) => {
+                            self.eject_status = Some(msg);
+                            self.eject_error = None;
+                            self.refresh_devices();
+                        }
+                        Err(e) => {
+                            self.eject_status = None;
+                            self.eject_error = Some(e);
                         }
                     }
                 }
@@ -367,8 +394,12 @@ impl AppState {
         self.selected_drive = Some(drive);
         self.showing_updates = false;
         self.tab = Tab::Flash;
+        self.flash_completed = false;
         self.flash_status = None;
         self.flash_error = None;
+        self.eject_busy = false;
+        self.eject_status = None;
+        self.eject_error = None;
         self.reconf_status = None;
         self.reconf_error = None;
         self.doctor_report = None;
@@ -386,8 +417,12 @@ impl AppState {
         self.selected_drive = None;
         self.showing_updates = false;
         self.tab = Tab::Flash;
+        self.flash_completed = false;
         self.flash_status = None;
         self.flash_error = None;
+        self.eject_busy = false;
+        self.eject_status = None;
+        self.eject_error = None;
         self.reconf_status = None;
         self.reconf_error = None;
         self.doctor_report = None;
@@ -460,7 +495,11 @@ impl AppState {
         };
 
         self.flash_busy = true;
+        self.flash_completed = false;
         self.flash_error = None;
+        self.eject_busy = false;
+        self.eject_status = None;
+        self.eject_error = None;
         self.flash_status = Some(format!(
             "Flashing {dev_path}{}...",
             if self.install_ventoy {
@@ -475,6 +514,30 @@ impl AppState {
         thread::spawn(move || {
             let res = run_flash_with_platform_auth(opts, &dev_path);
             let _ = tx.send(WorkerEvent::FlashFinished(res));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn start_eject(&mut self) {
+        if self.eject_busy || self.flash_busy {
+            return;
+        }
+        let Some(drive) = self.selected_drive.clone() else {
+            return;
+        };
+        let dev_path = drive.path;
+        self.eject_busy = true;
+        self.eject_error = None;
+        self.eject_status = Some(format!("Ejecting {dev_path}..."));
+
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        thread::spawn(move || {
+            let res = burnstick::devices::eject_device(Path::new(&dev_path))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(WorkerEvent::EjectFinished(res));
             if let Some(w) = waker {
                 w();
             }

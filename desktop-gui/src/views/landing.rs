@@ -2,7 +2,7 @@ use crate::state::AppState;
 use crate::theme::{
     accent, bg_selected, bg_surface_alt, border_subtle, danger, danger_bg, h_divider,
     labeled_input, mono, pill, primary_button, sans, sans_med, sans_semi, secondary_button,
-    success, success_bg, text_muted, text_primary, text_secondary,
+    success, success_bg, text_muted, text_primary, text_secondary, wrapped_banner, wrapped_text,
 };
 use rune::{col, row, text, El, ScrollSpec};
 
@@ -29,12 +29,11 @@ pub fn view(s: &AppState) -> El {
                         .w_full()
                         .truncate(),
                 )
-                .child(
-                    text("Choose a removable USB drive to flash, reconfigure, or inspect BURNLOG reports.")
-                        .font(sans(12.5))
-                        .color(text_secondary())
-                        .w_full(),
-                ),
+                .child(wrapped_text(
+                    "Choose a removable USB drive to flash, reconfigure, or inspect BURNLOG reports.",
+                    sans(12.5),
+                    text_secondary(),
+                )),
         )
         .child(secondary_button(
             "landing-refresh-devices",
@@ -53,18 +52,22 @@ pub fn view(s: &AppState) -> El {
             col()
                 .key("landing-empty-devices")
                 .w_full()
+                .min_w(0.0)
+                .clip_x()
                 .py(28.0)
                 .gap(6.0)
                 .child(
                     text("No removable USB drives detected")
                         .font(sans_semi(14.0))
-                        .color(text_primary()),
+                        .color(text_primary())
+                        .w_full()
+                        .truncate(),
                 )
-                .child(
-                    text("Plug in a USB flash drive and click Refresh, or open a raw device or .img file below.")
-                        .font(sans(12.5))
-                        .color(text_secondary()),
-                ),
+                .child(wrapped_text(
+                    "Plug in a USB flash drive and click Refresh, or open a raw device or .img file below.",
+                    sans(12.5),
+                    text_secondary(),
+                )),
         );
     } else {
         for (idx, dev) in s.devices.iter().enumerate() {
@@ -132,6 +135,7 @@ pub fn view(s: &AppState) -> El {
         .w_full()
         .max_w(720.0)
         .min_w(0.0)
+        .clip_x()
         .py(36.0)
         .px(28.0)
         .gap(20.0)
@@ -140,21 +144,13 @@ pub fn view(s: &AppState) -> El {
         .child(list);
 
     if let Some(err) = &s.devices_error {
-        content = content.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .px(12.0)
-                .py(9.0)
-                .radius(7.0)
-                .fill(danger_bg())
-                .child(
-                    text(format!("Device scan error: {err}"))
-                        .font(sans(12.0))
-                        .color(danger())
-                        .w_full(),
-                ),
-        );
+        content = content.child(wrapped_banner(
+            Some("landing-devices-error"),
+            format!("Device scan error: {err}"),
+            danger(),
+            danger_bg(),
+            0.35,
+        ));
     }
 
     let manual_has_text = !s.manual_device_path.text.trim().is_empty();
@@ -180,18 +176,25 @@ pub fn view(s: &AppState) -> El {
     content = content
         .child(h_divider())
         .child(manual_row)
-        .child(
-            text("Selecting a drive unlocks Flash USB, Reconfigure, and Machines & Reports scoped to that drive.")
-                .font(sans(11.5))
-                .color(text_muted())
-                .w_full(),
-        );
+        .child(wrapped_text(
+            "Selecting a drive unlocks Flash USB, Reconfigure, and Machines & Reports scoped to that drive.",
+            sans(11.5),
+            text_muted(),
+        ));
 
     col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .min_w(0.0)
+        .clip_x()
         .scroll(ScrollSpec::default())
-        .child(row().w_full().justify_center().child(content))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .clip_x()
+                .justify_center()
+                .child(content),
+        )
 }
