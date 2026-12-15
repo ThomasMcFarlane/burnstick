@@ -107,6 +107,8 @@ pub enum AppAction {
     ExitToShell,
     NewRun,
     ScrollLogs(i16),
+    ScrollLogsX(i16),
+    ToggleLogWrap,
     ScrollLogsToBottom,
     OpenBootIsos,
     CloseBootIsos,
@@ -139,6 +141,8 @@ pub struct App {
     pub kernel_hw_errors: u64,
     pub stage_started_at: Option<Instant>,
     pub stage_target_secs: u64,
+    pub log_wrap: bool,
+    pub log_scroll_x: usize,
     pub status_message: String,
 }
 
@@ -178,6 +182,8 @@ impl App {
             kernel_hw_errors: 0,
             stage_started_at: None,
             stage_target_secs: 0,
+            log_wrap: true,
+            log_scroll_x: 0,
             status_message: "Tap stages to configure, or press Start Burn-In Run.".to_string(),
         }
     }
@@ -579,11 +585,31 @@ impl App {
                 }
                 AppCommand::None
             }
+            AppAction::ScrollLogsX(delta) => {
+                if matches!(self.mode, AppMode::Running | AppMode::FinalReport) && !self.log_wrap {
+                    if delta >= 0 {
+                        self.log_scroll_x = self.log_scroll_x.saturating_add(delta as usize);
+                    } else {
+                        self.log_scroll_x = self
+                            .log_scroll_x
+                            .saturating_sub(delta.unsigned_abs() as usize);
+                    }
+                }
+                AppCommand::None
+            }
+            AppAction::ToggleLogWrap => {
+                self.log_wrap = !self.log_wrap;
+                if self.log_wrap {
+                    self.log_scroll_x = 0;
+                }
+                AppCommand::None
+            }
             AppAction::ScrollLogsToBottom => {
                 if matches!(self.mode, AppMode::Running | AppMode::FinalReport) {
                     if let Some(item) = self.items.get_mut(self.selected_index) {
                         item.scroll_offset = 0;
                     }
+                    self.log_scroll_x = 0;
                 }
                 AppCommand::None
             }

@@ -1278,11 +1278,15 @@ impl GuiRenderer {
 
         let btn_h = 30.0 * s;
         let btn_y = log_top + (head_h - btn_h) * 0.5;
-        let btn_w = 66.0 * s;
-        let right_x = area.x + area.w - 14.0 * s;
+        let btn_w = 58.0 * s;
+        let wrap_w = 88.0 * s;
+        let lr_w = 34.0 * s;
+        let mut cursor_x = area.x + area.w - 14.0 * s;
 
+        // Live button
+        cursor_x -= btn_w;
         self.draw_button(
-            RectF::new(right_x - btn_w, btn_y, btn_w, btn_h),
+            RectF::new(cursor_x, btn_y, btn_w, btn_h),
             "Live",
             12.0 * s,
             BG_SURFACE_ALT,
@@ -1292,8 +1296,11 @@ impl GuiRenderer {
             4.0 * s,
             AppAction::ScrollLogsToBottom,
         );
+
+        // Down button
+        cursor_x -= btn_w + 6.0 * s;
         self.draw_button(
-            RectF::new(right_x - btn_w * 2.0 - 6.0 * s, btn_y, btn_w, btn_h),
+            RectF::new(cursor_x, btn_y, btn_w, btn_h),
             "Down",
             12.0 * s,
             BG_SURFACE_ALT,
@@ -1303,8 +1310,11 @@ impl GuiRenderer {
             4.0 * s,
             AppAction::ScrollLogs(-8),
         );
+
+        // Up button
+        cursor_x -= btn_w + 6.0 * s;
         self.draw_button(
-            RectF::new(right_x - btn_w * 3.0 - 12.0 * s, btn_y, btn_w, btn_h),
+            RectF::new(cursor_x, btn_y, btn_w, btn_h),
             "Up",
             12.0 * s,
             BG_SURFACE_ALT,
@@ -1315,7 +1325,62 @@ impl GuiRenderer {
             AppAction::ScrollLogs(8),
         );
 
-        let title_w = (area.w - btn_w * 3.0 - 52.0 * s).max(80.0);
+        // Horizontal scroll buttons when Word Wrap is OFF
+        if !app.log_wrap {
+            cursor_x -= lr_w + 6.0 * s;
+            self.draw_button(
+                RectF::new(cursor_x, btn_y, lr_w, btn_h),
+                ">",
+                13.0 * s,
+                BG_SURFACE_ALT,
+                BG_SURFACE_PRESS,
+                TEXT_PRIMARY,
+                Some((226, 232, 240, 30)),
+                4.0 * s,
+                AppAction::ScrollLogsX(12),
+            );
+            cursor_x -= lr_w + 4.0 * s;
+            self.draw_button(
+                RectF::new(cursor_x, btn_y, lr_w, btn_h),
+                "<",
+                13.0 * s,
+                BG_SURFACE_ALT,
+                BG_SURFACE_PRESS,
+                TEXT_PRIMARY,
+                Some((226, 232, 240, 30)),
+                4.0 * s,
+                AppAction::ScrollLogsX(-12),
+            );
+        }
+
+        // Word Wrap toggle button
+        cursor_x -= wrap_w + 8.0 * s;
+        let wrap_lbl = if app.log_wrap {
+            "Wrap: ON"
+        } else {
+            "Wrap: OFF"
+        };
+        self.draw_button(
+            RectF::new(cursor_x, btn_y, wrap_w, btn_h),
+            wrap_lbl,
+            11.5 * s,
+            if app.log_wrap {
+                (22, 54, 74)
+            } else {
+                BG_SURFACE_ALT
+            },
+            BG_SURFACE_PRESS,
+            if app.log_wrap { ACCENT } else { TEXT_SECONDARY },
+            Some(if app.log_wrap {
+                (ACCENT.0, ACCENT.1, ACCENT.2, 130)
+            } else {
+                (226, 232, 240, 30)
+            }),
+            4.0 * s,
+            AppAction::ToggleLogWrap,
+        );
+
+        let title_w = (cursor_x - (area.x + 18.0 * s) - 10.0 * s).max(60.0);
         if let Some(item) = app.items.get(app.selected_index) {
             let title = if item.detail.is_empty() {
                 format!("{} Log", item.config.tool.display_name())
@@ -1343,12 +1408,8 @@ impl GuiRenderer {
 
             let font_sz = 13.0 * s;
             let line_h = 19.0 * s;
+            let text_max_w = (well.w - 36.0 * s).max(40.0);
             let visible = ((well.h - 20.0 * s) / line_h).floor().max(1.0) as usize;
-            let total = item.logs.len();
-            let max_scroll = total.saturating_sub(visible);
-            let scroll_from_bottom = (item.scroll_offset as usize).min(max_scroll);
-            let start = max_scroll.saturating_sub(scroll_from_bottom);
-            let end = (start + visible).min(total);
 
             if item.logs.is_empty() {
                 self.draw_text(
@@ -1358,18 +1419,54 @@ impl GuiRenderer {
                     well.y + 14.0 * s,
                     font_sz,
                     TEXT_MUTED,
-                    well.w - 36.0 * s,
+                    text_max_w,
                 );
-            } else {
-                for (row, line) in item.logs[start..end].iter().enumerate() {
-                    self.draw_text(
+            } else if app.log_wrap {
+                // Build wrapped visual lines preserving each original line's semantic colour.
+                let mut visual_lines: Vec<(String, (u8, u8, u8))> = Vec::new();
+                for line in &item.logs {
+                    let col = log_line_color(line);
+                    let wrapped = self.wrap_text(FontKind::MonoReg, line, font_sz, text_max_w);
+                    if wrapped.is_empty() {
+                        visual_lines.push((String::new(), col));
+                    } else {
+                        for wline in wrapped {
+                            visual_lines.push((wline, col));
+                        }
+                    }
+                }
+                let total = visual_lines.len();
+                let max_scroll = total.saturating_sub(visible);
+                let scroll_from_bottom = (item.scroll_offset as usize).min(max_scroll);
+                let start = max_scroll.saturating_sub(scroll_from_bottom);
+                let end = (start + visible).min(total);
+                for (row, (text, col)) in visual_lines[start..end].iter().enumerate() {
+                    self.draw_text_raw(
                         FontKind::MonoReg,
-                        line,
+                        text,
                         well.x + 18.0 * s,
                         well.y + 12.0 * s + row as f32 * line_h,
                         font_sz,
-                        TEXT_PRIMARY,
-                        well.w - 36.0 * s,
+                        *col,
+                    );
+                }
+            } else {
+                let total = item.logs.len();
+                let max_scroll = total.saturating_sub(visible);
+                let scroll_from_bottom = (item.scroll_offset as usize).min(max_scroll);
+                let start = max_scroll.saturating_sub(scroll_from_bottom);
+                let end = (start + visible).min(total);
+                for (row, line) in item.logs[start..end].iter().enumerate() {
+                    let col = log_line_color(line);
+                    let shifted: String = line.chars().skip(app.log_scroll_x).collect();
+                    self.draw_text(
+                        FontKind::MonoReg,
+                        &shifted,
+                        well.x + 18.0 * s,
+                        well.y + 12.0 * s + row as f32 * line_h,
+                        font_sz,
+                        col,
+                        text_max_w,
                     );
                 }
             }
@@ -1820,6 +1917,26 @@ impl GuiRenderer {
         None
     }
 
+    pub fn render_busy_overlay(&mut self, app: &App, message: &str) {
+        self.render(app, None);
+        let w = self.pixmap.width() as f32;
+        let h = self.pixmap.height() as f32;
+        let s = (w / 1180.0).min(h / 720.0).clamp(0.72, 1.85);
+        self.fill_rect(RectF::new(0.0, 0.0, w, h), (8, 10, 14, 200));
+        let bw = (520.0 * s).min(w - 48.0);
+        let bh = 104.0 * s;
+        let box_rect = RectF::new((w - bw) * 0.5, (h - bh) * 0.5, bw, bh);
+        self.fill_rounded_rect(box_rect, 6.0 * s, (BG_MODAL.0, BG_MODAL.1, BG_MODAL.2, 255));
+        self.stroke_rounded_rect(box_rect, 6.0 * s, 1.5, (ACCENT.0, ACCENT.1, ACCENT.2, 180));
+        self.draw_text_centered(
+            FontKind::SansBold,
+            message,
+            box_rect,
+            19.0 * s,
+            TEXT_PRIMARY,
+        );
+    }
+
     pub fn save_png(&self, path: &Path) -> io::Result<()> {
         let file = File::create(path)?;
         let w = BufWriter::new(file);
@@ -1862,6 +1979,39 @@ fn rounded_rect_path(rect: RectF, radius: f32) -> Option<tiny_skia::Path> {
         pb.close();
     }
     pb.finish()
+}
+
+fn log_line_color(line: &str) -> (u8, u8, u8) {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("hardware error")
+        || lower.contains("report error")
+        || lower.contains("miscompare")
+        || lower.contains("fatal")
+        || lower.contains("status: fail")
+        || lower.contains("error:")
+        || lower.contains("mce")
+    {
+        if lower.contains("0 miscompares") || lower.contains("0 hardware incidents") {
+            SUCCESS
+        } else {
+            DANGER
+        }
+    } else if lower.contains("warn") {
+        WARN
+    } else if lower.contains("status: pass")
+        || lower.contains("0 miscompares")
+        || lower.contains("0 hardware incidents")
+        || lower.contains("0 error(s)")
+    {
+        SUCCESS
+    } else if lower.contains("log:")
+        || lower.contains("stats:")
+        || lower.contains("seconds remaining")
+    {
+        (168, 202, 232)
+    } else {
+        TEXT_PRIMARY
+    }
 }
 
 fn format_stage_value(tool: TestTool, value: u64) -> String {
@@ -1907,8 +2057,11 @@ pub fn run_framebuffer_gui(
     let mut dirty = true;
     let mut last_tick = Instant::now();
     let mut dragging_logs = false;
+    let mut drag_last_x = 0.0f32;
     let mut drag_last_y = 0.0f32;
-    let mut drag_accum = 0.0f32;
+    let mut drag_accum_x = 0.0f32;
+    let mut drag_accum_y = 0.0f32;
+    let mut pressed_down: Option<(u32, f32, f32, AppAction)> = None;
     let mut pending_power: Option<PowerAction> = None;
 
     loop {
@@ -1948,52 +2101,72 @@ pub fn run_framebuffer_gui(
                 InputEvent::PointerDown { x, y, .. } => {
                     let px = x * renderer.width() as f32;
                     let py = y * renderer.height() as f32;
-                    if let Some((id, _)) = renderer.hit_test(px, py) {
+                    if let Some((id, action)) = renderer.hit_test(px, py) {
                         renderer.pressed_id = Some(id);
+                        pressed_down = Some((id, px, py, action));
                         dragging_logs = false;
                         dirty = true;
                     } else if renderer.log_area.is_some_and(|r| r.contains(px, py)) {
+                        pressed_down = None;
                         dragging_logs = true;
+                        drag_last_x = px;
                         drag_last_y = py;
-                        drag_accum = 0.0;
+                        drag_accum_x = 0.0;
+                        drag_accum_y = 0.0;
                     } else if let Some(backdrop_act) = renderer.modal_backdrop_action.clone() {
+                        pressed_down = None;
                         dirty = true;
                         app.handle_action(backdrop_act);
                     }
                     AppCommand::None
                 }
                 InputEvent::PointerMove { x, y, is_mouse } => {
+                    let px = x * renderer.width() as f32;
                     let py = y * renderer.height() as f32;
                     if is_mouse {
                         dirty = true;
                     }
                     if dragging_logs {
+                        let dx = px - drag_last_x;
                         let dy = py - drag_last_y;
+                        drag_last_x = px;
                         drag_last_y = py;
-                        drag_accum += dy;
-                        let step = 18.0;
-                        if drag_accum.abs() >= step {
-                            let lines = (drag_accum / step) as i16;
-                            drag_accum -= lines as f32 * step;
+                        drag_accum_x += dx;
+                        drag_accum_y += dy;
+                        let step_y = 18.0;
+                        let step_x = 12.0;
+                        if drag_accum_y.abs() >= step_y {
+                            let lines = (drag_accum_y / step_y) as i16;
+                            drag_accum_y -= lines as f32 * step_y;
                             dirty = true;
-                            app.handle_action(AppAction::ScrollLogs(lines))
-                        } else {
-                            AppCommand::None
+                            app.handle_action(AppAction::ScrollLogs(lines));
                         }
+                        if !app.log_wrap && drag_accum_x.abs() >= step_x {
+                            // Dragging finger left (dx < 0) scrolls right into the line.
+                            let cols = (-drag_accum_x / step_x) as i16 * 2;
+                            drag_accum_x += (cols as f32 / 2.0) * step_x;
+                            dirty = true;
+                            app.handle_action(AppAction::ScrollLogsX(cols));
+                        }
+                        AppCommand::None
                     } else {
-                        let _ = x;
                         AppCommand::None
                     }
                 }
                 InputEvent::PointerUp { x, y, .. } => {
                     let px = x * renderer.width() as f32;
                     let py = y * renderer.height() as f32;
-                    let was_pressed = renderer.pressed_id.take();
+                    renderer.pressed_id = None;
                     dragging_logs = false;
                     dirty = true;
-                    if let Some((id, action)) = renderer.hit_test(px, py) {
-                        if was_pressed == Some(id) {
-                            app.handle_action(action)
+                    if let Some((down_id, down_x, down_y, down_action)) = pressed_down.take() {
+                        let moved = ((px - down_x).powi(2) + (py - down_y).powi(2)).sqrt();
+                        let same_target = renderer
+                            .hit_test(px, py)
+                            .is_some_and(|(up_id, _)| up_id == down_id);
+                        // Fire if still on target OR if touch lift jitter stayed within 48px.
+                        if same_target || moved <= 48.0 {
+                            app.handle_action(down_action)
                         } else {
                             AppCommand::None
                         }
@@ -2006,6 +2179,8 @@ pub fn run_framebuffer_gui(
             match cmd {
                 AppCommand::None => {}
                 AppCommand::StartLinuxSuite => {
+                    renderer.render(app, evdev.mouse_cursor());
+                    fb.present_rgba(renderer.data());
                     let req = app.build_run_request();
                     let tx_clone = tx.clone();
                     thread::spawn(move || {
@@ -2014,6 +2189,15 @@ pub fn run_framebuffer_gui(
                     dirty = true;
                 }
                 AppCommand::ExecutePower(action) => {
+                    let msg = match action {
+                        PowerAction::RebootToMemtest => "Arming MemTest86+ and rebooting...",
+                        PowerAction::RebootToVentoy => "Arming Ventoy ISO boot and rebooting...",
+                        PowerAction::RebootToBios => "Rebooting into BIOS / UEFI...",
+                        PowerAction::RebootNormally => "Rebooting system...",
+                        PowerAction::ShutDown => "Syncing BURNLOG and shutting down...",
+                    };
+                    renderer.render_busy_overlay(app, msg);
+                    fb.present_rgba(renderer.data());
                     pending_power = Some(action);
                     exit_loop = true;
                     break;
