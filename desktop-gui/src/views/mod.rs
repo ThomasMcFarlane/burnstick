@@ -156,7 +156,7 @@ fn updates_button(active: bool) -> El {
                 border_subtle()
             },
         )
-        .on_press(|s: &mut AppState| s.showing_updates = !s.showing_updates)
+        .on_press(|s: &mut AppState| s.toggle_updates())
         .child(text("Updates").font(sans_med(11.5)).color(if active {
             accent()
         } else {

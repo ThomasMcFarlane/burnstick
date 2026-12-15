@@ -1,11 +1,38 @@
 use crate::state::AppState;
 use crate::theme::{
-    accent, bg_selected, danger, danger_bg, h_divider, kv_item, mono, pill, primary_button, sans,
-    sans_med, sans_semi, secondary_button, section_title, success, success_bg, text_muted,
-    text_primary, text_secondary, warn, warn_bg, wrapped_banner, wrapped_text,
+    accent, bg_selected, bg_surface, border_subtle, danger, danger_bg, h_divider, kv_item, mono,
+    pill, primary_button, sans, sans_med, sans_semi, secondary_button, section_title, success,
+    success_bg, text_muted, text_primary, text_secondary, warn, warn_bg, wrapped_banner,
+    wrapped_text,
 };
-use burnstick::updater::{expected_asset_name, TargetKind};
+use burnstick::updater::{expected_asset_name, ReleaseChannel, TargetKind};
 use rune::{col, row, text, El, ScrollSpec};
+
+fn channel_tab(key: &'static str, label: &str, active: bool, channel: ReleaseChannel) -> El {
+    row()
+        .key(key)
+        .role("tab")
+        .focusable(true)
+        .px(12.0)
+        .h(26.0)
+        .radius(6.0)
+        .center()
+        .fill(if active { bg_selected() } else { bg_surface() })
+        .border(
+            1.0,
+            if active {
+                accent().alpha(0.45)
+            } else {
+                border_subtle()
+            },
+        )
+        .on_press(move |s: &mut AppState| s.set_update_channel(channel))
+        .child(
+            text(label.to_string())
+                .font(sans_med(11.5))
+                .color(if active { accent() } else { text_secondary() }),
+        )
+}
 
 /// Self-updater view accessible from the top-right header with or without a selected drive.
 pub fn view(s: &AppState) -> El {
@@ -30,7 +57,7 @@ pub fn view(s: &AppState) -> El {
                         .truncate(),
                 )
                 .child(wrapped_text(
-                    "Check GitHub Releases and install SHA-256 verified Burnstick updates.",
+                    "Automatically checks GitHub Releases and installs SHA-256 verified Stable or Canary builds.",
                     sans(12.5),
                     text_secondary(),
                 )),
@@ -46,6 +73,23 @@ pub fn view(s: &AppState) -> El {
     let target_asset = expected_asset_name(TargetKind::Gui).unwrap_or("Unsupported platform");
     let busy = s.update_checking || s.update_installing;
 
+    let channel_picker = row()
+        .key("updates-channel-picker")
+        .center_y()
+        .gap(6.0)
+        .child(channel_tab(
+            "updates-channel-stable",
+            "Stable",
+            s.update_channel == ReleaseChannel::Stable,
+            ReleaseChannel::Stable,
+        ))
+        .child(channel_tab(
+            "updates-channel-canary",
+            "Canary",
+            s.update_channel == ReleaseChannel::Canary,
+            ReleaseChannel::Canary,
+        ));
+
     let version_row = row()
         .w_full()
         .min_w(0.0)
@@ -57,26 +101,32 @@ pub fn view(s: &AppState) -> El {
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .gap(28.0)
+                .gap(24.0)
                 .center_y()
                 .child(kv_item("CURRENT VERSION", current_ver))
                 .child(kv_item("PLATFORM PACKAGE", target_asset)),
         )
-        .child(secondary_button(
-            "updates-check-btn",
-            if s.update_checking {
-                "Checking..."
-            } else {
-                "Check for Updates"
-            },
-            busy,
-            |s: &mut AppState| s.start_check_updates(),
-        ));
+        .child(
+            row()
+                .center_y()
+                .gap(10.0)
+                .child(channel_picker)
+                .child(secondary_button(
+                    "updates-check-btn",
+                    if s.update_checking {
+                        "Checking..."
+                    } else {
+                        "Check for Updates"
+                    },
+                    busy,
+                    |s: &mut AppState| s.start_check_updates(),
+                )),
+        );
 
     let mut content = col()
         .key("updates-screen")
         .w_full()
-        .max_w(720.0)
+        .max_w(760.0)
         .min_w(0.0)
         .clip_x()
         .py(32.0)
@@ -90,9 +140,17 @@ pub fn view(s: &AppState) -> El {
     if let Some(info) = &s.update_info {
         let status_pill = if info.update_available {
             pill("UPDATE AVAILABLE", accent(), bg_selected())
+        } else if info.is_different_version() {
+            pill("SWITCH CHANNEL", warn(), warn_bg())
         } else {
             pill("UP TO DATE", success(), success_bg())
         };
+
+        let mut badges = row().center_y().gap(8.0);
+        if info.is_prerelease {
+            badges = badges.child(pill("CANARY", warn(), warn_bg()));
+        }
+        badges = badges.child(status_pill);
 
         let release_header = row()
             .w_full()
@@ -108,11 +166,15 @@ pub fn view(s: &AppState) -> El {
                     .clip_x()
                     .gap(3.0)
                     .child(
-                        text(format!("Latest Release: v{}", info.latest_version))
-                            .font(sans_semi(15.0))
-                            .color(text_primary())
-                            .w_full()
-                            .truncate(),
+                        text(format!(
+                            "Latest {} Release: v{}",
+                            info.channel.label(),
+                            info.latest_version
+                        ))
+                        .font(sans_semi(15.0))
+                        .color(text_primary())
+                        .w_full()
+                        .truncate(),
                     )
                     .child(
                         text(format!("Package: {}", info.asset_name))
@@ -122,7 +184,7 @@ pub fn view(s: &AppState) -> El {
                             .truncate(),
                     ),
             )
-            .child(status_pill);
+            .child(badges);
 
         let sha_row = if let Some(digest) = &s.update_verified_sha256 {
             row()
@@ -195,7 +257,29 @@ pub fn view(s: &AppState) -> El {
                 text_secondary(),
             ));
 
-        let install_disabled = !info.update_available || busy;
+        let can_install = info.can_install();
+        let install_disabled = !can_install || busy;
+        let install_btn_label = if s.update_installing {
+            "Installing...".to_string()
+        } else if info.update_available {
+            "Download & Install Update".to_string()
+        } else if info.is_different_version() {
+            format!(
+                "Switch to {} (v{})",
+                info.channel.label(),
+                info.latest_version
+            )
+        } else {
+            "Up to Date".to_string()
+        };
+        let install_hint = if info.update_available {
+            "Download the verified package and install it in place."
+        } else if info.is_different_version() {
+            "Download and install this channel build to switch channels."
+        } else {
+            "You are already running the latest Burnstick release on this channel."
+        };
+
         let install_row = row()
             .w_full()
             .min_w(0.0)
@@ -208,23 +292,11 @@ pub fn view(s: &AppState) -> El {
                     .shrink()
                     .min_w(0.0)
                     .clip_x()
-                    .child(wrapped_text(
-                        if info.update_available {
-                            "Download the verified package and install it in place."
-                        } else {
-                            "You are already running the latest Burnstick release."
-                        },
-                        sans_med(12.0),
-                        text_secondary(),
-                    )),
+                    .child(wrapped_text(install_hint, sans_med(12.0), text_secondary())),
             )
             .child(primary_button(
                 "updates-install-btn",
-                if s.update_installing {
-                    "Installing..."
-                } else {
-                    "Download & Install Update"
-                },
+                install_btn_label,
                 install_disabled,
                 |s: &mut AppState| s.start_install_update(),
             ));
@@ -237,6 +309,16 @@ pub fn view(s: &AppState) -> El {
             .child(h_divider())
             .child(install_row);
     } else {
+        let empty_title = if s.update_checking {
+            format!("Checking {} channel...", s.update_channel.label())
+        } else {
+            "No update data loaded".to_string()
+        };
+        let empty_body = if s.update_checking {
+            "Querying GitHub Releases for the latest package metadata."
+        } else {
+            "Click Check for Updates to retry querying GitHub Releases."
+        };
         content = content.child(
             col()
                 .key("updates-empty-state")
@@ -246,17 +328,13 @@ pub fn view(s: &AppState) -> El {
                 .py(18.0)
                 .gap(6.0)
                 .child(
-                    text("No update check run yet")
+                    text(empty_title)
                         .font(sans_semi(14.0))
                         .color(text_primary())
                         .w_full()
                         .truncate(),
                 )
-                .child(wrapped_text(
-                    "Click Check for Updates to query GitHub Releases for a newer Burnstick desktop build.",
-                    sans(12.5),
-                    text_secondary(),
-                )),
+                .child(wrapped_text(empty_body, sans(12.5), text_secondary())),
         );
     }
 
