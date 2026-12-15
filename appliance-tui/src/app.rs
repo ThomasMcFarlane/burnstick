@@ -2,7 +2,7 @@ use crate::config::{
     write_grub_override_cfg, write_grubenv_next_boot, ActiveRunPlan, BurnstickConfig, RunPhase,
     TestTool, ToolConfig,
 };
-use crate::hardware::HardwareInfo;
+use crate::hardware::{HardwareInfo, SystemTelemetry};
 use crate::iso_boot::{
     ensure_ventoy_mounted, scan_boot_images, write_ventoy_default_image, BootImageEntry,
 };
@@ -107,6 +107,9 @@ pub enum AppAction {
     ExitToShell,
     NewRun,
     ScrollLogs(i16),
+    ScrollLogsX(i16),
+    ToggleLogWrap,
+    ToggleSensorsView,
     ScrollLogsToBottom,
     OpenBootIsos,
     CloseBootIsos,
@@ -133,12 +136,16 @@ pub struct App {
     pub overall_status: Option<String>,
     pub fault_domain: Option<String>,
     pub max_temp_c: Option<i32>,
+    pub telemetry: SystemTelemetry,
+    pub show_sensors: bool,
     pub edac_ce: u64,
     pub edac_ue: u64,
     pub mce_errors: u64,
     pub kernel_hw_errors: u64,
     pub stage_started_at: Option<Instant>,
     pub stage_target_secs: u64,
+    pub log_wrap: bool,
+    pub log_scroll_x: usize,
     pub status_message: String,
 }
 
@@ -172,12 +179,16 @@ impl App {
             overall_status: None,
             fault_domain: None,
             max_temp_c: None,
+            telemetry: SystemTelemetry::default(),
+            show_sensors: false,
             edac_ce: 0,
             edac_ue: 0,
             mce_errors: 0,
             kernel_hw_errors: 0,
             stage_started_at: None,
             stage_target_secs: 0,
+            log_wrap: true,
+            log_scroll_x: 0,
             status_message: "Tap stages to configure, or press Start Burn-In Run.".to_string(),
         }
     }
@@ -410,14 +421,11 @@ impl App {
                     item.detail = detail;
                 }
             }
-            RunnerEvent::Telemetry {
-                max_temp_c,
-                edac_ce,
-                edac_ue,
-            } => {
-                self.max_temp_c = max_temp_c;
-                self.edac_ce = edac_ce;
-                self.edac_ue = edac_ue;
+            RunnerEvent::Telemetry(snap) => {
+                self.max_temp_c = snap.cpu_temp_c;
+                self.edac_ce = snap.edac_ce;
+                self.edac_ue = snap.edac_ue;
+                self.telemetry = *snap;
             }
             RunnerEvent::RunFinished {
                 summary,
@@ -579,11 +587,35 @@ impl App {
                 }
                 AppCommand::None
             }
+            AppAction::ScrollLogsX(delta) => {
+                if matches!(self.mode, AppMode::Running | AppMode::FinalReport) && !self.log_wrap {
+                    if delta >= 0 {
+                        self.log_scroll_x = self.log_scroll_x.saturating_add(delta as usize);
+                    } else {
+                        self.log_scroll_x = self
+                            .log_scroll_x
+                            .saturating_sub(delta.unsigned_abs() as usize);
+                    }
+                }
+                AppCommand::None
+            }
+            AppAction::ToggleLogWrap => {
+                self.log_wrap = !self.log_wrap;
+                if self.log_wrap {
+                    self.log_scroll_x = 0;
+                }
+                AppCommand::None
+            }
+            AppAction::ToggleSensorsView => {
+                self.show_sensors = !self.show_sensors;
+                AppCommand::None
+            }
             AppAction::ScrollLogsToBottom => {
                 if matches!(self.mode, AppMode::Running | AppMode::FinalReport) {
                     if let Some(item) = self.items.get_mut(self.selected_index) {
                         item.scroll_offset = 0;
                     }
+                    self.log_scroll_x = 0;
                 }
                 AppCommand::None
             }

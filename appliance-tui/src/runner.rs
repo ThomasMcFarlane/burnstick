@@ -1,7 +1,7 @@
 use crate::config::{ActiveRunPlan, TestTool, ToolConfig};
 use crate::hardware::{
-    capture_hardware_txt, compute_target_ram_mb, read_edac_counters, read_max_temp_c,
-    write_machine_json, ComponentInventory, HardwareInfo,
+    capture_hardware_txt, compute_target_ram_mb, read_edac_counters, write_machine_json,
+    ComponentInventory, HardwareInfo, SystemTelemetry, TelemetrySampler,
 };
 use crate::time_util::utc_iso8601_now;
 use crate::uefi::{clear_bootnext, MemtestResult};
@@ -60,11 +60,7 @@ pub enum RunnerEvent {
         duration_secs: u64,
         detail: String,
     },
-    Telemetry {
-        max_temp_c: Option<i32>,
-        edac_ce: u64,
-        edac_ue: u64,
-    },
+    Telemetry(Box<SystemTelemetry>),
     RunFinished {
         summary: Box<RunSummary>,
         fault_domain: String,
@@ -277,40 +273,39 @@ pub fn run_linux_suite(mut req: RunRequest, tx: Option<Sender<RunnerEvent>>) -> 
         .spawn()
         .ok();
 
-    // Start 10-second heartbeat + telemetry thread
+    // Start 2-second live telemetry + 10-second heartbeat & telemetry.jsonl thread
     let stop_flag = Arc::new(AtomicBool::new(false));
     let current_stage = Arc::new(Mutex::new("init".to_string()));
     let hb_stop = Arc::clone(&stop_flag);
     let hb_stage = Arc::clone(&current_stage);
     let hb_log_path = run_dir.join("heartbeat.log");
+    let telem_jsonl_path = run_dir.join("telemetry.jsonl");
     let hb_tx = tx.clone();
     let hb_thread = thread::spawn(move || {
+        let mut sampler = TelemetrySampler::new();
         let mut ticks = 0u32;
         loop {
-            let temp = read_max_temp_c();
-            let (ce, ue) = read_edac_counters();
+            let snap = sampler.sample();
             emit(
                 hb_tx.as_ref(),
-                RunnerEvent::Telemetry {
-                    max_temp_c: temp,
-                    edac_ce: ce,
-                    edac_ue: ue,
-                },
+                RunnerEvent::Telemetry(Box::new(snap.clone())),
             );
-            // Write heartbeat immediately on tick 0, then every 10 seconds.
+            // Write heartbeat + full telemetry snapshot immediately on tick 0, then every 10 seconds.
             if ticks.is_multiple_of(5) {
                 let st = hb_stage
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or_else(|_| "unknown".to_string());
-                let temp_str = temp.map_or_else(|| "N/A".to_string(), |c| format!("{c}C"));
+                let ts = utc_iso8601_now();
+                let temp_str = snap
+                    .cpu_temp_c
+                    .map_or_else(|| "N/A".to_string(), |c| format!("{c}C"));
+                let cpu_str = snap
+                    .cpu_usage_pct
+                    .map_or_else(|| "N/A".to_string(), |p| format!("{p}%"));
                 let line = format!(
-                    "{} stage={} max_temp={} edac_ce={} edac_ue={}\n",
-                    utc_iso8601_now(),
-                    st,
-                    temp_str,
-                    ce,
-                    ue
+                    "{ts} stage={st} cpu={cpu_str} ram={}% max_temp={temp_str} edac_ce={} edac_ue={}\n",
+                    snap.ram_usage_pct, snap.edac_ce, snap.edac_ue
                 );
                 if let Ok(mut f) = OpenOptions::new()
                     .create(true)
@@ -319,6 +314,20 @@ pub fn run_linux_suite(mut req: RunRequest, tx: Option<Sender<RunnerEvent>>) -> 
                 {
                     let _ = f.write_all(line.as_bytes());
                     let _ = f.sync_all();
+                }
+                if let Ok(json_line) = serde_json::to_string(&serde_json::json!({
+                    "timestamp": ts,
+                    "stage": st,
+                    "telemetry": snap,
+                })) {
+                    if let Ok(mut f) = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&telem_jsonl_path)
+                    {
+                        let _ = writeln!(f, "{json_line}");
+                        let _ = f.sync_all();
+                    }
                 }
             }
             if hb_stop.load(Ordering::Relaxed) {
