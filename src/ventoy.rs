@@ -208,12 +208,13 @@ pub fn extract_ventoy_payload(tar_gz_bytes: &[u8]) -> Result<VentoyPayload> {
 
 /// Generate `/ventoy/ventoy.json` for the unified Ventoy partition.
 ///
-/// Configures zero auto-select timeout and aliases `/burnstick.efi` as
-/// `Burnstick Hardware Burn-In` alongside all `.iso` files in the single boot menu.
+/// Defaults Ventoy to `/burnstick.efi` (`Burnstick Hardware Burn-In`) with a 1-second
+/// auto-boot timeout so touchscreen-only machines boot straight into the Burnstick GUI.
 pub fn generate_ventoy_json() -> String {
     serde_json::to_string_pretty(&serde_json::json!({
         "control": [
-            { "VTOY_MENU_TIMEOUT": "0" }
+            { "VTOY_DEFAULT_IMAGE": "/burnstick.efi" },
+            { "VTOY_MENU_TIMEOUT": "1" }
         ],
         "menu_alias": [
             {
@@ -630,6 +631,17 @@ pub fn update_ventoy_burnstick_launcher(target_dev: &Path, efi_bytes: &[u8]) -> 
         efi_file.truncate()?;
         efi_file.write_all(efi_bytes)?;
         efi_file.flush()?;
+
+        let ventoy_dir = root
+            .open_dir("ventoy")
+            .or_else(|_| root.create_dir("ventoy"))
+            .context("open or create /ventoy directory")?;
+        let mut json_file = ventoy_dir
+            .create_file("ventoy.json")
+            .context("update /ventoy/ventoy.json")?;
+        json_file.truncate()?;
+        json_file.write_all(generate_ventoy_json().as_bytes())?;
+        json_file.flush()?;
     }
     fs.unmount().context("flush Ventoy filesystem")?;
     sync_file_or_device(&file)?;
@@ -796,7 +808,8 @@ mod tests {
     fn ventoy_configs_have_single_burnstick_entry_and_no_timeout() {
         let json_text = generate_ventoy_json();
         let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
-        assert_eq!(parsed["control"][0]["VTOY_MENU_TIMEOUT"], "0");
+        assert_eq!(parsed["control"][0]["VTOY_DEFAULT_IMAGE"], "/burnstick.efi");
+        assert_eq!(parsed["control"][1]["VTOY_MENU_TIMEOUT"], "1");
         assert_eq!(parsed["menu_alias"][0]["image"], "/burnstick.efi");
         assert_eq!(
             parsed["menu_alias"][0]["alias"],
