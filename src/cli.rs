@@ -125,6 +125,10 @@ pub enum Commands {
         /// Check for updates without downloading or installing.
         #[arg(long)]
         check: bool,
+
+        /// Release channel to query (`stable` or `canary`). Defaults to the running build's channel.
+        #[arg(long, value_parser = ["stable", "canary"])]
+        channel: Option<String>,
     },
 }
 
@@ -252,14 +256,21 @@ mod tests {
     fn parses_update_subcommand_flags() {
         let cli = Cli::try_parse_from(["burnstick", "update"]).expect("parse update");
         match cli.command {
-            Commands::Update { check } => assert!(!check),
+            Commands::Update { check, channel } => {
+                assert!(!check);
+                assert!(channel.is_none());
+            }
             other => panic!("unexpected command: {other:?}"),
         }
 
         let cli_check =
-            Cli::try_parse_from(["burnstick", "update", "--check"]).expect("parse update --check");
+            Cli::try_parse_from(["burnstick", "update", "--check", "--channel", "canary"])
+                .expect("parse update --check --channel canary");
         match cli_check.command {
-            Commands::Update { check } => assert!(check),
+            Commands::Update { check, channel } => {
+                assert!(check);
+                assert_eq!(channel.as_deref(), Some("canary"));
+            }
             other => panic!("unexpected command: {other:?}"),
         }
     }

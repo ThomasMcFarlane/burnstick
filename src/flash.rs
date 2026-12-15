@@ -428,7 +428,12 @@ fn acquire_raw_image_spec(image: Option<&str>, dest: &mut File) -> Result<()> {
             Ok(())
         }
         None => {
-            let base = format!("{DEFAULT_RELEASE_REPO}/releases/latest/download");
+            let pkg_ver = env!("CARGO_PKG_VERSION");
+            let base = if pkg_ver.contains('-') {
+                format!("{DEFAULT_RELEASE_REPO}/releases/download/v{pkg_ver}")
+            } else {
+                format!("{DEFAULT_RELEASE_REPO}/releases/latest/download")
+            };
             let img_url = format!("{base}/{DEFAULT_IMAGE_ASSET}");
             let sums_url = format!("{base}/SHA256SUMS.txt");
 

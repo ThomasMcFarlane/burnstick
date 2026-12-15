@@ -105,9 +105,15 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Commands::Update { check } => {
-            let info = updater::check_for_updates(TargetKind::Cli)?;
+        Commands::Update { check, channel } => {
+            let selected_channel = match channel.as_deref() {
+                Some("stable") => updater::ReleaseChannel::Stable,
+                Some("canary") => updater::ReleaseChannel::Canary,
+                _ => updater::ReleaseChannel::default_for_version(env!("CARGO_PKG_VERSION")),
+            };
+            let info = updater::check_for_updates_on_channel(TargetKind::Cli, selected_channel)?;
             println!("Current version: {}", info.current_version);
+            println!("Channel:         {}", selected_channel.label());
             println!(
                 "Latest release:  {} ({})",
                 info.latest_version, info.tag_name
@@ -116,16 +122,23 @@ fn run(cli: Cli) -> Result<()> {
                 println!("Release URL:     {}", info.release_url);
             }
 
-            if !info.update_available {
+            if !info.can_install() {
                 println!("Burnstick is already up to date.");
                 return Ok(());
             }
 
             if check {
-                println!(
-                    "Update available: {} -> {} ({}).",
-                    info.current_version, info.latest_version, info.asset_name
-                );
+                if info.update_available {
+                    println!(
+                        "Update available: {} -> {} ({}).",
+                        info.current_version, info.latest_version, info.asset_name
+                    );
+                } else {
+                    println!(
+                        "Channel switch available: {} -> {} ({}).",
+                        info.current_version, info.latest_version, info.asset_name
+                    );
+                }
                 if !info.release_notes.trim().is_empty() {
                     println!("\nRelease notes:\n{}", info.release_notes.trim());
                 }

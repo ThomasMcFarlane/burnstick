@@ -13,6 +13,7 @@ GUI_BIN="$1"
 CLI_BIN="$2"
 APP_DIR="$3"
 VERSION="${4:-0.4.0}"
+BUNDLE_VERSION="${VERSION%%-*}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FAVICON="${REPO_ROOT}/favicon.png"
@@ -61,7 +62,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key>
   <string>${VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>${VERSION}</string>
+  <string>${BUNDLE_VERSION}</string>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.utilities</string>
   <key>LSMinimumSystemVersion</key>

@@ -5,12 +5,43 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-/// GitHub Releases API endpoint for the latest Burnstick release.
+/// GitHub Releases API endpoint for the latest stable Burnstick release.
 pub const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/ThomasMcFarlane/burnstick/releases/latest";
 
+/// GitHub Releases API endpoint listing recent releases (including Canary pre-releases).
+pub const GITHUB_RELEASES_API: &str =
+    "https://api.github.com/repos/ThomasMcFarlane/burnstick/releases?per_page=20";
+
 /// Asset filename containing SHA-256 digests for release artifacts.
 pub const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+
+/// Release update channel (`Stable` or `Canary`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ReleaseChannel {
+    #[default]
+    Stable,
+    Canary,
+}
+
+impl ReleaseChannel {
+    /// Choose the default channel for a running version (`Canary` for prereleases containing `-`).
+    pub fn default_for_version(version: &str) -> Self {
+        if version.contains('-') {
+            Self::Canary
+        } else {
+            Self::Stable
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Canary => "Canary",
+        }
+    }
+}
 
 /// Metadata describing an available or current Burnstick release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,11 +50,28 @@ pub struct UpdateInfo {
     pub latest_version: String,
     pub tag_name: String,
     pub update_available: bool,
+    #[serde(default)]
+    pub channel: ReleaseChannel,
+    #[serde(default)]
+    pub is_prerelease: bool,
     pub release_notes: String,
     pub release_url: String,
     pub asset_name: String,
     pub asset_url: String,
     pub checksums_url: Option<String>,
+}
+
+impl UpdateInfo {
+    /// Return `true` when the target release differs from the running version
+    /// (including switching channels between Stable and Canary).
+    pub fn is_different_version(&self) -> bool {
+        normalize_version(&self.current_version) != normalize_version(&self.latest_version)
+    }
+
+    /// Return `true` when this release can be installed (either newer or a channel switch).
+    pub fn can_install(&self) -> bool {
+        self.update_available || self.is_different_version()
+    }
 }
 
 /// Target binary type to check and update.
@@ -36,6 +84,10 @@ pub enum TargetKind {
 #[derive(Deserialize)]
 struct GitHubRelease {
     tag_name: String,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    draft: bool,
     #[serde(default)]
     html_url: String,
     #[serde(default)]
@@ -88,11 +140,67 @@ pub fn parse_semver(version: &str) -> Result<(u64, u64, u64)> {
     Ok((major, minor, patch))
 }
 
-/// Return `true` when `latest` is strictly newer than `current`.
+fn normalize_version(version: &str) -> String {
+    let trimmed = version.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn split_prerelease(version: &str) -> Option<String> {
+    let norm = normalize_version(version);
+    let without_build = norm.split('+').next().unwrap_or("");
+    without_build
+        .split_once('-')
+        .map(|(_, pre)| pre.to_string())
+}
+
+fn compare_prerelease(a: &Option<String>, b: &Option<String>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(pa), Some(pb)) => {
+            let mut ia = pa.split('.');
+            let mut ib = pb.split('.');
+            loop {
+                match (ia.next(), ib.next()) {
+                    (None, None) => return Ordering::Equal,
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(sa), Some(sb)) => {
+                        let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                            (Ok(na), Ok(nb)) => na.cmp(&nb),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            (Err(_), Err(_)) => sa.cmp(sb),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Return `true` when `latest` is strictly newer than `current` (including pre-release ordering).
 pub fn is_newer_version(current: &str, latest: &str) -> Result<bool> {
     let current_tuple = parse_semver(current)?;
     let latest_tuple = parse_semver(latest)?;
-    Ok(latest_tuple > current_tuple)
+    match latest_tuple.cmp(&current_tuple) {
+        std::cmp::Ordering::Greater => Ok(true),
+        std::cmp::Ordering::Less => Ok(false),
+        std::cmp::Ordering::Equal => {
+            let cur_pre = split_prerelease(current);
+            let lat_pre = split_prerelease(latest);
+            Ok(compare_prerelease(&lat_pre, &cur_pre) == std::cmp::Ordering::Greater)
+        }
+    }
 }
 
 /// Return the expected GitHub Release asset filename for the given target, OS, and architecture.
@@ -116,25 +224,15 @@ pub fn expected_asset_name(target: TargetKind) -> Result<&'static str> {
     expected_asset_name_for(target, std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// Parse GitHub Releases API JSON into an [`UpdateInfo`] for the specified version and platform.
-pub fn parse_release_json(
-    api_json: &str,
+fn release_to_update_info(
+    release: GitHubRelease,
     current_version: &str,
+    channel: ReleaseChannel,
     target: TargetKind,
     os: &str,
     arch: &str,
 ) -> Result<UpdateInfo> {
-    let release: GitHubRelease =
-        serde_json::from_str(api_json).context("parse Burnstick GitHub release JSON")?;
-
-    let latest_version = release
-        .tag_name
-        .trim()
-        .strip_prefix('v')
-        .or_else(|| release.tag_name.trim().strip_prefix('V'))
-        .unwrap_or(release.tag_name.trim())
-        .to_string();
-
+    let latest_version = normalize_version(&release.tag_name);
     let update_available = is_newer_version(current_version, &release.tag_name)?;
     let expected_name = expected_asset_name_for(target, os, arch)?;
 
@@ -160,6 +258,8 @@ pub fn parse_release_json(
         latest_version,
         tag_name: release.tag_name,
         update_available,
+        channel,
+        is_prerelease: release.prerelease,
         release_notes: release.body.unwrap_or_default(),
         release_url: release.html_url,
         asset_name: asset.name,
@@ -168,24 +268,108 @@ pub fn parse_release_json(
     })
 }
 
-/// Query GitHub Releases for the latest Burnstick release and compare it with the running version.
-pub fn check_for_updates(target: TargetKind) -> Result<UpdateInfo> {
-    let resp = ureq::get(GITHUB_LATEST_RELEASE_API)
+/// Parse GitHub Releases API JSON (single release object) into an [`UpdateInfo`].
+pub fn parse_release_json(
+    api_json: &str,
+    current_version: &str,
+    target: TargetKind,
+    os: &str,
+    arch: &str,
+) -> Result<UpdateInfo> {
+    let release: GitHubRelease =
+        serde_json::from_str(api_json).context("parse Burnstick GitHub release JSON")?;
+    let channel = if release.prerelease {
+        ReleaseChannel::Canary
+    } else {
+        ReleaseChannel::Stable
+    };
+    release_to_update_info(release, current_version, channel, target, os, arch)
+}
+
+/// Parse GitHub Releases list API JSON and select the appropriate release for `channel`.
+pub fn parse_releases_list_json(
+    api_json: &str,
+    current_version: &str,
+    channel: ReleaseChannel,
+    target: TargetKind,
+    os: &str,
+    arch: &str,
+) -> Result<UpdateInfo> {
+    let releases: Vec<GitHubRelease> =
+        serde_json::from_str(api_json).context("parse Burnstick GitHub releases list JSON")?;
+
+    let non_drafts: Vec<GitHubRelease> = releases.into_iter().filter(|r| !r.draft).collect();
+    let selected = match channel {
+        ReleaseChannel::Stable => non_drafts.into_iter().find(|r| !r.prerelease),
+        ReleaseChannel::Canary => {
+            // Prefer the newest pre-release if one exists, or the newest release overall if
+            // Stable is ahead of all pre-releases.
+            non_drafts.into_iter().max_by(|a, b| {
+                let sa = parse_semver(&a.tag_name).unwrap_or((0, 0, 0));
+                let sb = parse_semver(&b.tag_name).unwrap_or((0, 0, 0));
+                sa.cmp(&sb).then_with(|| {
+                    compare_prerelease(
+                        &split_prerelease(&a.tag_name),
+                        &split_prerelease(&b.tag_name),
+                    )
+                })
+            })
+        }
+    }
+    .ok_or_else(|| anyhow!("no {} release found on GitHub", channel.label()))?;
+
+    release_to_update_info(selected, current_version, channel, target, os, arch)
+}
+
+/// Query GitHub Releases for the latest Burnstick release on the given channel.
+pub fn check_for_updates_on_channel(
+    target: TargetKind,
+    channel: ReleaseChannel,
+) -> Result<UpdateInfo> {
+    let url = match channel {
+        ReleaseChannel::Stable => GITHUB_LATEST_RELEASE_API,
+        ReleaseChannel::Canary => GITHUB_RELEASES_API,
+    };
+
+    let resp = ureq::get(url)
         .set("User-Agent", &user_agent())
         .set("Accept", "application/vnd.github+json")
         .call()
-        .context("fetch latest Burnstick release metadata from GitHub")?;
+        .with_context(|| {
+            format!(
+                "fetch {} Burnstick release metadata from GitHub",
+                channel.label()
+            )
+        })?;
 
     let body = resp
         .into_string()
         .context("read Burnstick release API response")?;
 
-    parse_release_json(
-        &body,
-        env!("CARGO_PKG_VERSION"),
+    match channel {
+        ReleaseChannel::Stable => parse_release_json(
+            &body,
+            env!("CARGO_PKG_VERSION"),
+            target,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        ),
+        ReleaseChannel::Canary => parse_releases_list_json(
+            &body,
+            env!("CARGO_PKG_VERSION"),
+            ReleaseChannel::Canary,
+            target,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        ),
+    }
+}
+
+/// Query GitHub Releases using the default channel for the running version.
+pub fn check_for_updates(target: TargetKind) -> Result<UpdateInfo> {
+    check_for_updates_on_channel(
         target,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
+        ReleaseChannel::default_for_version(env!("CARGO_PKG_VERSION")),
     )
 }
 
@@ -570,6 +754,20 @@ mod tests {
         assert!(!is_newer_version("0.4.0", "v0.4.0").unwrap());
         assert!(!is_newer_version("0.4.1", "0.4.0").unwrap());
         assert!(!is_newer_version("0.10.0", "0.4.1").unwrap());
+
+        assert!(is_newer_version("0.4.5", "0.5.0-canary.1").unwrap());
+        assert!(is_newer_version("0.5.0-canary.1", "0.5.0-canary.2").unwrap());
+        assert!(is_newer_version("0.5.0-canary.2", "0.5.0").unwrap());
+        assert!(!is_newer_version("0.5.0", "0.5.0-canary.1").unwrap());
+        assert!(!is_newer_version("0.5.0-canary.1", "0.5.0-canary.1").unwrap());
+        assert_eq!(
+            ReleaseChannel::default_for_version("0.5.0-canary.1"),
+            ReleaseChannel::Canary
+        );
+        assert_eq!(
+            ReleaseChannel::default_for_version("0.4.5"),
+            ReleaseChannel::Stable
+        );
 
         assert!(parse_semver("0.4").is_err());
         assert!(parse_semver("v0.4.0.1").is_err());

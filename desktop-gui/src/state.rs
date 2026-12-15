@@ -7,8 +7,8 @@ use burnstick::logs::{
     MachineInfo, MachineReport, MemtestResult, RunReport, RunSummary, StageResult,
 };
 use burnstick::updater::{
-    apply_update, check_for_updates, compute_file_sha256, download_and_verify_update, TargetKind,
-    UpdateInfo,
+    apply_update, check_for_updates_on_channel, compute_file_sha256, download_and_verify_update,
+    ReleaseChannel, TargetKind, UpdateInfo,
 };
 use rune::{Image, ImageCache, TextEdit, Waker};
 use std::path::{Path, PathBuf};
@@ -160,6 +160,7 @@ pub struct AppState {
 
     // Self-updater (available with or without a selected drive)
     pub showing_updates: bool,
+    pub update_channel: ReleaseChannel,
     pub update_checking: bool,
     pub update_installing: bool,
     pub update_info: Option<UpdateInfo>,
@@ -223,6 +224,7 @@ impl Default for AppState {
             log_expanded: true,
             log_selection: LogSelection::ReportTxt,
             showing_updates: false,
+            update_channel: ReleaseChannel::default_for_version(env!("CARGO_PKG_VERSION")),
             update_checking: false,
             update_installing: false,
             update_info: None,
@@ -337,11 +339,24 @@ impl AppState {
                             self.update_verified_sha256 = None;
                             self.update_status = Some(if info.update_available {
                                 format!(
-                                    "Update v{} is available (current: v{}).",
-                                    info.latest_version, info.current_version
+                                    "{} update v{} is available (current: v{}).",
+                                    info.channel.label(),
+                                    info.latest_version,
+                                    info.current_version
+                                )
+                            } else if info.is_different_version() {
+                                format!(
+                                    "{} release v{} is ready to install (current: v{}).",
+                                    info.channel.label(),
+                                    info.latest_version,
+                                    info.current_version
                                 )
                             } else {
-                                format!("Burnstick v{} is up to date.", info.current_version)
+                                format!(
+                                    "Burnstick v{} is up to date on {}.",
+                                    info.current_version,
+                                    info.channel.label()
+                                )
                             });
                             self.update_info = Some(info);
                         }
@@ -638,17 +653,49 @@ impl AppState {
         });
     }
 
+    pub fn toggle_updates(&mut self) {
+        if self.showing_updates {
+            self.showing_updates = false;
+        } else {
+            self.open_updates();
+        }
+    }
+
+    pub fn open_updates(&mut self) {
+        self.showing_updates = true;
+        if !self.update_checking && !self.update_installing {
+            self.start_check_updates();
+        }
+    }
+
+    pub fn set_update_channel(&mut self, channel: ReleaseChannel) {
+        if self.update_channel == channel || self.update_installing {
+            return;
+        }
+        self.update_channel = channel;
+        self.update_info = None;
+        self.update_error = None;
+        self.update_verified_sha256 = None;
+        self.update_checking = false;
+        self.start_check_updates();
+    }
+
     pub fn start_check_updates(&mut self) {
         if self.update_checking || self.update_installing {
             return;
         }
+        let channel = self.update_channel;
         self.update_checking = true;
         self.update_error = None;
-        self.update_status = Some("Checking GitHub Releases for updates...".into());
+        self.update_status = Some(format!(
+            "Checking GitHub Releases ({}) for updates...",
+            channel.label()
+        ));
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         thread::spawn(move || {
-            let res = check_for_updates(TargetKind::Gui).map_err(|e| format!("{e:#}"));
+            let res = check_for_updates_on_channel(TargetKind::Gui, channel)
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send(WorkerEvent::UpdateCheckFinished(res));
             if let Some(w) = waker {
                 w();
@@ -672,7 +719,7 @@ impl AppState {
         let Some(info) = self.update_info.clone() else {
             return;
         };
-        if !info.update_available {
+        if !info.can_install() {
             return;
         }
         self.update_installing = true;
@@ -840,20 +887,23 @@ pub fn scene_updates(s: &mut AppState) {
     s.update_error = None;
     s.update_verified_sha256 = None;
     s.update_status = Some("Update v0.4.2 is available (current: v0.4.1).".into());
+    s.update_channel = ReleaseChannel::Canary;
     s.update_info = Some(UpdateInfo {
         current_version: env!("CARGO_PKG_VERSION").into(),
-        latest_version: "0.4.2".into(),
-        tag_name: "v0.4.2".into(),
+        latest_version: "0.5.0-canary.1".into(),
+        tag_name: "v0.5.0-canary.1".into(),
         update_available: true,
+        channel: ReleaseChannel::Canary,
+        is_prerelease: true,
         release_notes: "Highlights:\n\
-            - Drive-first Rune desktop UI with native macOS layout.\n\
-            - Built-in GitHub Release self-updater with SHA-256 verification.\n\
-            - Improved BURNLOG telemetry and hardware serial reporting."
+            - Pure-Rust flat framebuffer touch GUI with touch-enabled TUI fallback.\n\
+            - Stable and Canary release channel switching with automatic update checks.\n\
+            - Built-in GitHub Release self-updater with SHA-256 verification."
             .into(),
-        release_url: "https://github.com/ThomasMcFarlane/burnstick/releases/tag/v0.4.2".into(),
+        release_url: "https://github.com/ThomasMcFarlane/burnstick/releases/tag/v0.5.0-canary.1".into(),
         asset_name: "Burnstick-macos-aarch64.dmg".into(),
-        asset_url: "https://github.com/ThomasMcFarlane/burnstick/releases/download/v0.4.2/Burnstick-macos-aarch64.dmg".into(),
-        checksums_url: Some("https://github.com/ThomasMcFarlane/burnstick/releases/download/v0.4.2/SHA256SUMS.txt".into()),
+        asset_url: "https://github.com/ThomasMcFarlane/burnstick/releases/download/v0.5.0-canary.1/Burnstick-macos-aarch64.dmg".into(),
+        checksums_url: Some("https://github.com/ThomasMcFarlane/burnstick/releases/download/v0.5.0-canary.1/SHA256SUMS.txt".into()),
     });
 }
 
