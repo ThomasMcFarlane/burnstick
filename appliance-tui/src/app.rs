@@ -3,6 +3,9 @@ use crate::config::{
     TestTool, ToolConfig,
 };
 use crate::hardware::HardwareInfo;
+use crate::iso_boot::{
+    ensure_ventoy_mounted, scan_boot_images, write_ventoy_default_image, BootImageEntry,
+};
 use crate::runner::{RunRequest, RunnerEvent};
 use crate::time_util::utc_run_id_now;
 use crate::uefi::{clear_memtest_nvram_var, parse_memtest_nvram_file, MemtestResult, PowerAction};
@@ -16,6 +19,7 @@ const MAX_LOG_LINES: usize = 500;
 pub enum AppMode {
     Setup,
     EditingValue,
+    BootIsos,
     PowerMenu,
     Running,
     FinalReport,
@@ -104,6 +108,11 @@ pub enum AppAction {
     NewRun,
     ScrollLogs(i16),
     ScrollLogsToBottom,
+    OpenBootIsos,
+    CloseBootIsos,
+    SelectIso(usize),
+    RefreshIsos,
+    BootSelectedIso,
 }
 
 pub struct App {
@@ -111,6 +120,9 @@ pub struct App {
     pub hw: HardwareInfo,
     pub burnlog_dir: PathBuf,
     pub efivars_dir: PathBuf,
+    pub ventoy_dir: PathBuf,
+    pub iso_entries: Vec<BootImageEntry>,
+    pub selected_iso: usize,
     pub profile_name: String,
     pub items: Vec<ToolItemState>,
     pub selected_index: usize,
@@ -147,6 +159,9 @@ impl App {
             hw,
             burnlog_dir,
             efivars_dir,
+            ventoy_dir: PathBuf::from("/mnt/ventoy"),
+            iso_entries: Vec::new(),
+            selected_iso: 0,
             profile_name: cfg.profile.clone(),
             items,
             selected_index: 0,
@@ -237,6 +252,39 @@ impl App {
             memtest_result: self.memtest_result.clone(),
             headless_log: false,
         }
+    }
+
+    pub fn set_ventoy_dir(&mut self, dir: PathBuf) {
+        self.ventoy_dir = dir;
+    }
+
+    pub fn refresh_isos(&mut self) {
+        let _ = ensure_ventoy_mounted(&self.ventoy_dir);
+        self.iso_entries = scan_boot_images(&self.ventoy_dir);
+        if self.selected_iso >= self.iso_entries.len() {
+            self.selected_iso = 0;
+        }
+        if self.iso_entries.is_empty() {
+            self.status_message = "No bootable ISO/IMG/EFI files found on Ventoy partition.".into();
+        } else {
+            self.status_message = format!(
+                "Found {} bootable image(s). Tap an image and press Boot Selected ISO.",
+                self.iso_entries.len()
+            );
+        }
+    }
+
+    pub fn boot_selected_iso(&mut self) -> AppCommand {
+        let Some(entry) = self.iso_entries.get(self.selected_iso).cloned() else {
+            self.status_message = "No ISO selected.".into();
+            return AppCommand::None;
+        };
+        if let Err(e) = write_ventoy_default_image(&self.ventoy_dir, &entry.rel_path, 1) {
+            self.status_message = format!("Failed to arm Ventoy for {}: {e}", entry.name);
+            return AppCommand::None;
+        }
+        self.status_message = format!("Booting {} via Ventoy...", entry.name);
+        AppCommand::ExecutePower(PowerAction::RebootToVentoy)
     }
 
     pub fn apply_preset(&mut self, name: &str) {
@@ -499,7 +547,7 @@ impl App {
                 }
             }
             AppAction::OpenPowerMenu => {
-                if self.mode == AppMode::Setup {
+                if matches!(self.mode, AppMode::Setup | AppMode::BootIsos) {
                     self.mode = AppMode::PowerMenu;
                 }
                 AppCommand::None
@@ -539,6 +587,38 @@ impl App {
                 }
                 AppCommand::None
             }
+            AppAction::OpenBootIsos => {
+                if matches!(self.mode, AppMode::Setup | AppMode::BootIsos) {
+                    self.mode = AppMode::BootIsos;
+                    self.refresh_isos();
+                }
+                AppCommand::None
+            }
+            AppAction::CloseBootIsos => {
+                if self.mode == AppMode::BootIsos {
+                    self.mode = AppMode::Setup;
+                }
+                AppCommand::None
+            }
+            AppAction::SelectIso(idx) => {
+                if idx < self.iso_entries.len() {
+                    self.selected_iso = idx;
+                }
+                AppCommand::None
+            }
+            AppAction::RefreshIsos => {
+                if self.mode == AppMode::BootIsos {
+                    self.refresh_isos();
+                }
+                AppCommand::None
+            }
+            AppAction::BootSelectedIso => {
+                if self.mode == AppMode::BootIsos {
+                    self.boot_selected_iso()
+                } else {
+                    AppCommand::None
+                }
+            }
         }
     }
 
@@ -559,9 +639,34 @@ impl App {
         match self.mode {
             AppMode::Setup => self.handle_setup_key(key),
             AppMode::EditingValue => self.handle_edit_key(key),
+            AppMode::BootIsos => self.handle_boot_isos_key(key),
             AppMode::PowerMenu => self.handle_power_menu_key(key),
             AppMode::Running => self.handle_running_key(key),
             AppMode::FinalReport => self.handle_report_key(key),
+        }
+    }
+
+    fn handle_boot_isos_key(&mut self, key: KeyEvent) -> AppCommand {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.selected_iso > 0 {
+                    self.selected_iso -= 1;
+                }
+                AppCommand::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.selected_iso + 1 < self.iso_entries.len() {
+                    self.selected_iso += 1;
+                }
+                AppCommand::None
+            }
+            KeyCode::Enter => self.handle_action(AppAction::BootSelectedIso),
+            KeyCode::Char('r') | KeyCode::Char('R') => self.handle_action(AppAction::RefreshIsos),
+            KeyCode::Esc | KeyCode::Char('i') | KeyCode::Char('I') => {
+                self.handle_action(AppAction::CloseBootIsos)
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => self.handle_action(AppAction::OpenPowerMenu),
+            _ => AppCommand::None,
         }
     }
 
@@ -595,6 +700,7 @@ impl App {
                 self.handle_action(AppAction::StartRun)
             }
             KeyCode::Char('p') | KeyCode::Char('P') => self.handle_action(AppAction::OpenPowerMenu),
+            KeyCode::Char('i') | KeyCode::Char('I') => self.handle_action(AppAction::OpenBootIsos),
             KeyCode::Char('x') | KeyCode::Char('X') => self.handle_action(AppAction::ExitToShell),
             _ => AppCommand::None,
         }
