@@ -1,0 +1,1891 @@
+use crate::app::{App, AppAction, AppCommand, AppMode, ToolStatus};
+use crate::config::{DisplayRotation, TestTool};
+use crate::evdev_input::{EvdevReader, InputEvent};
+use crate::fb::Framebuffer;
+use crate::runner::{run_linux_suite, RunnerEvent};
+use crate::uefi::PowerAction;
+use fontdue::{Font, FontSettings, Metrics};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, BufWriter};
+use std::path::Path;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+
+static FONT_SANS_REG: &[u8] = include_bytes!("../assets/fonts/LiberationSans-Regular.ttf");
+static FONT_SANS_BOLD: &[u8] = include_bytes!("../assets/fonts/LiberationSans-Bold.ttf");
+static FONT_MONO_REG: &[u8] = include_bytes!("../assets/fonts/LiberationMono-Regular.ttf");
+
+// Flat dark palette matching desktop-gui/src/theme.rs
+const BG_APP: (u8, u8, u8) = (18, 20, 26);
+const BG_HEADER: (u8, u8, u8) = (22, 25, 33);
+const BG_SIDEBAR: (u8, u8, u8) = (21, 24, 31);
+const BG_SURFACE_ALT: (u8, u8, u8) = (32, 37, 49);
+const BG_SURFACE_PRESS: (u8, u8, u8) = (46, 54, 70);
+const BG_INPUT: (u8, u8, u8) = (13, 15, 20);
+const BG_MODAL: (u8, u8, u8) = (24, 28, 37);
+const DIVIDER: (u8, u8, u8, u8) = (226, 232, 240, 24);
+const TEXT_PRIMARY: (u8, u8, u8) = (241, 245, 249);
+const TEXT_SECONDARY: (u8, u8, u8) = (156, 167, 184);
+const TEXT_MUTED: (u8, u8, u8) = (107, 119, 138);
+const ACCENT: (u8, u8, u8) = (56, 189, 248);
+const ACCENT_SOLID: (u8, u8, u8) = (14, 165, 233);
+const ACCENT_PRESS: (u8, u8, u8) = (2, 132, 199);
+const SUCCESS: (u8, u8, u8) = (52, 211, 153);
+const DANGER: (u8, u8, u8) = (248, 113, 113);
+const WARN: (u8, u8, u8) = (251, 191, 36);
+const CONTROL_OFF: (u8, u8, u8) = (58, 66, 84);
+const KNOB_WHITE: (u8, u8, u8) = (248, 250, 252);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum FontKind {
+    SansReg,
+    SansBold,
+    MonoReg,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    kind: FontKind,
+    ch: char,
+    size_q: u16,
+}
+
+struct CachedGlyph {
+    metrics: Metrics,
+    bitmap: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RectF {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl RectF {
+    fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self {
+            x,
+            y,
+            w: w.max(0.0),
+            h: h.max(0.0),
+        }
+    }
+
+    fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+struct HitTarget {
+    id: u32,
+    rect: RectF,
+    action: AppAction,
+}
+
+pub struct GuiRenderer {
+    sans_reg: Font,
+    sans_bold: Font,
+    mono_reg: Font,
+    glyph_cache: HashMap<GlyphKey, CachedGlyph>,
+    pixmap: Pixmap,
+    hit_targets: Vec<HitTarget>,
+    log_area: Option<RectF>,
+    modal_backdrop_action: Option<AppAction>,
+    pressed_id: Option<u32>,
+    next_id: u32,
+}
+
+impl GuiRenderer {
+    pub fn new(width: u32, height: u32) -> Self {
+        let sans_reg = Font::from_bytes(FONT_SANS_REG, FontSettings::default())
+            .expect("embedded LiberationSans-Regular");
+        let sans_bold = Font::from_bytes(FONT_SANS_BOLD, FontSettings::default())
+            .expect("embedded LiberationSans-Bold");
+        let mono_reg = Font::from_bytes(FONT_MONO_REG, FontSettings::default())
+            .expect("embedded LiberationMono-Regular");
+        let pixmap = Pixmap::new(width.max(320), height.max(240)).expect("create gui pixmap");
+        Self {
+            sans_reg,
+            sans_bold,
+            mono_reg,
+            glyph_cache: HashMap::new(),
+            pixmap,
+            hit_targets: Vec::new(),
+            log_area: None,
+            modal_backdrop_action: None,
+            pressed_id: None,
+            next_id: 1,
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.pixmap.width()
+    }
+
+    pub fn height(&self) -> u32 {
+        self.pixmap.height()
+    }
+
+    pub fn data(&self) -> &[u8] {
+        self.pixmap.data()
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        id
+    }
+
+    fn font(&self, kind: FontKind) -> &Font {
+        match kind {
+            FontKind::SansReg => &self.sans_reg,
+            FontKind::SansBold => &self.sans_bold,
+            FontKind::MonoReg => &self.mono_reg,
+        }
+    }
+
+    fn glyph(&mut self, kind: FontKind, ch: char, size: f32) -> &CachedGlyph {
+        let size_q = (size * 2.0).round().clamp(16.0, 200.0) as u16;
+        let key = GlyphKey { kind, ch, size_q };
+        self.glyph_cache.entry(key).or_insert_with(|| {
+            let font = match kind {
+                FontKind::SansReg => &self.sans_reg,
+                FontKind::SansBold => &self.sans_bold,
+                FontKind::MonoReg => &self.mono_reg,
+            };
+            let (metrics, bitmap) = font.rasterize(ch, size_q as f32 / 2.0);
+            CachedGlyph { metrics, bitmap }
+        })
+    }
+
+    fn measure_text(&mut self, kind: FontKind, text: &str, size: f32) -> f32 {
+        let mut width = 0.0;
+        for ch in text.chars() {
+            width += self.glyph(kind, ch, size).metrics.advance_width;
+        }
+        width
+    }
+
+    fn truncate_text(&mut self, kind: FontKind, text: &str, size: f32, max_w: f32) -> String {
+        if max_w <= 4.0 {
+            return String::new();
+        }
+        if self.measure_text(kind, text, size) <= max_w {
+            return text.to_string();
+        }
+        let ell_w = self.measure_text(kind, "...", size);
+        if ell_w >= max_w {
+            return String::new();
+        }
+        let mut out = String::new();
+        let mut w = 0.0;
+        for ch in text.chars() {
+            let cw = self.glyph(kind, ch, size).metrics.advance_width;
+            if w + cw + ell_w > max_w {
+                break;
+            }
+            out.push(ch);
+            w += cw;
+        }
+        out.push_str("...");
+        out
+    }
+
+    fn wrap_text(&mut self, kind: FontKind, text: &str, size: f32, max_w: f32) -> Vec<String> {
+        if max_w <= 12.0 {
+            return vec![];
+        }
+        let mut lines = Vec::new();
+        for paragraph in text.split('\n') {
+            if paragraph.is_empty() {
+                lines.push(String::new());
+                continue;
+            }
+            let mut current = String::new();
+            let mut current_w = 0.0;
+            let space_w = self.glyph(kind, ' ', size).metrics.advance_width;
+
+            for word in paragraph.split_whitespace() {
+                let word_w = self.measure_text(kind, word, size);
+                if current.is_empty() {
+                    if word_w <= max_w {
+                        current.push_str(word);
+                        current_w = word_w;
+                    } else {
+                        let mut part = String::new();
+                        let mut pw = 0.0;
+                        for ch in word.chars() {
+                            let cw = self.glyph(kind, ch, size).metrics.advance_width;
+                            if pw + cw > max_w && !part.is_empty() {
+                                lines.push(part);
+                                part = String::new();
+                                pw = 0.0;
+                            }
+                            part.push(ch);
+                            pw += cw;
+                        }
+                        current = part;
+                        current_w = pw;
+                    }
+                } else if current_w + space_w + word_w <= max_w {
+                    current.push(' ');
+                    current.push_str(word);
+                    current_w += space_w + word_w;
+                } else {
+                    lines.push(current);
+                    if word_w <= max_w {
+                        current = word.to_string();
+                        current_w = word_w;
+                    } else {
+                        let mut part = String::new();
+                        let mut pw = 0.0;
+                        for ch in word.chars() {
+                            let cw = self.glyph(kind, ch, size).metrics.advance_width;
+                            if pw + cw > max_w && !part.is_empty() {
+                                lines.push(part);
+                                part = String::new();
+                                pw = 0.0;
+                            }
+                            part.push(ch);
+                            pw += cw;
+                        }
+                        current = part;
+                        current_w = pw;
+                    }
+                }
+            }
+            if !current.is_empty() {
+                lines.push(current);
+            }
+        }
+        lines
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text(
+        &mut self,
+        kind: FontKind,
+        text: &str,
+        x: f32,
+        y_top: f32,
+        size: f32,
+        color: (u8, u8, u8),
+        max_w: f32,
+    ) {
+        let fitted = self.truncate_text(kind, text, size, max_w);
+        self.draw_text_raw(kind, &fitted, x, y_top, size, color);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_centered(
+        &mut self,
+        kind: FontKind,
+        text: &str,
+        rect: RectF,
+        size: f32,
+        color: (u8, u8, u8),
+    ) {
+        let fitted = self.truncate_text(kind, text, size, (rect.w - 10.0).max(4.0));
+        let tw = self.measure_text(kind, &fitted, size);
+        let x = rect.x + (rect.w - tw) * 0.5;
+        let y = rect.y + (rect.h - size) * 0.5 - size * 0.08;
+        self.draw_text_raw(kind, &fitted, x, y, size, color);
+    }
+
+    fn draw_text_raw(
+        &mut self,
+        kind: FontKind,
+        text: &str,
+        x: f32,
+        y_top: f32,
+        size: f32,
+        color: (u8, u8, u8),
+    ) {
+        let ascent = self
+            .font(kind)
+            .horizontal_line_metrics(size)
+            .map(|m| m.ascent)
+            .unwrap_or(size * 0.8);
+        let baseline = y_top + ascent;
+        let mut pen_x = x;
+        let pw = self.pixmap.width() as i32;
+        let ph = self.pixmap.height() as i32;
+
+        for ch in text.chars() {
+            let (metrics, bitmap) = {
+                let g = self.glyph(kind, ch, size);
+                (g.metrics, g.bitmap.clone())
+            };
+            let gx = (pen_x + metrics.xmin as f32).round() as i32;
+            let gy = (baseline - metrics.height as f32 - metrics.ymin as f32).round() as i32;
+            let data = self.pixmap.data_mut();
+
+            for row in 0..metrics.height {
+                let py = gy + row as i32;
+                if py < 0 || py >= ph {
+                    continue;
+                }
+                let row_off = row * metrics.width;
+                for col in 0..metrics.width {
+                    let px = gx + col as i32;
+                    if px < 0 || px >= pw {
+                        continue;
+                    }
+                    let alpha = bitmap[row_off + col];
+                    if alpha == 0 {
+                        continue;
+                    }
+                    let idx = ((py as usize) * (pw as usize) + (px as usize)) * 4;
+                    if alpha == 255 {
+                        data[idx] = color.0;
+                        data[idx + 1] = color.1;
+                        data[idx + 2] = color.2;
+                        data[idx + 3] = 255;
+                    } else {
+                        let a = alpha as u32;
+                        let inv = 255 - a;
+                        data[idx] = ((color.0 as u32 * a + data[idx] as u32 * inv) / 255) as u8;
+                        data[idx + 1] =
+                            ((color.1 as u32 * a + data[idx + 1] as u32 * inv) / 255) as u8;
+                        data[idx + 2] =
+                            ((color.2 as u32 * a + data[idx + 2] as u32 * inv) / 255) as u8;
+                        data[idx + 3] = 255;
+                    }
+                }
+            }
+            pen_x += metrics.advance_width;
+        }
+    }
+
+    fn fill_rect(&mut self, rect: RectF, rgba: (u8, u8, u8, u8)) {
+        self.fill_rounded_rect(rect, 0.0, rgba);
+    }
+
+    fn fill_rounded_rect(&mut self, rect: RectF, radius: f32, rgba: (u8, u8, u8, u8)) {
+        if rect.w <= 0.5 || rect.h <= 0.5 {
+            return;
+        }
+        let Some(path) = rounded_rect_path(rect, radius) else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(rgba.0, rgba.1, rgba.2, rgba.3);
+        paint.anti_alias = true;
+        self.pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    fn stroke_rounded_rect(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        width: f32,
+        rgba: (u8, u8, u8, u8),
+    ) {
+        if rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let Some(path) = rounded_rect_path(rect, radius) else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(rgba.0, rgba.1, rgba.2, rgba.3);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            ..Stroke::default()
+        };
+        self.pixmap
+            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_button(
+        &mut self,
+        rect: RectF,
+        label: &str,
+        font_size: f32,
+        bg: (u8, u8, u8),
+        bg_press: (u8, u8, u8),
+        fg: (u8, u8, u8),
+        border: Option<(u8, u8, u8, u8)>,
+        radius: f32,
+        action: AppAction,
+    ) {
+        let id = self.alloc_id();
+        let is_pressed = self.pressed_id == Some(id);
+        let fill = if is_pressed { bg_press } else { bg };
+        self.fill_rounded_rect(rect, radius, (fill.0, fill.1, fill.2, 255));
+        if let Some(b) = border {
+            self.stroke_rounded_rect(rect, radius, 1.0, b);
+        }
+        self.draw_text_centered(FontKind::SansBold, label, rect, font_size, fg);
+        self.hit_targets.push(HitTarget { id, rect, action });
+    }
+
+    fn draw_switch(&mut self, rect: RectF, on: bool, action: AppAction) {
+        let id = self.alloc_id();
+        let r = rect.h * 0.5;
+        let track = if on { ACCENT_SOLID } else { CONTROL_OFF };
+        self.fill_rounded_rect(rect, r, (track.0, track.1, track.2, 255));
+        let pad = (rect.h * 0.14).max(3.0);
+        let knob_d = rect.h - pad * 2.0;
+        let knob_x = if on {
+            rect.x + rect.w - pad - knob_d
+        } else {
+            rect.x + pad
+        };
+        self.fill_rounded_rect(
+            RectF::new(knob_x, rect.y + pad, knob_d, knob_d),
+            knob_d * 0.5,
+            (KNOB_WHITE.0, KNOB_WHITE.1, KNOB_WHITE.2, 255),
+        );
+        let hit_rect = RectF::new(rect.x - 8.0, rect.y - 8.0, rect.w + 16.0, rect.h + 16.0);
+        self.hit_targets.push(HitTarget {
+            id,
+            rect: hit_rect,
+            action,
+        });
+    }
+
+    fn draw_tag(
+        &mut self,
+        rect: RectF,
+        label: &str,
+        font_size: f32,
+        fg: (u8, u8, u8),
+        bg_rgba: (u8, u8, u8, u8),
+    ) {
+        self.fill_rounded_rect(rect, 4.0, bg_rgba);
+        self.draw_text_centered(FontKind::SansBold, label, rect, font_size, fg);
+    }
+
+    pub fn render(&mut self, app: &App, mouse_cursor: Option<(f32, f32)>) {
+        self.hit_targets.clear();
+        self.log_area = None;
+        self.modal_backdrop_action = None;
+        self.next_id = 1;
+
+        let w = self.pixmap.width() as f32;
+        let h = self.pixmap.height() as f32;
+        let s = (w / 1180.0).min(h / 720.0).clamp(0.72, 1.85);
+
+        self.pixmap
+            .fill(Color::from_rgba8(BG_APP.0, BG_APP.1, BG_APP.2, 255));
+
+        let header_h = 56.0 * s;
+        let footer_h = 68.0 * s;
+
+        let header_rect = RectF::new(0.0, 0.0, w, header_h);
+        let footer_rect = RectF::new(0.0, h - footer_h, w, footer_h);
+        let body_rect = RectF::new(0.0, header_h, w, (h - header_h - footer_h).max(120.0));
+
+        self.draw_header(app, header_rect, s);
+        self.draw_body(app, body_rect, s);
+        self.draw_footer(app, footer_rect, s);
+
+        match app.mode {
+            AppMode::EditingValue => {
+                self.hit_targets.clear();
+                self.modal_backdrop_action = Some(AppAction::EditCancel);
+                self.draw_keypad_modal(app, w, h, s);
+            }
+            AppMode::PowerMenu => {
+                self.hit_targets.clear();
+                self.modal_backdrop_action = Some(AppAction::ClosePowerMenu);
+                self.draw_power_modal(w, h, s);
+            }
+            _ => {}
+        }
+
+        if let Some((mx, my)) = mouse_cursor {
+            self.draw_mouse_cursor(mx * w, my * h, s);
+        }
+    }
+
+    fn draw_header(&mut self, app: &App, rect: RectF, s: f32) {
+        self.fill_rect(rect, (BG_HEADER.0, BG_HEADER.1, BG_HEADER.2, 255));
+        self.fill_rect(RectF::new(0.0, rect.h - 1.0, rect.w, 1.0), DIVIDER);
+
+        let pad = 18.0 * s;
+        let tag_h = 28.0 * s;
+        let tag_y = (rect.h - tag_h) * 0.5;
+
+        // Flat brand label with subtle accent bar
+        self.fill_rect(
+            RectF::new(0.0, 0.0, 4.0 * s, rect.h),
+            (ACCENT_SOLID.0, ACCENT_SOLID.1, ACCENT_SOLID.2, 255),
+        );
+        self.draw_text(
+            FontKind::SansBold,
+            "BURNSTICK",
+            pad,
+            rect.y + (rect.h - 16.0 * s) * 0.5,
+            16.0 * s,
+            ACCENT,
+            120.0 * s,
+        );
+
+        let brand_end = pad + 112.0 * s;
+        self.fill_rect(
+            RectF::new(brand_end, 14.0 * s, 1.0, rect.h - 28.0 * s),
+            DIVIDER,
+        );
+
+        // Mode status tag on far right
+        let (mode_label, mode_fg, mode_bg) = match app.mode {
+            AppMode::Setup | AppMode::EditingValue => ("SETUP", ACCENT, (56, 189, 248, 32)),
+            AppMode::PowerMenu => ("POWER", WARN, (245, 158, 11, 36)),
+            AppMode::Running => ("RUNNING", WARN, (245, 158, 11, 40)),
+            AppMode::FinalReport => match app.overall_status.as_deref() {
+                Some("PASS") => ("PASS", SUCCESS, (16, 185, 129, 40)),
+                Some("FAIL") => ("FAIL", DANGER, (239, 68, 68, 40)),
+                _ => ("REPORT", WARN, (245, 158, 11, 36)),
+            },
+        };
+        let mode_w = 96.0 * s;
+        let mode_rect = RectF::new(rect.w - pad - mode_w, tag_y, mode_w, tag_h);
+        self.draw_tag(mode_rect, mode_label, 12.5 * s, mode_fg, mode_bg);
+
+        // Profile text left of mode tag
+        let prof_label = format!("Profile: {}", app.profile_name);
+        let prof_w = self
+            .measure_text(FontKind::SansReg, &prof_label, 13.0 * s)
+            .min(160.0 * s);
+        let prof_x = mode_rect.x - 16.0 * s - prof_w;
+        self.draw_text(
+            FontKind::SansReg,
+            &prof_label,
+            prof_x,
+            rect.y + (rect.h - 13.0 * s) * 0.5,
+            13.0 * s,
+            TEXT_SECONDARY,
+            prof_w + 4.0,
+        );
+
+        // Hardware summary + machine ID
+        let mid_x = brand_end + 16.0 * s;
+        let mid_w = (prof_x - mid_x - 16.0 * s).max(40.0);
+        let id_str = format!("ID {}", app.hw.machine_hash);
+        self.draw_text(
+            FontKind::SansBold,
+            &id_str,
+            mid_x,
+            rect.y + 10.0 * s,
+            13.5 * s,
+            WARN,
+            mid_w,
+        );
+        self.draw_text(
+            FontKind::SansReg,
+            &app.hw.summary_line(),
+            mid_x,
+            rect.y + 29.0 * s,
+            12.5 * s,
+            TEXT_SECONDARY,
+            mid_w,
+        );
+    }
+
+    fn draw_body(&mut self, app: &App, area: RectF, s: f32) {
+        let sidebar_w = (area.w * 0.33).clamp(240.0 * s, 410.0 * s);
+        let sidebar = RectF::new(area.x, area.y, sidebar_w, area.h);
+        let detail = RectF::new(
+            area.x + sidebar_w + 1.0,
+            area.y,
+            (area.w - sidebar_w - 1.0).max(200.0),
+            area.h,
+        );
+
+        self.draw_sidebar(app, sidebar, s);
+        self.fill_rect(RectF::new(area.x + sidebar_w, area.y, 1.0, area.h), DIVIDER);
+
+        match app.mode {
+            AppMode::Setup | AppMode::EditingValue | AppMode::PowerMenu => {
+                self.draw_setup_panel(app, detail, s);
+            }
+            AppMode::Running | AppMode::FinalReport => {
+                self.draw_run_panel(app, detail, s);
+            }
+        }
+    }
+
+    fn draw_sidebar(&mut self, app: &App, area: RectF, s: f32) {
+        self.fill_rect(area, (BG_SIDEBAR.0, BG_SIDEBAR.1, BG_SIDEBAR.2, 255));
+
+        let pad_x = 18.0 * s;
+        let head_h = 38.0 * s;
+        self.draw_text(
+            FontKind::SansBold,
+            "TEST STAGES",
+            area.x + pad_x,
+            area.y + 13.0 * s,
+            11.5 * s,
+            TEXT_MUTED,
+            area.w - pad_x * 2.0,
+        );
+        self.fill_rect(RectF::new(area.x, area.y + head_h, area.w, 1.0), DIVIDER);
+
+        let list_y = area.y + head_h + 1.0;
+        let list_h = (area.h - head_h - 1.0).max(60.0);
+        let count = app.items.len().max(1);
+        let row_h = (list_h / count as f32).clamp(48.0 * s, 96.0 * s);
+
+        let is_setup = matches!(
+            app.mode,
+            AppMode::Setup | AppMode::EditingValue | AppMode::PowerMenu
+        );
+
+        for (idx, item) in app.items.iter().enumerate() {
+            let ry = list_y + idx as f32 * row_h;
+            let row_rect = RectF::new(area.x, ry, area.w, row_h);
+            let selected = idx == app.selected_index;
+            let row_id = self.alloc_id();
+            let pressed = self.pressed_id == Some(row_id);
+
+            if pressed {
+                self.fill_rect(
+                    row_rect,
+                    (
+                        BG_SURFACE_PRESS.0,
+                        BG_SURFACE_PRESS.1,
+                        BG_SURFACE_PRESS.2,
+                        255,
+                    ),
+                );
+            } else if selected {
+                self.fill_rect(row_rect, (56, 189, 248, 24));
+                self.fill_rect(
+                    RectF::new(row_rect.x, row_rect.y, 3.0 * s, row_rect.h),
+                    (ACCENT.0, ACCENT.1, ACCENT.2, 255),
+                );
+            }
+
+            // Hairline row separator
+            self.fill_rect(
+                RectF::new(row_rect.x, row_rect.y + row_rect.h - 1.0, row_rect.w, 1.0),
+                DIVIDER,
+            );
+
+            self.hit_targets.push(HitTarget {
+                id: row_id,
+                rect: row_rect,
+                action: AppAction::SelectStage(idx),
+            });
+
+            let right_w = if is_setup { 54.0 * s } else { 82.0 * s };
+            let text_x = row_rect.x + pad_x;
+            let text_w = (row_rect.w - right_w - pad_x * 2.0 - 10.0 * s).max(40.0);
+
+            self.draw_text(
+                FontKind::SansBold,
+                item.config.tool.display_name(),
+                text_x,
+                row_rect.y + row_rect.h * 0.20,
+                15.5 * s,
+                if selected {
+                    TEXT_PRIMARY
+                } else {
+                    (218, 224, 235)
+                },
+                text_w,
+            );
+
+            let sub = if is_setup {
+                if item.config.enabled {
+                    format_stage_value(item.config.tool, item.config.value)
+                } else {
+                    "Disabled".to_string()
+                }
+            } else if !item.detail.is_empty() {
+                item.detail.clone()
+            } else {
+                format_stage_value(item.config.tool, item.config.value)
+            };
+            self.draw_text(
+                FontKind::SansReg,
+                &sub,
+                text_x,
+                row_rect.y + row_rect.h * 0.56,
+                12.5 * s,
+                TEXT_SECONDARY,
+                text_w,
+            );
+
+            if is_setup {
+                let sw_h = 28.0 * s;
+                let sw_w = 50.0 * s;
+                let sw_rect = RectF::new(
+                    row_rect.x + row_rect.w - sw_w - pad_x,
+                    row_rect.y + (row_rect.h - sw_h) * 0.5,
+                    sw_w,
+                    sw_h,
+                );
+                self.draw_switch(sw_rect, item.config.enabled, AppAction::ToggleStage(idx));
+            } else {
+                let (fg, bg) = match item.status {
+                    ToolStatus::Pending => (TEXT_MUTED, (58, 66, 84, 110)),
+                    ToolStatus::Running => (WARN, (245, 158, 11, 40)),
+                    ToolStatus::Pass => (SUCCESS, (16, 185, 129, 40)),
+                    ToolStatus::Fail => (DANGER, (239, 68, 68, 40)),
+                    ToolStatus::Skipped => (ACCENT, (56, 189, 248, 32)),
+                };
+                let badge_h = 26.0 * s;
+                let badge_w = 78.0 * s;
+                let badge_rect = RectF::new(
+                    row_rect.x + row_rect.w - badge_w - pad_x,
+                    row_rect.y + (row_rect.h - badge_h) * 0.5,
+                    badge_w,
+                    badge_h,
+                );
+                self.draw_tag(badge_rect, item.status.badge(), 11.0 * s, fg, bg);
+            }
+        }
+    }
+
+    fn draw_setup_panel(&mut self, app: &App, area: RectF, s: f32) {
+        let pad = 26.0 * s;
+        let inner_x = area.x + pad;
+        let inner_w = area.w - pad * 2.0;
+
+        if let Some(item) = app.items.get(app.selected_index) {
+            // Stage header directly on BG_APP
+            let sw_w = 58.0 * s;
+            let sw_h = 32.0 * s;
+            self.draw_text(
+                FontKind::SansBold,
+                item.config.tool.display_name(),
+                inner_x,
+                area.y + pad,
+                25.0 * s,
+                TEXT_PRIMARY,
+                inner_w - sw_w - 92.0 * s,
+            );
+            let enabled_lbl = if item.config.enabled {
+                "ENABLED"
+            } else {
+                "DISABLED"
+            };
+            self.draw_text(
+                FontKind::SansBold,
+                enabled_lbl,
+                area.x + area.w - pad - sw_w - 86.0 * s,
+                area.y + pad + 8.0 * s,
+                12.5 * s,
+                if item.config.enabled {
+                    SUCCESS
+                } else {
+                    TEXT_MUTED
+                },
+                82.0 * s,
+            );
+            self.draw_switch(
+                RectF::new(area.x + area.w - pad - sw_w, area.y + pad, sw_w, sw_h),
+                item.config.enabled,
+                AppAction::ToggleSelected,
+            );
+
+            // Wrapped description
+            let mut cur_y = area.y + pad + 42.0 * s;
+            let desc_lines = self.wrap_text(
+                FontKind::SansReg,
+                item.config.tool.description(),
+                15.0 * s,
+                inner_w,
+            );
+            for line in desc_lines.iter().take(4) {
+                self.draw_text_raw(
+                    FontKind::SansReg,
+                    line,
+                    inner_x,
+                    cur_y,
+                    15.0 * s,
+                    TEXT_SECONDARY,
+                );
+                cur_y += 22.0 * s;
+            }
+
+            // Hairline divider before controls
+            cur_y += 14.0 * s;
+            self.fill_rect(RectF::new(inner_x, cur_y, inner_w, 1.0), DIVIDER);
+            cur_y += 20.0 * s;
+
+            self.draw_text(
+                FontKind::SansBold,
+                if item.config.tool == TestTool::MemTest86Plus {
+                    "PASSES"
+                } else {
+                    "DURATION"
+                },
+                inner_x,
+                cur_y,
+                11.5 * s,
+                TEXT_MUTED,
+                inner_w,
+            );
+            cur_y += 22.0 * s;
+
+            // Flat stepper bar
+            let ctrl_h = 52.0 * s;
+            let btn_sq = 58.0 * s;
+            let keypad_w = 124.0 * s;
+            let val_w = (inner_w - btn_sq * 2.0 - keypad_w - 24.0 * s).clamp(110.0 * s, 260.0 * s);
+
+            self.draw_button(
+                RectF::new(inner_x, cur_y, btn_sq, ctrl_h),
+                "-",
+                24.0 * s,
+                BG_SURFACE_ALT,
+                BG_SURFACE_PRESS,
+                TEXT_PRIMARY,
+                Some((226, 232, 240, 32)),
+                5.0 * s,
+                AppAction::StepDownSelected,
+            );
+
+            let val_rect = RectF::new(inner_x + btn_sq + 8.0 * s, cur_y, val_w, ctrl_h);
+            self.fill_rounded_rect(val_rect, 5.0 * s, (BG_INPUT.0, BG_INPUT.1, BG_INPUT.2, 255));
+            self.stroke_rounded_rect(val_rect, 5.0 * s, 1.0, (226, 232, 240, 28));
+            let val_str = format!("{} {}", item.config.value, item.config.tool.unit_label());
+            self.draw_text_centered(FontKind::SansBold, &val_str, val_rect, 19.0 * s, WARN);
+            let val_id = self.alloc_id();
+            self.hit_targets.push(HitTarget {
+                id: val_id,
+                rect: val_rect,
+                action: AppAction::StartEditSelected,
+            });
+
+            self.draw_button(
+                RectF::new(val_rect.x + val_rect.w + 8.0 * s, cur_y, btn_sq, ctrl_h),
+                "+",
+                24.0 * s,
+                BG_SURFACE_ALT,
+                BG_SURFACE_PRESS,
+                TEXT_PRIMARY,
+                Some((226, 232, 240, 32)),
+                5.0 * s,
+                AppAction::StepUpSelected,
+            );
+
+            self.draw_button(
+                RectF::new(
+                    val_rect.x + val_rect.w + btn_sq + 16.0 * s,
+                    cur_y,
+                    keypad_w,
+                    ctrl_h,
+                ),
+                "Keypad",
+                14.5 * s,
+                BG_SURFACE_ALT,
+                BG_SURFACE_PRESS,
+                ACCENT,
+                Some((ACCENT.0, ACCENT.1, ACCENT.2, 85)),
+                5.0 * s,
+                AppAction::StartEditSelected,
+            );
+
+            // Flat Presets section anchored near bottom of detail area
+            let preset_section_h = 112.0 * s;
+            let status_h = 38.0 * s;
+            let preset_top = area.y + area.h - pad - status_h - 14.0 * s - preset_section_h;
+
+            self.fill_rect(RectF::new(inner_x, preset_top, inner_w, 1.0), DIVIDER);
+            self.draw_text(
+                FontKind::SansBold,
+                "PRESETS",
+                inner_x,
+                preset_top + 16.0 * s,
+                11.5 * s,
+                TEXT_MUTED,
+                inner_w,
+            );
+
+            let presets = [
+                ("quick", "Quick", "1 pass · 60s stages"),
+                ("standard", "Standard", "4 passes · 30m RAM / 20m CPU"),
+                ("thorough", "Thorough", "8 passes · 2h RAM / 1h CPU"),
+            ];
+            let seg_y = preset_top + 38.0 * s;
+            let seg_h = 66.0 * s;
+            let seg_w = inner_w / 3.0;
+
+            for (i, (key, title, sub)) in presets.iter().enumerate() {
+                let pr = RectF::new(inner_x + i as f32 * seg_w, seg_y, seg_w, seg_h);
+                let active = app.profile_name.eq_ignore_ascii_case(key);
+                let id = self.alloc_id();
+                let pressed = self.pressed_id == Some(id);
+                let bg = if pressed {
+                    (
+                        BG_SURFACE_PRESS.0,
+                        BG_SURFACE_PRESS.1,
+                        BG_SURFACE_PRESS.2,
+                        255,
+                    )
+                } else if active {
+                    (56, 189, 248, 24)
+                } else {
+                    (BG_HEADER.0, BG_HEADER.1, BG_HEADER.2, 255)
+                };
+                self.fill_rect(pr, bg);
+                // Top and bottom hairlines + vertical dividers between segments
+                self.fill_rect(RectF::new(pr.x, pr.y, pr.w, 1.0), DIVIDER);
+                if active {
+                    self.fill_rect(
+                        RectF::new(pr.x, pr.y + pr.h - 2.5 * s, pr.w, 2.5 * s),
+                        (ACCENT.0, ACCENT.1, ACCENT.2, 255),
+                    );
+                } else {
+                    self.fill_rect(RectF::new(pr.x, pr.y + pr.h - 1.0, pr.w, 1.0), DIVIDER);
+                }
+                if i > 0 {
+                    self.fill_rect(RectF::new(pr.x, pr.y, 1.0, pr.h), DIVIDER);
+                }
+
+                self.draw_text(
+                    FontKind::SansBold,
+                    title,
+                    pr.x + 14.0 * s,
+                    pr.y + 13.0 * s,
+                    16.0 * s,
+                    if active { ACCENT } else { TEXT_PRIMARY },
+                    pr.w - 24.0 * s,
+                );
+                self.draw_text(
+                    FontKind::SansReg,
+                    sub,
+                    pr.x + 14.0 * s,
+                    pr.y + 38.0 * s,
+                    12.0 * s,
+                    TEXT_SECONDARY,
+                    pr.w - 24.0 * s,
+                );
+                self.hit_targets.push(HitTarget {
+                    id,
+                    rect: pr,
+                    action: AppAction::ApplyPreset(key),
+                });
+            }
+
+            // Flat left-accent status strip at bottom
+            let banner = RectF::new(inner_x, area.y + area.h - pad - status_h, inner_w, status_h);
+            self.fill_rect(banner, (56, 189, 248, 18));
+            self.fill_rect(
+                RectF::new(banner.x, banner.y, 3.0 * s, banner.h),
+                (ACCENT.0, ACCENT.1, ACCENT.2, 220),
+            );
+            self.draw_text(
+                FontKind::SansReg,
+                &app.status_message,
+                banner.x + 14.0 * s,
+                banner.y + (banner.h - 13.5 * s) * 0.5,
+                13.5 * s,
+                TEXT_PRIMARY,
+                banner.w - 24.0 * s,
+            );
+        }
+    }
+
+    fn draw_run_panel(&mut self, app: &App, area: RectF, s: f32) {
+        let metric_h = 72.0 * s;
+        let banner_h = 40.0 * s;
+
+        // Flat hairline-separated telemetry strip (no nested boxes)
+        let tile_w = area.w / 4.0;
+        let temp_val = app
+            .max_temp_c
+            .map_or_else(|| "N/A".to_string(), |c| format!("{c} C"));
+        let edac_val = format!("{} / {}", app.edac_ce, app.edac_ue);
+        let edac_col = if app.edac_ue > 0 { DANGER } else { SUCCESS };
+        let mce_val = format!("{} / {}", app.mce_errors, app.kernel_hw_errors);
+        let mce_col = if app.mce_errors > 0 || app.kernel_hw_errors > 0 {
+            DANGER
+        } else {
+            SUCCESS
+        };
+        let (time_lbl, time_val, time_col) = if let Some(started) = app.stage_started_at {
+            let elapsed = started.elapsed().as_secs();
+            let rem = app.stage_target_secs.saturating_sub(elapsed);
+            ("STAGE TIMER", format!("{elapsed}s / ~{rem}s"), ACCENT)
+        } else if let Some(ref st) = app.overall_status {
+            let col = if st == "PASS" { SUCCESS } else { DANGER };
+            ("VERDICT", st.clone(), col)
+        } else {
+            ("STAGE TIMER", "Idle".to_string(), TEXT_SECONDARY)
+        };
+
+        let tiles = [
+            ("MAX TEMP", temp_val, WARN),
+            ("EDAC CE / UE", edac_val, edac_col),
+            ("MCE / HW", mce_val, mce_col),
+            (time_lbl, time_val, time_col),
+        ];
+
+        for (i, (lbl, val, col)) in tiles.iter().enumerate() {
+            let tx = area.x + i as f32 * tile_w;
+            if i > 0 {
+                self.fill_rect(
+                    RectF::new(tx, area.y + 12.0 * s, 1.0, metric_h - 24.0 * s),
+                    DIVIDER,
+                );
+            }
+            self.draw_text(
+                FontKind::SansBold,
+                lbl,
+                tx + 18.0 * s,
+                area.y + 14.0 * s,
+                11.0 * s,
+                TEXT_MUTED,
+                tile_w - 28.0 * s,
+            );
+            self.draw_text(
+                FontKind::SansBold,
+                val,
+                tx + 18.0 * s,
+                area.y + 34.0 * s,
+                20.0 * s,
+                *col,
+                tile_w - 28.0 * s,
+            );
+        }
+        self.fill_rect(RectF::new(area.x, area.y + metric_h, area.w, 1.0), DIVIDER);
+
+        // Flat Status / Verdict strip
+        let banner = RectF::new(area.x, area.y + metric_h + 1.0, area.w, banner_h);
+        let (b_text, b_fg, b_bg) =
+            if let (Some(status), Some(fault)) = (&app.overall_status, &app.fault_domain) {
+                let text = if let Some(ref rel) = app.run_dir_rel {
+                    format!("{status} | Fault: {fault} | Saved: BURNLOG/{rel}")
+                } else {
+                    format!("{status} | Fault Isolation: {fault}")
+                };
+                if status == "PASS" {
+                    (text, SUCCESS, (16, 185, 129, 28))
+                } else {
+                    (text, DANGER, (239, 68, 68, 30))
+                }
+            } else {
+                (app.status_message.clone(), ACCENT, (56, 189, 248, 22))
+            };
+        self.fill_rect(banner, b_bg);
+        self.fill_rect(
+            RectF::new(banner.x, banner.y, 3.0 * s, banner.h),
+            (b_fg.0, b_fg.1, b_fg.2, 220),
+        );
+        self.draw_text(
+            FontKind::SansBold,
+            &b_text,
+            banner.x + 18.0 * s,
+            banner.y + (banner.h - 13.5 * s) * 0.5,
+            13.5 * s,
+            b_fg,
+            banner.w - 32.0 * s,
+        );
+        self.fill_rect(
+            RectF::new(area.x, banner.y + banner.h, area.w, 1.0),
+            DIVIDER,
+        );
+
+        // Full-bleed flat Log Header + Log Well
+        let log_top = banner.y + banner.h + 1.0;
+        let head_h = 44.0 * s;
+        self.fill_rect(
+            RectF::new(area.x, log_top, area.w, head_h),
+            (BG_HEADER.0, BG_HEADER.1, BG_HEADER.2, 255),
+        );
+        self.fill_rect(RectF::new(area.x, log_top + head_h, area.w, 1.0), DIVIDER);
+
+        let btn_h = 30.0 * s;
+        let btn_y = log_top + (head_h - btn_h) * 0.5;
+        let btn_w = 66.0 * s;
+        let right_x = area.x + area.w - 14.0 * s;
+
+        self.draw_button(
+            RectF::new(right_x - btn_w, btn_y, btn_w, btn_h),
+            "Live",
+            12.0 * s,
+            BG_SURFACE_ALT,
+            BG_SURFACE_PRESS,
+            ACCENT,
+            Some((ACCENT.0, ACCENT.1, ACCENT.2, 75)),
+            4.0 * s,
+            AppAction::ScrollLogsToBottom,
+        );
+        self.draw_button(
+            RectF::new(right_x - btn_w * 2.0 - 6.0 * s, btn_y, btn_w, btn_h),
+            "Down",
+            12.0 * s,
+            BG_SURFACE_ALT,
+            BG_SURFACE_PRESS,
+            TEXT_PRIMARY,
+            Some((226, 232, 240, 30)),
+            4.0 * s,
+            AppAction::ScrollLogs(-8),
+        );
+        self.draw_button(
+            RectF::new(right_x - btn_w * 3.0 - 12.0 * s, btn_y, btn_w, btn_h),
+            "Up",
+            12.0 * s,
+            BG_SURFACE_ALT,
+            BG_SURFACE_PRESS,
+            TEXT_PRIMARY,
+            Some((226, 232, 240, 30)),
+            4.0 * s,
+            AppAction::ScrollLogs(8),
+        );
+
+        let title_w = (area.w - btn_w * 3.0 - 52.0 * s).max(80.0);
+        if let Some(item) = app.items.get(app.selected_index) {
+            let title = if item.detail.is_empty() {
+                format!("{} Log", item.config.tool.display_name())
+            } else {
+                format!("{} Log ({})", item.config.tool.display_name(), item.detail)
+            };
+            self.draw_text(
+                FontKind::SansBold,
+                &title,
+                area.x + 18.0 * s,
+                log_top + (head_h - 14.5 * s) * 0.5,
+                14.5 * s,
+                TEXT_PRIMARY,
+                title_w,
+            );
+
+            let well = RectF::new(
+                area.x,
+                log_top + head_h + 1.0,
+                area.w,
+                (area.y + area.h - (log_top + head_h + 1.0)).max(40.0),
+            );
+            self.log_area = Some(well);
+            self.fill_rect(well, (BG_INPUT.0, BG_INPUT.1, BG_INPUT.2, 255));
+
+            let font_sz = 13.0 * s;
+            let line_h = 19.0 * s;
+            let visible = ((well.h - 20.0 * s) / line_h).floor().max(1.0) as usize;
+            let total = item.logs.len();
+            let max_scroll = total.saturating_sub(visible);
+            let scroll_from_bottom = (item.scroll_offset as usize).min(max_scroll);
+            let start = max_scroll.saturating_sub(scroll_from_bottom);
+            let end = (start + visible).min(total);
+
+            if item.logs.is_empty() {
+                self.draw_text(
+                    FontKind::MonoReg,
+                    "(No log output yet for this stage)",
+                    well.x + 18.0 * s,
+                    well.y + 14.0 * s,
+                    font_sz,
+                    TEXT_MUTED,
+                    well.w - 36.0 * s,
+                );
+            } else {
+                for (row, line) in item.logs[start..end].iter().enumerate() {
+                    self.draw_text(
+                        FontKind::MonoReg,
+                        line,
+                        well.x + 18.0 * s,
+                        well.y + 12.0 * s + row as f32 * line_h,
+                        font_sz,
+                        TEXT_PRIMARY,
+                        well.w - 36.0 * s,
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_footer(&mut self, app: &App, rect: RectF, s: f32) {
+        self.fill_rect(rect, (BG_HEADER.0, BG_HEADER.1, BG_HEADER.2, 255));
+        self.fill_rect(RectF::new(0.0, rect.y, rect.w, 1.0), DIVIDER);
+
+        let pad = 18.0 * s;
+        let btn_h = 44.0 * s;
+        let btn_y = rect.y + (rect.h - btn_h) * 0.5;
+        let rad = 5.0 * s;
+
+        match app.mode {
+            AppMode::Setup | AppMode::EditingValue | AppMode::PowerMenu => {
+                let start_w = 228.0 * s;
+                let power_w = 172.0 * s;
+                let shell_w = 104.0 * s;
+                self.draw_button(
+                    RectF::new(rect.w - pad - start_w, btn_y, start_w, btn_h),
+                    "Start Burn-In Run",
+                    15.5 * s,
+                    ACCENT_SOLID,
+                    ACCENT_PRESS,
+                    BG_APP,
+                    None,
+                    rad,
+                    AppAction::StartRun,
+                );
+                self.draw_button(
+                    RectF::new(pad, btn_y, power_w, btn_h),
+                    "Power & Reboot",
+                    14.5 * s,
+                    BG_SURFACE_ALT,
+                    BG_SURFACE_PRESS,
+                    WARN,
+                    Some((WARN.0, WARN.1, WARN.2, 75)),
+                    rad,
+                    AppAction::OpenPowerMenu,
+                );
+                self.draw_button(
+                    RectF::new(pad + power_w + 10.0 * s, btn_y, shell_w, btn_h),
+                    "Shell",
+                    14.5 * s,
+                    BG_SURFACE_ALT,
+                    BG_SURFACE_PRESS,
+                    TEXT_SECONDARY,
+                    Some((226, 232, 240, 30)),
+                    rad,
+                    AppAction::ExitToShell,
+                );
+            }
+            AppMode::Running => {
+                let nav_w = 152.0 * s;
+                self.draw_button(
+                    RectF::new(pad, btn_y, nav_w, btn_h),
+                    "Prev Stage",
+                    14.5 * s,
+                    BG_SURFACE_ALT,
+                    BG_SURFACE_PRESS,
+                    TEXT_PRIMARY,
+                    Some((226, 232, 240, 30)),
+                    rad,
+                    AppAction::MoveSelection(-1),
+                );
+                self.draw_button(
+                    RectF::new(pad + nav_w + 10.0 * s, btn_y, nav_w, btn_h),
+                    "Next Stage",
+                    14.5 * s,
+                    BG_SURFACE_ALT,
+                    BG_SURFACE_PRESS,
+                    TEXT_PRIMARY,
+                    Some((226, 232, 240, 30)),
+                    rad,
+                    AppAction::MoveSelection(1),
+                );
+                let hint_x = pad + nav_w * 2.0 + 24.0 * s;
+                self.draw_text(
+                    FontKind::SansReg,
+                    "Tests running automatically. Tap any stage or drag log to inspect.",
+                    hint_x,
+                    rect.y + (rect.h - 13.5 * s) * 0.5,
+                    13.5 * s,
+                    TEXT_SECONDARY,
+                    (rect.w - hint_x - pad).max(40.0),
+                );
+            }
+            AppMode::FinalReport => {
+                let actions = [
+                    (
+                        "New Run",
+                        ACCENT_SOLID,
+                        ACCENT_PRESS,
+                        BG_APP,
+                        None,
+                        AppAction::NewRun,
+                    ),
+                    (
+                        "Shut Down",
+                        (60, 26, 30),
+                        (88, 34, 40),
+                        DANGER,
+                        Some((DANGER.0, DANGER.1, DANGER.2, 95)),
+                        AppAction::ExecutePower(PowerAction::ShutDown),
+                    ),
+                    (
+                        "BIOS / UEFI",
+                        BG_SURFACE_ALT,
+                        BG_SURFACE_PRESS,
+                        TEXT_PRIMARY,
+                        Some((226, 232, 240, 30)),
+                        AppAction::ExecutePower(PowerAction::RebootToBios),
+                    ),
+                    (
+                        "Ventoy",
+                        BG_SURFACE_ALT,
+                        BG_SURFACE_PRESS,
+                        TEXT_PRIMARY,
+                        Some((226, 232, 240, 30)),
+                        AppAction::ExecutePower(PowerAction::RebootToVentoy),
+                    ),
+                    (
+                        "Reboot",
+                        BG_SURFACE_ALT,
+                        BG_SURFACE_PRESS,
+                        TEXT_PRIMARY,
+                        Some((226, 232, 240, 30)),
+                        AppAction::ExecutePower(PowerAction::RebootNormally),
+                    ),
+                    (
+                        "Shell",
+                        BG_SURFACE_ALT,
+                        BG_SURFACE_PRESS,
+                        TEXT_SECONDARY,
+                        Some((226, 232, 240, 30)),
+                        AppAction::ExitToShell,
+                    ),
+                ];
+                let gap = 8.0 * s;
+                let bw = (rect.w - pad * 2.0 - gap * (actions.len() as f32 - 1.0))
+                    / actions.len() as f32;
+                for (i, (lbl, bg, bg_p, fg, border, act)) in actions.into_iter().enumerate() {
+                    self.draw_button(
+                        RectF::new(pad + i as f32 * (bw + gap), btn_y, bw, btn_h),
+                        lbl,
+                        14.0 * s,
+                        bg,
+                        bg_p,
+                        fg,
+                        border,
+                        rad,
+                        act,
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_keypad_modal(&mut self, app: &App, w: f32, h: f32, s: f32) {
+        self.fill_rect(RectF::new(0.0, 0.0, w, h), (8, 10, 14, 190));
+
+        let mw = (400.0 * s).min(w - 32.0);
+        let mh = (490.0 * s).min(h - 32.0);
+        let modal = RectF::new((w - mw) * 0.5, (h - mh) * 0.5, mw, mh);
+        self.fill_rounded_rect(modal, 6.0 * s, (BG_MODAL.0, BG_MODAL.1, BG_MODAL.2, 255));
+        self.stroke_rounded_rect(modal, 6.0 * s, 1.0, (226, 232, 240, 42));
+
+        let pad = 18.0 * s;
+        let (title, unit) = app
+            .items
+            .get(app.selected_index)
+            .map(|i| (i.config.tool.display_name(), i.config.tool.unit_label()))
+            .unwrap_or(("Stage", ""));
+        self.draw_text(
+            FontKind::SansBold,
+            &format!("Edit {title}"),
+            modal.x + pad,
+            modal.y + pad,
+            18.0 * s,
+            TEXT_PRIMARY,
+            modal.w - pad * 2.0,
+        );
+
+        let disp = RectF::new(
+            modal.x + pad,
+            modal.y + pad + 32.0 * s,
+            modal.w - pad * 2.0,
+            52.0 * s,
+        );
+        self.fill_rounded_rect(disp, 4.0 * s, (BG_INPUT.0, BG_INPUT.1, BG_INPUT.2, 255));
+        self.stroke_rounded_rect(disp, 4.0 * s, 1.0, (ACCENT.0, ACCENT.1, ACCENT.2, 120));
+        let shown = if app.edit_buffer.is_empty() {
+            format!("0 {unit}")
+        } else {
+            format!("{}_ {unit}", app.edit_buffer)
+        };
+        self.draw_text_centered(FontKind::SansBold, &shown, disp, 21.0 * s, WARN);
+
+        let grid_y = disp.y + disp.h + 12.0 * s;
+        let footer_h = 48.0 * s;
+        let grid_h = (modal.y + modal.h - pad - footer_h - 12.0 * s - grid_y).max(160.0);
+        let gap = 6.0 * s;
+        let kw = (modal.w - pad * 2.0 - gap * 2.0) / 3.0;
+        let kh = (grid_h - gap * 3.0) / 4.0;
+
+        let keys: [(&str, AppAction); 12] = [
+            ("1", AppAction::EditAppendDigit('1')),
+            ("2", AppAction::EditAppendDigit('2')),
+            ("3", AppAction::EditAppendDigit('3')),
+            ("4", AppAction::EditAppendDigit('4')),
+            ("5", AppAction::EditAppendDigit('5')),
+            ("6", AppAction::EditAppendDigit('6')),
+            ("7", AppAction::EditAppendDigit('7')),
+            ("8", AppAction::EditAppendDigit('8')),
+            ("9", AppAction::EditAppendDigit('9')),
+            ("Clear", AppAction::EditClear),
+            ("0", AppAction::EditAppendDigit('0')),
+            ("Del", AppAction::EditBackspace),
+        ];
+
+        for (idx, (lbl, act)) in keys.into_iter().enumerate() {
+            let row = idx / 3;
+            let col = idx % 3;
+            let kr = RectF::new(
+                modal.x + pad + col as f32 * (kw + gap),
+                grid_y + row as f32 * (kh + gap),
+                kw,
+                kh,
+            );
+            let fg = if lbl == "Clear" || lbl == "Del" {
+                WARN
+            } else {
+                TEXT_PRIMARY
+            };
+            self.draw_button(
+                kr,
+                lbl,
+                19.0 * s,
+                BG_SURFACE_ALT,
+                BG_SURFACE_PRESS,
+                fg,
+                Some((226, 232, 240, 26)),
+                4.0 * s,
+                act,
+            );
+        }
+
+        let fy = modal.y + modal.h - pad - footer_h;
+        let fw = (modal.w - pad * 2.0 - gap) * 0.5;
+        self.draw_button(
+            RectF::new(modal.x + pad, fy, fw, footer_h),
+            "Cancel",
+            15.0 * s,
+            BG_SURFACE_ALT,
+            BG_SURFACE_PRESS,
+            TEXT_SECONDARY,
+            Some((226, 232, 240, 28)),
+            4.0 * s,
+            AppAction::EditCancel,
+        );
+        self.draw_button(
+            RectF::new(modal.x + pad + fw + gap, fy, fw, footer_h),
+            "Apply",
+            15.0 * s,
+            ACCENT_SOLID,
+            ACCENT_PRESS,
+            BG_APP,
+            None,
+            4.0 * s,
+            AppAction::EditConfirm,
+        );
+    }
+
+    fn draw_power_modal(&mut self, w: f32, h: f32, s: f32) {
+        self.fill_rect(RectF::new(0.0, 0.0, w, h), (8, 10, 14, 190));
+
+        let mw = (440.0 * s).min(w - 32.0);
+        let mh = (430.0 * s).min(h - 32.0);
+        let modal = RectF::new((w - mw) * 0.5, (h - mh) * 0.5, mw, mh);
+        self.fill_rounded_rect(modal, 6.0 * s, (BG_MODAL.0, BG_MODAL.1, BG_MODAL.2, 255));
+        self.stroke_rounded_rect(modal, 6.0 * s, 1.0, (226, 232, 240, 42));
+
+        let pad = 20.0 * s;
+        self.draw_text(
+            FontKind::SansBold,
+            "Power & Reboot",
+            modal.x + pad,
+            modal.y + pad,
+            19.0 * s,
+            TEXT_PRIMARY,
+            modal.w - pad * 2.0,
+        );
+        self.fill_rect(
+            RectF::new(modal.x, modal.y + pad + 32.0 * s, modal.w, 1.0),
+            DIVIDER,
+        );
+
+        let items = [
+            (
+                "Shut Down",
+                (60, 26, 30),
+                (88, 34, 40),
+                DANGER,
+                AppAction::ExecutePower(PowerAction::ShutDown),
+            ),
+            (
+                "Reboot to BIOS / UEFI",
+                BG_MODAL,
+                BG_SURFACE_PRESS,
+                TEXT_PRIMARY,
+                AppAction::ExecutePower(PowerAction::RebootToBios),
+            ),
+            (
+                "Reboot to Ventoy",
+                BG_MODAL,
+                BG_SURFACE_PRESS,
+                TEXT_PRIMARY,
+                AppAction::ExecutePower(PowerAction::RebootToVentoy),
+            ),
+            (
+                "Reboot Normally",
+                BG_MODAL,
+                BG_SURFACE_PRESS,
+                TEXT_PRIMARY,
+                AppAction::ExecutePower(PowerAction::RebootNormally),
+            ),
+            (
+                "Exit to Shell (/bin/sh)",
+                BG_MODAL,
+                BG_SURFACE_PRESS,
+                TEXT_SECONDARY,
+                AppAction::ExitToShell,
+            ),
+            (
+                "Cancel",
+                BG_HEADER,
+                BG_SURFACE_PRESS,
+                ACCENT,
+                AppAction::ClosePowerMenu,
+            ),
+        ];
+
+        let list_y = modal.y + pad + 33.0 * s;
+        let bh = ((modal.y + modal.h - list_y) / items.len() as f32).clamp(44.0 * s, 62.0 * s);
+
+        for (i, (lbl, bg, bg_p, fg, act)) in items.into_iter().enumerate() {
+            let rr = RectF::new(modal.x + 1.0, list_y + i as f32 * bh, modal.w - 2.0, bh);
+            self.draw_button(rr, lbl, 15.5 * s, bg, bg_p, fg, None, 0.0, act);
+            if i + 1 < 6 {
+                self.fill_rect(RectF::new(rr.x, rr.y + rr.h - 1.0, rr.w, 1.0), DIVIDER);
+            }
+        }
+    }
+
+    fn draw_mouse_cursor(&mut self, x: f32, y: f32, s: f32) {
+        let mut pb = PathBuilder::new();
+        pb.move_to(x, y);
+        pb.line_to(x, y + 18.0 * s);
+        pb.line_to(x + 5.0 * s, y + 14.0 * s);
+        pb.line_to(x + 13.0 * s, y + 13.0 * s);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            let mut fill = Paint::default();
+            fill.set_color_rgba8(248, 250, 252, 255);
+            fill.anti_alias = true;
+            self.pixmap
+                .fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+            let mut stroke = Paint::default();
+            stroke.set_color_rgba8(18, 20, 26, 255);
+            stroke.anti_alias = true;
+            self.pixmap.stroke_path(
+                &path,
+                &stroke,
+                &Stroke {
+                    width: 1.5,
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn hit_test(&self, px: f32, py: f32) -> Option<(u32, AppAction)> {
+        for target in self.hit_targets.iter().rev() {
+            if target.rect.contains(px, py) {
+                return Some((target.id, target.action.clone()));
+            }
+        }
+        None
+    }
+
+    pub fn save_png(&self, path: &Path) -> io::Result<()> {
+        let file = File::create(path)?;
+        let w = BufWriter::new(file);
+        let mut encoder = png::Encoder::new(w, self.pixmap.width(), self.pixmap.height());
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        writer
+            .write_image_data(self.pixmap.data())
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+}
+
+fn rounded_rect_path(rect: RectF, radius: f32) -> Option<tiny_skia::Path> {
+    let r = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
+    let x0 = rect.x;
+    let y0 = rect.y;
+    let x1 = rect.x + rect.w;
+    let y1 = rect.y + rect.h;
+    let mut pb = PathBuilder::new();
+    if r <= 0.1 {
+        pb.move_to(x0, y0);
+        pb.line_to(x1, y0);
+        pb.line_to(x1, y1);
+        pb.line_to(x0, y1);
+        pb.close();
+    } else {
+        let k = r * 0.552_284_8;
+        pb.move_to(x0 + r, y0);
+        pb.line_to(x1 - r, y0);
+        pb.cubic_to(x1 - r + k, y0, x1, y0 + r - k, x1, y0 + r);
+        pb.line_to(x1, y1 - r);
+        pb.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
+        pb.line_to(x0 + r, y1);
+        pb.cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r);
+        pb.line_to(x0, y0 + r);
+        pb.cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0);
+        pb.close();
+    }
+    pb.finish()
+}
+
+fn format_stage_value(tool: TestTool, value: u64) -> String {
+    match tool {
+        TestTool::MemTest86Plus => {
+            if value == 1 {
+                "1 pass".to_string()
+            } else {
+                format!("{value} passes")
+            }
+        }
+        _ => {
+            if value >= 3600 && value.is_multiple_of(3600) {
+                format!("{}h", value / 3600)
+            } else if value >= 60 && value.is_multiple_of(60) {
+                format!("{}m", value / 60)
+            } else {
+                format!("{value}s")
+            }
+        }
+    }
+}
+
+pub fn run_framebuffer_gui(
+    app: &mut App,
+    should_auto_resume: bool,
+    rotation: DisplayRotation,
+) -> io::Result<Option<PowerAction>> {
+    let mut fb = Framebuffer::open("/dev/fb0", rotation)?;
+    let (lw, lh) = fb.logical_size();
+    let mut renderer = GuiRenderer::new(lw, lh);
+    let mut evdev = EvdevReader::new(rotation, true, lw, lh);
+
+    let (tx, rx) = mpsc::channel::<RunnerEvent>();
+    if should_auto_resume {
+        let req = app.build_run_request();
+        let tx_clone = tx.clone();
+        thread::spawn(move || {
+            run_linux_suite(req, Some(tx_clone));
+        });
+    }
+
+    let mut dirty = true;
+    let mut last_tick = Instant::now();
+    let mut dragging_logs = false;
+    let mut drag_last_y = 0.0f32;
+    let mut drag_accum = 0.0f32;
+    let mut pending_power: Option<PowerAction> = None;
+
+    loop {
+        while let Ok(ev) = rx.try_recv() {
+            app.apply_runner_event(ev);
+            dirty = true;
+        }
+
+        if app.mode == AppMode::Running && last_tick.elapsed() >= Duration::from_secs(1) {
+            dirty = true;
+            last_tick = Instant::now();
+        }
+
+        if dirty {
+            renderer.render(app, evdev.mouse_cursor());
+            fb.present_rgba(renderer.data());
+            dirty = false;
+        }
+
+        let events = evdev.poll();
+        if events.is_empty() {
+            thread::sleep(Duration::from_millis(16));
+            continue;
+        }
+
+        let mut exit_loop = false;
+        for ev in events {
+            let cmd = match ev {
+                InputEvent::Key(key) => {
+                    dirty = true;
+                    app.handle_key(key)
+                }
+                InputEvent::ScrollWheel(delta) => {
+                    dirty = true;
+                    app.handle_action(AppAction::ScrollLogs((delta * 4) as i16))
+                }
+                InputEvent::PointerDown { x, y, .. } => {
+                    let px = x * renderer.width() as f32;
+                    let py = y * renderer.height() as f32;
+                    if let Some((id, _)) = renderer.hit_test(px, py) {
+                        renderer.pressed_id = Some(id);
+                        dragging_logs = false;
+                        dirty = true;
+                    } else if renderer.log_area.is_some_and(|r| r.contains(px, py)) {
+                        dragging_logs = true;
+                        drag_last_y = py;
+                        drag_accum = 0.0;
+                    } else if let Some(backdrop_act) = renderer.modal_backdrop_action.clone() {
+                        dirty = true;
+                        app.handle_action(backdrop_act);
+                    }
+                    AppCommand::None
+                }
+                InputEvent::PointerMove { x, y, is_mouse } => {
+                    let py = y * renderer.height() as f32;
+                    if is_mouse {
+                        dirty = true;
+                    }
+                    if dragging_logs {
+                        let dy = py - drag_last_y;
+                        drag_last_y = py;
+                        drag_accum += dy;
+                        let step = 18.0;
+                        if drag_accum.abs() >= step {
+                            let lines = (drag_accum / step) as i16;
+                            drag_accum -= lines as f32 * step;
+                            dirty = true;
+                            app.handle_action(AppAction::ScrollLogs(lines))
+                        } else {
+                            AppCommand::None
+                        }
+                    } else {
+                        let _ = x;
+                        AppCommand::None
+                    }
+                }
+                InputEvent::PointerUp { x, y, .. } => {
+                    let px = x * renderer.width() as f32;
+                    let py = y * renderer.height() as f32;
+                    let was_pressed = renderer.pressed_id.take();
+                    dragging_logs = false;
+                    dirty = true;
+                    if let Some((id, action)) = renderer.hit_test(px, py) {
+                        if was_pressed == Some(id) {
+                            app.handle_action(action)
+                        } else {
+                            AppCommand::None
+                        }
+                    } else {
+                        AppCommand::None
+                    }
+                }
+            };
+
+            match cmd {
+                AppCommand::None => {}
+                AppCommand::StartLinuxSuite => {
+                    let req = app.build_run_request();
+                    let tx_clone = tx.clone();
+                    thread::spawn(move || {
+                        run_linux_suite(req, Some(tx_clone));
+                    });
+                    dirty = true;
+                }
+                AppCommand::ExecutePower(action) => {
+                    pending_power = Some(action);
+                    exit_loop = true;
+                    break;
+                }
+                AppCommand::ExitToShell => {
+                    exit_loop = true;
+                    break;
+                }
+            }
+        }
+
+        if exit_loop {
+            break;
+        }
+    }
+
+    Ok(pending_power)
+}
+
+/// Render sample PNG screenshots of every GUI state for offline visual verification.
+pub fn render_demo_screenshots(out_dir: &Path, width: u32, height: u32) -> io::Result<()> {
+    use crate::config::BurnstickConfig;
+    use crate::hardware::{ComponentInventory, HardwareInfo};
+    use crate::runner::RunSummary;
+
+    std::fs::create_dir_all(out_dir)?;
+    let hw = HardwareInfo {
+        machine_hash: "a7c9e241b08f".to_string(),
+        cpu_model: "AMD Ryzen 9 9950X 16-Core".to_string(),
+        cpu_cores: 16,
+        ram_total_mb: 65536,
+        board_name: "ROG STRIX X670E-E".to_string(),
+        ..HardwareInfo::default()
+    };
+    let cfg = BurnstickConfig::default();
+    let mut app = App::new(hw, &cfg, out_dir.to_path_buf(), out_dir.join("efivars"));
+    let mut renderer = GuiRenderer::new(width, height);
+
+    renderer.render(&app, None);
+    renderer.save_png(&out_dir.join("01-setup.png"))?;
+
+    app.handle_action(AppAction::SelectStage(1));
+    app.handle_action(AppAction::StartEditSelected);
+    renderer.render(&app, None);
+    renderer.save_png(&out_dir.join("02-keypad.png"))?;
+    app.handle_action(AppAction::EditCancel);
+
+    app.handle_action(AppAction::OpenPowerMenu);
+    renderer.render(&app, None);
+    renderer.save_png(&out_dir.join("03-power-menu.png"))?;
+    app.handle_action(AppAction::ClosePowerMenu);
+
+    app.mode = AppMode::Running;
+    app.items[0].status = ToolStatus::Pass;
+    app.items[0].detail = "4 passes, 0 errors".to_string();
+    app.items[1].status = ToolStatus::Running;
+    app.items[1].detail = "30m stressapptest".to_string();
+    app.selected_index = 1;
+    app.max_temp_c = Some(74);
+    app.stage_started_at = Some(Instant::now() - Duration::from_secs(412));
+    app.stage_target_secs = 1800;
+    app.status_message = "Running stressapptest...".to_string();
+    for line in [
+        "Log: Commandline - stressapptest -s 1800 -M 58982 -W",
+        "Stats: Starting SAT, 58982M, 1800 seconds",
+        "Log: 32 nodes, 32 cpus, 58982MB RAM allocated",
+        "Stats: Memory Copy: 48210.45 MB/s (0 miscompares)",
+        "Stats: File Copy: 0.00 MB/s | Invert Copy: 44102.18 MB/s",
+        "Stats: Found 0 hardware incidents so far (EDAC CE=0, UE=0)",
+    ] {
+        app.items[1].push_log(line.to_string());
+    }
+    renderer.render(&app, None);
+    renderer.save_png(&out_dir.join("04-running.png"))?;
+
+    for item in &mut app.items {
+        item.status = ToolStatus::Pass;
+        item.detail = "0 errors".to_string();
+    }
+    app.apply_runner_event(RunnerEvent::RunFinished {
+        summary: Box::new(RunSummary {
+            run_id: "20261215T120000Z".to_string(),
+            machine_hash: "a7c9e241b08f".to_string(),
+            status: "PASS".to_string(),
+            profile: "standard".to_string(),
+            after_memtest: true,
+            stages: vec![],
+            failed_cores: vec![],
+            edac_ce_count: 0,
+            edac_ue_count: 0,
+            mce_errors: 0,
+            kernel_hw_errors: 0,
+            memtest86plus: None,
+            components: ComponentInventory::default(),
+        }),
+        fault_domain: "NONE (Hardware Healthy)".to_string(),
+        run_dir_rel: "machines/a7c9e241b08f/runs/20261215T120000Z".to_string(),
+    });
+    renderer.render(&app, None);
+    renderer.save_png(&out_dir.join("05-final-report.png"))?;
+
+    Ok(())
+}

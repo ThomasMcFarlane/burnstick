@@ -1,11 +1,56 @@
-use crate::app::{App, AppMode, ToolStatus};
+use crate::app::{App, AppAction, AppMode, ToolStatus};
+use crate::uefi::PowerAction;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
-pub fn draw(frame: &mut Frame, app: &App) {
+pub struct TuiHitTarget {
+    pub rect: Rect,
+    pub action: AppAction,
+}
+
+#[derive(Default)]
+pub struct TuiHitMap {
+    pub targets: Vec<TuiHitTarget>,
+    pub log_area: Option<Rect>,
+    pub modal_backdrop: Option<AppAction>,
+}
+
+impl TuiHitMap {
+    fn push(&mut self, rect: Rect, action: AppAction) {
+        if rect.width > 0 && rect.height > 0 {
+            self.targets.push(TuiHitTarget { rect, action });
+        }
+    }
+
+    pub fn hit_test(&self, col: u16, row: u16) -> Option<AppAction> {
+        for target in self.targets.iter().rev() {
+            if col >= target.rect.x
+                && col < target.rect.x.saturating_add(target.rect.width)
+                && row >= target.rect.y
+                && row < target.rect.y.saturating_add(target.rect.height)
+            {
+                return Some(target.action.clone());
+            }
+        }
+        None
+    }
+
+    pub fn in_log_area(&self, col: u16, row: u16) -> bool {
+        let Some(r) = self.log_area else {
+            return false;
+        };
+        col >= r.x
+            && col < r.x.saturating_add(r.width)
+            && row >= r.y
+            && row < r.y.saturating_add(r.height)
+    }
+}
+
+pub fn draw(frame: &mut Frame, app: &App) -> TuiHitMap {
+    let mut hits = TuiHitMap::default();
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -16,12 +61,16 @@ pub fn draw(frame: &mut Frame, app: &App) {
         .split(frame.area());
 
     draw_top_bar(frame, app, root[0]);
-    draw_main_panes(frame, app, root[1]);
-    draw_bottom_bar(frame, app, root[2]);
+    draw_main_panes(frame, app, root[1], &mut hits);
+    draw_bottom_bar(frame, app, root[2], &mut hits);
 
     if app.mode == AppMode::PowerMenu {
-        draw_power_menu_popup(frame, frame.area());
+        hits.targets.clear();
+        hits.modal_backdrop = Some(AppAction::ClosePowerMenu);
+        draw_power_menu_popup(frame, frame.area(), &mut hits);
     }
+
+    hits
 }
 
 fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
@@ -82,46 +131,47 @@ fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(bar, area);
 }
 
-fn draw_main_panes(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_main_panes(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMap) {
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
         .split(area);
 
-    draw_sidebar(frame, app, chunks[0]);
-    draw_right_pane(frame, app, chunks[1]);
+    draw_sidebar(frame, app, chunks[0], hits);
+    draw_right_pane(frame, app, chunks[1], hits);
 }
 
-fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMap) {
+    let is_setup = matches!(
+        app.mode,
+        AppMode::Setup | AppMode::EditingValue | AppMode::PowerMenu
+    );
     let items: Vec<ListItem> = app
         .items
         .iter()
         .map(|item| {
-            let prefix = match app.mode {
-                AppMode::Setup | AppMode::EditingValue | AppMode::PowerMenu => {
-                    let check = if item.config.enabled { "[x]" } else { "[ ]" };
-                    Span::styled(
-                        format!("{check} "),
-                        Style::default().fg(if item.config.enabled {
-                            Color::Green
-                        } else {
-                            Color::DarkGray
-                        }),
-                    )
-                }
-                AppMode::Running | AppMode::FinalReport => {
-                    let color = match item.status {
-                        ToolStatus::Pending => Color::DarkGray,
-                        ToolStatus::Running => Color::Yellow,
-                        ToolStatus::Pass => Color::Green,
-                        ToolStatus::Fail => Color::Red,
-                        ToolStatus::Skipped => Color::Cyan,
-                    };
-                    Span::styled(
-                        format!("[{:7}] ", item.status.badge()),
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    )
-                }
+            let prefix = if is_setup {
+                let check = if item.config.enabled { "[x]" } else { "[ ]" };
+                Span::styled(
+                    format!("{check} "),
+                    Style::default().fg(if item.config.enabled {
+                        Color::Green
+                    } else {
+                        Color::DarkGray
+                    }),
+                )
+            } else {
+                let color = match item.status {
+                    ToolStatus::Pending => Color::DarkGray,
+                    ToolStatus::Running => Color::Yellow,
+                    ToolStatus::Pass => Color::Green,
+                    ToolStatus::Fail => Color::Red,
+                    ToolStatus::Skipped => Color::Cyan,
+                };
+                Span::styled(
+                    format!("[{:7}] ", item.status.badge()),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                )
             };
 
             let val_hint = if item.config.enabled {
@@ -148,7 +198,7 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     let list = List::new(items)
         .block(
             Block::default()
-                .title(" Test Stages ")
+                .title(" Test Stages (Tap) ")
                 .borders(Borders::ALL),
         )
         .highlight_style(
@@ -160,31 +210,99 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         .highlight_symbol("> ");
 
     frame.render_stateful_widget(list, area, &mut state);
-}
 
-fn draw_right_pane(frame: &mut Frame, app: &App, area: Rect) {
-    match app.mode {
-        AppMode::Setup | AppMode::EditingValue | AppMode::PowerMenu => {
-            draw_setup_detail(frame, app, area);
+    // Record clickable row hitboxes inside the sidebar border.
+    let inner_x = area.x.saturating_add(1);
+    let inner_y = area.y.saturating_add(1);
+    let inner_w = area.width.saturating_sub(2);
+    let inner_h = area.height.saturating_sub(2);
+    for idx in 0..app.items.len() {
+        let row_y = inner_y.saturating_add(idx as u16);
+        if row_y >= inner_y.saturating_add(inner_h) {
+            break;
         }
-        AppMode::Running | AppMode::FinalReport => {
-            draw_run_or_report_detail(frame, app, area);
+        hits.push(
+            Rect::new(inner_x, row_y, inner_w, 1),
+            AppAction::SelectStage(idx),
+        );
+        if is_setup {
+            let toggle_w = 6u16.min(inner_w);
+            hits.push(
+                Rect::new(inner_x, row_y, toggle_w, 1),
+                AppAction::ToggleStage(idx),
+            );
         }
     }
 }
 
-fn draw_setup_detail(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_right_pane(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMap) {
+    match app.mode {
+        AppMode::Setup | AppMode::EditingValue | AppMode::PowerMenu => {
+            draw_setup_detail(frame, app, area, hits);
+        }
+        AppMode::Running | AppMode::FinalReport => {
+            draw_run_or_report_detail(frame, app, area, hits);
+        }
+    }
+}
+
+fn draw_button_row(
+    frame: &mut Frame,
+    area: Rect,
+    buttons: &[(&str, Color, Color, AppAction)],
+    hits: &mut TuiHitMap,
+) {
+    if buttons.is_empty() || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let mut x = area.x;
+    let mut spans = Vec::new();
+    for (idx, (label, fg, bg, action)) in buttons.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::raw(" "));
+            x = x.saturating_add(1);
+        }
+        let text = format!(" {label} ");
+        let w = text.len() as u16;
+        if x.saturating_add(w) > area.x.saturating_add(area.width) {
+            break;
+        }
+        spans.push(Span::styled(
+            text,
+            Style::default()
+                .fg(*fg)
+                .bg(*bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        hits.push(Rect::new(x, area.y, w, 1), action.clone());
+        x = x.saturating_add(w);
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_setup_detail(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMap) {
     let Some(item) = app.items.get(app.selected_index) else {
         return;
     };
 
-    let value_display = if app.mode == AppMode::EditingValue {
-        format!("{}_", app.edit_buffer)
-    } else {
-        item.config.value.to_string()
-    };
+    let block = Block::default()
+        .title(" Stage Configuration ")
+        .borders(Borders::ALL);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
-    let mut lines = vec![
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(5), // title + wrapped description
+            Constraint::Length(2), // enabled + setting readout
+            Constraint::Length(2), // touch control buttons
+            Constraint::Length(2), // preset touch buttons
+            Constraint::Min(2),    // keypad or status note
+        ])
+        .split(inner);
+
+    let header_lines = vec![
         Line::from(Span::styled(
             item.config.tool.display_name(),
             Style::default()
@@ -193,75 +311,242 @@ fn draw_setup_detail(frame: &mut Frame, app: &App, area: Rect) {
         )),
         Line::from(""),
         Line::from(item.config.tool.description()),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("Enabled:  ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(
-                if item.config.enabled { "YES" } else { "NO" },
-                Style::default().fg(if item.config.enabled {
+    ];
+    frame.render_widget(
+        Paragraph::new(header_lines).wrap(Wrap { trim: false }),
+        sections[0],
+    );
+
+    let value_display = if app.mode == AppMode::EditingValue {
+        format!("{}_", app.edit_buffer)
+    } else {
+        item.config.value.to_string()
+    };
+    let status_lines = vec![Line::from(vec![
+        Span::styled("Enabled: ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            if item.config.enabled { "YES" } else { "NO " },
+            Style::default().fg(if item.config.enabled {
+                Color::Green
+            } else {
+                Color::Red
+            }),
+        ),
+        Span::raw("   |   "),
+        Span::styled("Setting: ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("{value_display} {}", item.config.tool.unit_label()),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])];
+    frame.render_widget(Paragraph::new(status_lines), sections[1]);
+
+    // Touch controls row
+    draw_button_row(
+        frame,
+        sections[2],
+        &[
+            (
+                if item.config.enabled {
+                    "Toggle: ON"
+                } else {
+                    "Toggle: OFF"
+                },
+                Color::Black,
+                if item.config.enabled {
                     Color::Green
                 } else {
-                    Color::Red
-                }),
+                    Color::DarkGray
+                },
+                AppAction::ToggleSelected,
             ),
-        ]),
-        Line::from(vec![
-            Span::styled("Setting:  ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(
-                format!("{value_display} {}", item.config.tool.unit_label()),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
+            (
+                "  -  ",
+                Color::White,
+                Color::DarkGray,
+                AppAction::StepDownSelected,
             ),
-            Span::styled(
-                "  ([+/-] adjust, [E] type number)",
-                Style::default().fg(Color::DarkGray),
+            (
+                "  +  ",
+                Color::White,
+                Color::DarkGray,
+                AppAction::StepUpSelected,
             ),
-        ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Presets:",
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  [1] Quick    - 1 MemTest86+ pass, 60s stages, 15s per-core"),
-        Line::from("  [2] Standard - 4 MemTest86+ passes, 30m RAM / 20m CPU, 60s per-core"),
-        Line::from("  [3] Thorough - 8 MemTest86+ passes, 2h RAM / 1h CPU, 3m per-core"),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Run Order: MemTest86+ runs first (if enabled), then auto-resumes into Linux.",
-            Style::default().fg(Color::DarkGray),
-        )),
-        Line::from(Span::styled(
-            &app.status_message,
-            Style::default().fg(Color::Yellow),
-        )),
-    ];
+            (
+                "Edit Value",
+                Color::Black,
+                Color::Cyan,
+                AppAction::StartEditSelected,
+            ),
+        ],
+        hits,
+    );
+
+    // Presets touch row
+    draw_button_row(
+        frame,
+        sections[3],
+        &[
+            (
+                "[1] Quick",
+                Color::White,
+                if app.profile_name == "quick" {
+                    Color::Blue
+                } else {
+                    Color::DarkGray
+                },
+                AppAction::ApplyPreset("quick"),
+            ),
+            (
+                "[2] Standard",
+                Color::White,
+                if app.profile_name == "standard" {
+                    Color::Blue
+                } else {
+                    Color::DarkGray
+                },
+                AppAction::ApplyPreset("standard"),
+            ),
+            (
+                "[3] Thorough",
+                Color::White,
+                if app.profile_name == "thorough" {
+                    Color::Blue
+                } else {
+                    Color::DarkGray
+                },
+                AppAction::ApplyPreset("thorough"),
+            ),
+        ],
+        hits,
+    );
 
     if app.mode == AppMode::EditingValue {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Editing value: type digits, [Enter] to save, [Esc] to cancel.",
-            Style::default().fg(Color::Green),
-        )));
+        let kp_rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(2),
+                Constraint::Length(2),
+                Constraint::Min(1),
+            ])
+            .split(sections[4]);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Tap digits or type on keyboard:",
+                Style::default().fg(Color::Green),
+            ))),
+            kp_rows[0],
+        );
+        draw_button_row(
+            frame,
+            kp_rows[1],
+            &[
+                (
+                    "1",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::EditAppendDigit('1'),
+                ),
+                (
+                    "2",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::EditAppendDigit('2'),
+                ),
+                (
+                    "3",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::EditAppendDigit('3'),
+                ),
+                (
+                    "4",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::EditAppendDigit('4'),
+                ),
+                (
+                    "5",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::EditAppendDigit('5'),
+                ),
+                (
+                    "6",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::EditAppendDigit('6'),
+                ),
+                (
+                    "7",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::EditAppendDigit('7'),
+                ),
+                (
+                    "8",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::EditAppendDigit('8'),
+                ),
+                (
+                    "9",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::EditAppendDigit('9'),
+                ),
+                (
+                    "0",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::EditAppendDigit('0'),
+                ),
+            ],
+            hits,
+        );
+        draw_button_row(
+            frame,
+            kp_rows[2],
+            &[
+                ("Del", Color::Black, Color::Yellow, AppAction::EditBackspace),
+                ("Clear", Color::Black, Color::Yellow, AppAction::EditClear),
+                ("Apply", Color::Black, Color::Green, AppAction::EditConfirm),
+                (
+                    "Cancel",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::EditCancel,
+                ),
+            ],
+            hits,
+        );
+    } else {
+        let note_lines = vec![
+            Line::from(Span::styled(
+                "Run Order: MemTest86+ runs first (if enabled), then auto-resumes into Linux.",
+                Style::default().fg(Color::DarkGray),
+            )),
+            Line::from(Span::styled(
+                &app.status_message,
+                Style::default().fg(Color::Yellow),
+            )),
+        ];
+        frame.render_widget(
+            Paragraph::new(note_lines).wrap(Wrap { trim: false }),
+            sections[4],
+        );
     }
-
-    let panel = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .title(" Stage Configuration ")
-                .borders(Borders::ALL),
-        )
-        .wrap(Wrap { trim: false });
-    frame.render_widget(panel, area);
 }
 
-fn draw_run_or_report_detail(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_run_or_report_detail(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMap) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(5), Constraint::Min(5)])
         .split(area);
 
-    // Telemetry + verdict header
     let temp_str = app
         .max_temp_c
         .map_or_else(|| "N/A".to_string(), |c| format!("{c}C"));
@@ -337,7 +622,8 @@ fn draw_run_or_report_detail(frame: &mut Frame, app: &App, area: Rect) {
         .wrap(Wrap { trim: true });
     frame.render_widget(telemetry, chunks[0]);
 
-    // Log pane for selected tool
+    hits.log_area = Some(chunks[1]);
+
     let Some(item) = app.items.get(app.selected_index) else {
         return;
     };
@@ -375,33 +661,146 @@ fn draw_run_or_report_detail(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(logs_widget, chunks[1]);
 }
 
-fn draw_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let text = match app.mode {
-        AppMode::Setup => {
-            "[Space] Toggle  [+/-] Duration/Passes  [E] Edit  [1/2/3] Preset  [Enter/S] Start Run  [P] Power Menu"
-        }
-        AppMode::EditingValue => "[0-9] Type Value  [Backspace] Delete  [Enter] Confirm  [Esc] Cancel",
-        AppMode::PowerMenu => {
-            "[S] Shut Down  [B] Reboot to BIOS/UEFI  [V] Reboot to Ventoy  [R] Reboot Normally  [X] Shell  [Esc] Back"
-        }
-        AppMode::Running => {
-            "[Up/Down] Inspect Stage Log  [PgUp/PgDn] Scroll Log  (Tests running automatically...)"
-        }
-        AppMode::FinalReport => {
-            "[S] Shut Down  [B] Reboot to BIOS/UEFI  [V] Reboot to Ventoy  [R] Reboot Normally  [N] New Run  [X] Shell"
-        }
-    };
+fn draw_bottom_bar(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMap) {
+    let block = Block::default().borders(Borders::ALL);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
-    let bar = Paragraph::new(Line::from(Span::styled(
-        text,
-        Style::default().fg(Color::White),
-    )))
-    .block(Block::default().borders(Borders::ALL))
-    .wrap(Wrap { trim: true });
-    frame.render_widget(bar, area);
+    match app.mode {
+        AppMode::Setup => draw_button_row(
+            frame,
+            inner,
+            &[
+                (
+                    "[S] Start Run",
+                    Color::Black,
+                    Color::Cyan,
+                    AppAction::StartRun,
+                ),
+                (
+                    "[P] Power Menu",
+                    Color::Black,
+                    Color::Yellow,
+                    AppAction::OpenPowerMenu,
+                ),
+                (
+                    "[X] Shell",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::ExitToShell,
+                ),
+            ],
+            hits,
+        ),
+        AppMode::EditingValue => draw_button_row(
+            frame,
+            inner,
+            &[
+                (
+                    "[Enter] Apply",
+                    Color::Black,
+                    Color::Green,
+                    AppAction::EditConfirm,
+                ),
+                (
+                    "[Esc] Cancel",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::EditCancel,
+                ),
+            ],
+            hits,
+        ),
+        AppMode::PowerMenu => draw_button_row(
+            frame,
+            inner,
+            &[(
+                "[Esc] Back",
+                Color::White,
+                Color::DarkGray,
+                AppAction::ClosePowerMenu,
+            )],
+            hits,
+        ),
+        AppMode::Running => draw_button_row(
+            frame,
+            inner,
+            &[
+                (
+                    "Prev Stage",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::MoveSelection(-1),
+                ),
+                (
+                    "Next Stage",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::MoveSelection(1),
+                ),
+                (
+                    "Log Up",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::ScrollLogs(10),
+                ),
+                (
+                    "Log Down",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::ScrollLogs(-10),
+                ),
+                (
+                    "Live",
+                    Color::Black,
+                    Color::Cyan,
+                    AppAction::ScrollLogsToBottom,
+                ),
+            ],
+            hits,
+        ),
+        AppMode::FinalReport => draw_button_row(
+            frame,
+            inner,
+            &[
+                ("[N] New Run", Color::Black, Color::Cyan, AppAction::NewRun),
+                (
+                    "[S] Shut Down",
+                    Color::White,
+                    Color::Red,
+                    AppAction::ExecutePower(PowerAction::ShutDown),
+                ),
+                (
+                    "[B] BIOS",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::ExecutePower(PowerAction::RebootToBios),
+                ),
+                (
+                    "[V] Ventoy",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::ExecutePower(PowerAction::RebootToVentoy),
+                ),
+                (
+                    "[R] Reboot",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::ExecutePower(PowerAction::RebootNormally),
+                ),
+                (
+                    "[X] Shell",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::ExitToShell,
+                ),
+            ],
+            hits,
+        ),
+    }
 }
 
-fn draw_power_menu_popup(frame: &mut Frame, area: Rect) {
+fn draw_power_menu_popup(frame: &mut Frame, area: Rect, hits: &mut TuiHitMap) {
     let popup_w = 56u16.min(area.width.saturating_sub(4));
     let popup_h = 11u16.min(area.height.saturating_sub(4));
     let popup = Rect::new(
@@ -424,9 +823,26 @@ fn draw_power_menu_popup(frame: &mut Frame, area: Rect) {
     ];
     let widget = Paragraph::new(lines).block(
         Block::default()
-            .title(" Power & Reboot Menu ")
+            .title(" Power & Reboot Menu (Tap) ")
             .borders(Borders::ALL)
             .style(Style::default().fg(Color::Yellow)),
     );
     frame.render_widget(widget, popup);
+
+    let inner_x = popup.x.saturating_add(1);
+    let inner_w = popup.width.saturating_sub(2);
+    let row_actions = [
+        (2u16, AppAction::ExecutePower(PowerAction::ShutDown)),
+        (3u16, AppAction::ExecutePower(PowerAction::RebootToBios)),
+        (4u16, AppAction::ExecutePower(PowerAction::RebootToVentoy)),
+        (5u16, AppAction::ExecutePower(PowerAction::RebootNormally)),
+        (6u16, AppAction::ExitToShell),
+        (8u16, AppAction::ClosePowerMenu),
+    ];
+    for (dy, act) in row_actions {
+        let y = popup.y.saturating_add(dy);
+        if y < popup.y.saturating_add(popup.height.saturating_sub(1)) {
+            hits.push(Rect::new(inner_x, y, inner_w, 1), act);
+        }
+    }
 }

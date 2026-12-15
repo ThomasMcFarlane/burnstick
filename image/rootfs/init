@@ -25,12 +25,13 @@ mount -t tmpfs tmpfs /tmp 2>/dev/null || true
 # Quiet kernel console noise while keeping dmesg intact.
 echo 3 > /proc/sys/kernel/printk 2>/dev/null || true
 
-# Load UEFI display, USB host controller, and USB keyboard modules first so
-# the framebuffer console and keyboard work immediately on real hardware.
+# Load UEFI display, USB host controller, keyboard, and touchscreen modules first so
+# the framebuffer GUI, console, keyboard, and touchscreens work immediately on real hardware.
 for mod in \
     simpledrm efifb fbcon drm drm_kms_helper \
     usb-common usbcore xhci-hcd xhci-pci ehci-hcd ehci-pci ohci-hcd uhci-hcd \
-    hid usbhid hid-generic; do
+    evdev hid usbhid hid-generic hid-multitouch usbtouchscreen \
+    intel-lpss intel-lpss-pci i2c-designware-core i2c-designware-pci i2c-hid i2c-hid-acpi; do
     modprobe "$mod" 2>/dev/null || true
 done
 

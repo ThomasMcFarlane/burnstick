@@ -81,6 +81,31 @@ pub enum AppCommand {
     ExitToShell,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppAction {
+    MoveSelection(isize),
+    SelectStage(usize),
+    ToggleStage(usize),
+    ToggleSelected,
+    StepUpSelected,
+    StepDownSelected,
+    StartEditSelected,
+    EditAppendDigit(char),
+    EditBackspace,
+    EditClear,
+    EditConfirm,
+    EditCancel,
+    ApplyPreset(&'static str),
+    StartRun,
+    OpenPowerMenu,
+    ClosePowerMenu,
+    ExecutePower(PowerAction),
+    ExitToShell,
+    NewRun,
+    ScrollLogs(i16),
+    ScrollLogsToBottom,
+}
+
 pub struct App {
     pub mode: AppMode,
     pub hw: HardwareInfo,
@@ -138,7 +163,7 @@ impl App {
             kernel_hw_errors: 0,
             stage_started_at: None,
             stage_target_secs: 0,
-            status_message: "Select tests and press [Enter] or [S] to start.".to_string(),
+            status_message: "Tap stages to configure, or press Start Burn-In Run.".to_string(),
         }
     }
 
@@ -366,6 +391,170 @@ impl App {
         }
     }
 
+    pub fn handle_action(&mut self, action: AppAction) -> AppCommand {
+        match action {
+            AppAction::MoveSelection(delta) => {
+                self.move_selection(delta);
+                AppCommand::None
+            }
+            AppAction::SelectStage(idx) => {
+                if idx < self.items.len() {
+                    self.selected_index = idx;
+                }
+                AppCommand::None
+            }
+            AppAction::ToggleStage(idx) => {
+                if self.mode == AppMode::Setup && idx < self.items.len() {
+                    self.selected_index = idx;
+                    self.toggle_selected_stage();
+                }
+                AppCommand::None
+            }
+            AppAction::ToggleSelected => {
+                if self.mode == AppMode::Setup {
+                    self.toggle_selected_stage();
+                }
+                AppCommand::None
+            }
+            AppAction::StepUpSelected => {
+                if self.mode == AppMode::Setup {
+                    if let Some(item) = self.items.get_mut(self.selected_index) {
+                        item.config.step_up();
+                        self.profile_name = "custom".to_string();
+                    }
+                }
+                AppCommand::None
+            }
+            AppAction::StepDownSelected => {
+                if self.mode == AppMode::Setup {
+                    if let Some(item) = self.items.get_mut(self.selected_index) {
+                        item.config.step_down();
+                        self.profile_name = "custom".to_string();
+                    }
+                }
+                AppCommand::None
+            }
+            AppAction::StartEditSelected => {
+                if self.mode == AppMode::Setup {
+                    if let Some(item) = self.items.get(self.selected_index) {
+                        self.edit_buffer = item.config.value.to_string();
+                        self.mode = AppMode::EditingValue;
+                    }
+                }
+                AppCommand::None
+            }
+            AppAction::EditAppendDigit(c) => {
+                if self.mode == AppMode::EditingValue
+                    && c.is_ascii_digit()
+                    && self.edit_buffer.len() < 6
+                {
+                    self.edit_buffer.push(c);
+                }
+                AppCommand::None
+            }
+            AppAction::EditBackspace => {
+                if self.mode == AppMode::EditingValue {
+                    self.edit_buffer.pop();
+                }
+                AppCommand::None
+            }
+            AppAction::EditClear => {
+                if self.mode == AppMode::EditingValue {
+                    self.edit_buffer.clear();
+                }
+                AppCommand::None
+            }
+            AppAction::EditConfirm => {
+                if self.mode == AppMode::EditingValue {
+                    if let Ok(val) = self.edit_buffer.parse::<u64>() {
+                        if let Some(item) = self.items.get_mut(self.selected_index) {
+                            item.config.value = val;
+                            item.config.enabled = val > 0;
+                            self.profile_name = "custom".to_string();
+                        }
+                    }
+                    self.edit_buffer.clear();
+                    self.mode = AppMode::Setup;
+                }
+                AppCommand::None
+            }
+            AppAction::EditCancel => {
+                if self.mode == AppMode::EditingValue {
+                    self.edit_buffer.clear();
+                    self.mode = AppMode::Setup;
+                }
+                AppCommand::None
+            }
+            AppAction::ApplyPreset(name) => {
+                if self.mode == AppMode::Setup {
+                    self.apply_preset(name);
+                }
+                AppCommand::None
+            }
+            AppAction::StartRun => {
+                if self.mode == AppMode::Setup {
+                    self.start_run()
+                } else {
+                    AppCommand::None
+                }
+            }
+            AppAction::OpenPowerMenu => {
+                if self.mode == AppMode::Setup {
+                    self.mode = AppMode::PowerMenu;
+                }
+                AppCommand::None
+            }
+            AppAction::ClosePowerMenu => {
+                if self.mode == AppMode::PowerMenu {
+                    self.mode = AppMode::Setup;
+                }
+                AppCommand::None
+            }
+            AppAction::ExecutePower(action) => AppCommand::ExecutePower(action),
+            AppAction::ExitToShell => AppCommand::ExitToShell,
+            AppAction::NewRun => {
+                if self.mode == AppMode::FinalReport {
+                    self.reset_for_new_run();
+                }
+                AppCommand::None
+            }
+            AppAction::ScrollLogs(delta) => {
+                if matches!(self.mode, AppMode::Running | AppMode::FinalReport) {
+                    if let Some(item) = self.items.get_mut(self.selected_index) {
+                        if delta >= 0 {
+                            item.scroll_offset = item.scroll_offset.saturating_add(delta as u16);
+                        } else {
+                            item.scroll_offset =
+                                item.scroll_offset.saturating_sub(delta.unsigned_abs());
+                        }
+                    }
+                }
+                AppCommand::None
+            }
+            AppAction::ScrollLogsToBottom => {
+                if matches!(self.mode, AppMode::Running | AppMode::FinalReport) {
+                    if let Some(item) = self.items.get_mut(self.selected_index) {
+                        item.scroll_offset = 0;
+                    }
+                }
+                AppCommand::None
+            }
+        }
+    }
+
+    fn toggle_selected_stage(&mut self) {
+        if let Some(item) = self.items.get_mut(self.selected_index) {
+            item.config.enabled = !item.config.enabled;
+            if item.config.enabled && item.config.value == 0 {
+                item.config.value = match item.config.tool {
+                    TestTool::MemTest86Plus => 1,
+                    _ => 60,
+                };
+            }
+            self.profile_name = "custom".to_string();
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> AppCommand {
         match self.mode {
             AppMode::Setup => self.handle_setup_key(key),
@@ -387,166 +576,94 @@ impl App {
 
     fn handle_setup_key(&mut self, key: KeyEvent) -> AppCommand {
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
-            KeyCode::Char(' ') => {
-                if let Some(item) = self.items.get_mut(self.selected_index) {
-                    item.config.enabled = !item.config.enabled;
-                    if item.config.enabled && item.config.value == 0 {
-                        item.config.value = match item.config.tool {
-                            TestTool::MemTest86Plus => 1,
-                            _ => 60,
-                        };
-                    }
-                    self.profile_name = "custom".to_string();
-                }
-            }
+            KeyCode::Up | KeyCode::Char('k') => self.handle_action(AppAction::MoveSelection(-1)),
+            KeyCode::Down | KeyCode::Char('j') => self.handle_action(AppAction::MoveSelection(1)),
+            KeyCode::Char(' ') => self.handle_action(AppAction::ToggleSelected),
             KeyCode::Char('+') | KeyCode::Char('=') => {
-                if let Some(item) = self.items.get_mut(self.selected_index) {
-                    item.config.step_up();
-                    self.profile_name = "custom".to_string();
-                }
+                self.handle_action(AppAction::StepUpSelected)
             }
             KeyCode::Char('-') | KeyCode::Char('_') => {
-                if let Some(item) = self.items.get_mut(self.selected_index) {
-                    item.config.step_down();
-                    self.profile_name = "custom".to_string();
-                }
+                self.handle_action(AppAction::StepDownSelected)
             }
             KeyCode::Char('e') | KeyCode::Char('E') => {
-                if let Some(item) = self.items.get(self.selected_index) {
-                    self.edit_buffer = item.config.value.to_string();
-                    self.mode = AppMode::EditingValue;
-                }
+                self.handle_action(AppAction::StartEditSelected)
             }
-            KeyCode::Char('1') => self.apply_preset("quick"),
-            KeyCode::Char('2') => self.apply_preset("standard"),
-            KeyCode::Char('3') => self.apply_preset("thorough"),
+            KeyCode::Char('1') => self.handle_action(AppAction::ApplyPreset("quick")),
+            KeyCode::Char('2') => self.handle_action(AppAction::ApplyPreset("standard")),
+            KeyCode::Char('3') => self.handle_action(AppAction::ApplyPreset("thorough")),
             KeyCode::Enter | KeyCode::Char('s') | KeyCode::Char('S') => {
-                return self.start_run();
+                self.handle_action(AppAction::StartRun)
             }
-            KeyCode::Char('p') | KeyCode::Char('P') => {
-                self.mode = AppMode::PowerMenu;
-            }
-            KeyCode::Char('x') | KeyCode::Char('X') => {
-                return AppCommand::ExitToShell;
-            }
-            _ => {}
+            KeyCode::Char('p') | KeyCode::Char('P') => self.handle_action(AppAction::OpenPowerMenu),
+            KeyCode::Char('x') | KeyCode::Char('X') => self.handle_action(AppAction::ExitToShell),
+            _ => AppCommand::None,
         }
-        AppCommand::None
     }
 
     fn handle_edit_key(&mut self, key: KeyEvent) -> AppCommand {
         match key.code {
             KeyCode::Char(c) if c.is_ascii_digit() => {
-                if self.edit_buffer.len() < 6 {
-                    self.edit_buffer.push(c);
-                }
+                self.handle_action(AppAction::EditAppendDigit(c))
             }
-            KeyCode::Backspace => {
-                self.edit_buffer.pop();
-            }
-            KeyCode::Enter => {
-                if let Ok(val) = self.edit_buffer.parse::<u64>() {
-                    if let Some(item) = self.items.get_mut(self.selected_index) {
-                        item.config.value = val;
-                        item.config.enabled = val > 0;
-                        self.profile_name = "custom".to_string();
-                    }
-                }
-                self.edit_buffer.clear();
-                self.mode = AppMode::Setup;
-            }
-            KeyCode::Esc => {
-                self.edit_buffer.clear();
-                self.mode = AppMode::Setup;
-            }
-            _ => {}
+            KeyCode::Backspace => self.handle_action(AppAction::EditBackspace),
+            KeyCode::Enter => self.handle_action(AppAction::EditConfirm),
+            KeyCode::Esc => self.handle_action(AppAction::EditCancel),
+            _ => AppCommand::None,
         }
-        AppCommand::None
     }
 
     fn handle_power_menu_key(&mut self, key: KeyEvent) -> AppCommand {
         match key.code {
             KeyCode::Esc | KeyCode::Char('p') | KeyCode::Char('P') => {
-                self.mode = AppMode::Setup;
-                AppCommand::None
+                self.handle_action(AppAction::ClosePowerMenu)
             }
             KeyCode::Char('s') | KeyCode::Char('S') => {
-                AppCommand::ExecutePower(PowerAction::ShutDown)
+                self.handle_action(AppAction::ExecutePower(PowerAction::ShutDown))
             }
             KeyCode::Char('b') | KeyCode::Char('B') => {
-                AppCommand::ExecutePower(PowerAction::RebootToBios)
+                self.handle_action(AppAction::ExecutePower(PowerAction::RebootToBios))
             }
             KeyCode::Char('v') | KeyCode::Char('V') => {
-                AppCommand::ExecutePower(PowerAction::RebootToVentoy)
+                self.handle_action(AppAction::ExecutePower(PowerAction::RebootToVentoy))
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
-                AppCommand::ExecutePower(PowerAction::RebootNormally)
+                self.handle_action(AppAction::ExecutePower(PowerAction::RebootNormally))
             }
-            KeyCode::Char('x') | KeyCode::Char('X') => AppCommand::ExitToShell,
+            KeyCode::Char('x') | KeyCode::Char('X') => self.handle_action(AppAction::ExitToShell),
             _ => AppCommand::None,
         }
     }
 
     fn handle_running_key(&mut self, key: KeyEvent) -> AppCommand {
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
-            KeyCode::PageUp => {
-                if let Some(item) = self.items.get_mut(self.selected_index) {
-                    item.scroll_offset = item.scroll_offset.saturating_add(10);
-                }
-            }
-            KeyCode::PageDown => {
-                if let Some(item) = self.items.get_mut(self.selected_index) {
-                    item.scroll_offset = item.scroll_offset.saturating_sub(10);
-                }
-            }
-            _ => {}
+            KeyCode::Up | KeyCode::Char('k') => self.handle_action(AppAction::MoveSelection(-1)),
+            KeyCode::Down | KeyCode::Char('j') => self.handle_action(AppAction::MoveSelection(1)),
+            KeyCode::PageUp => self.handle_action(AppAction::ScrollLogs(10)),
+            KeyCode::PageDown => self.handle_action(AppAction::ScrollLogs(-10)),
+            _ => AppCommand::None,
         }
-        AppCommand::None
     }
 
     fn handle_report_key(&mut self, key: KeyEvent) -> AppCommand {
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.move_selection(-1);
-                AppCommand::None
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.move_selection(1);
-                AppCommand::None
-            }
-            KeyCode::PageUp => {
-                if let Some(item) = self.items.get_mut(self.selected_index) {
-                    item.scroll_offset = item.scroll_offset.saturating_add(10);
-                }
-                AppCommand::None
-            }
-            KeyCode::PageDown => {
-                if let Some(item) = self.items.get_mut(self.selected_index) {
-                    item.scroll_offset = item.scroll_offset.saturating_sub(10);
-                }
-                AppCommand::None
-            }
+            KeyCode::Up | KeyCode::Char('k') => self.handle_action(AppAction::MoveSelection(-1)),
+            KeyCode::Down | KeyCode::Char('j') => self.handle_action(AppAction::MoveSelection(1)),
+            KeyCode::PageUp => self.handle_action(AppAction::ScrollLogs(10)),
+            KeyCode::PageDown => self.handle_action(AppAction::ScrollLogs(-10)),
             KeyCode::Char('s') | KeyCode::Char('S') => {
-                AppCommand::ExecutePower(PowerAction::ShutDown)
+                self.handle_action(AppAction::ExecutePower(PowerAction::ShutDown))
             }
             KeyCode::Char('b') | KeyCode::Char('B') => {
-                AppCommand::ExecutePower(PowerAction::RebootToBios)
+                self.handle_action(AppAction::ExecutePower(PowerAction::RebootToBios))
             }
             KeyCode::Char('v') | KeyCode::Char('V') => {
-                AppCommand::ExecutePower(PowerAction::RebootToVentoy)
+                self.handle_action(AppAction::ExecutePower(PowerAction::RebootToVentoy))
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
-                AppCommand::ExecutePower(PowerAction::RebootNormally)
+                self.handle_action(AppAction::ExecutePower(PowerAction::RebootNormally))
             }
-            KeyCode::Char('n') | KeyCode::Char('N') => {
-                self.reset_for_new_run();
-                AppCommand::None
-            }
-            KeyCode::Char('x') | KeyCode::Char('X') => AppCommand::ExitToShell,
+            KeyCode::Char('n') | KeyCode::Char('N') => self.handle_action(AppAction::NewRun),
+            KeyCode::Char('x') | KeyCode::Char('X') => self.handle_action(AppAction::ExitToShell),
             _ => AppCommand::None,
         }
     }
