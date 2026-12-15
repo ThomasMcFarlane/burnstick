@@ -2,7 +2,7 @@ use crate::config::{
     write_grub_override_cfg, write_grubenv_next_boot, ActiveRunPlan, BurnstickConfig, RunPhase,
     TestTool, ToolConfig,
 };
-use crate::hardware::HardwareInfo;
+use crate::hardware::{HardwareInfo, SystemTelemetry};
 use crate::iso_boot::{
     ensure_ventoy_mounted, scan_boot_images, write_ventoy_default_image, BootImageEntry,
 };
@@ -109,6 +109,7 @@ pub enum AppAction {
     ScrollLogs(i16),
     ScrollLogsX(i16),
     ToggleLogWrap,
+    ToggleSensorsView,
     ScrollLogsToBottom,
     OpenBootIsos,
     CloseBootIsos,
@@ -135,6 +136,8 @@ pub struct App {
     pub overall_status: Option<String>,
     pub fault_domain: Option<String>,
     pub max_temp_c: Option<i32>,
+    pub telemetry: SystemTelemetry,
+    pub show_sensors: bool,
     pub edac_ce: u64,
     pub edac_ue: u64,
     pub mce_errors: u64,
@@ -176,6 +179,8 @@ impl App {
             overall_status: None,
             fault_domain: None,
             max_temp_c: None,
+            telemetry: SystemTelemetry::default(),
+            show_sensors: false,
             edac_ce: 0,
             edac_ue: 0,
             mce_errors: 0,
@@ -416,14 +421,11 @@ impl App {
                     item.detail = detail;
                 }
             }
-            RunnerEvent::Telemetry {
-                max_temp_c,
-                edac_ce,
-                edac_ue,
-            } => {
-                self.max_temp_c = max_temp_c;
-                self.edac_ce = edac_ce;
-                self.edac_ue = edac_ue;
+            RunnerEvent::Telemetry(snap) => {
+                self.max_temp_c = snap.cpu_temp_c;
+                self.edac_ce = snap.edac_ce;
+                self.edac_ue = snap.edac_ue;
+                self.telemetry = *snap;
             }
             RunnerEvent::RunFinished {
                 summary,
@@ -602,6 +604,10 @@ impl App {
                 if self.log_wrap {
                     self.log_scroll_x = 0;
                 }
+                AppCommand::None
+            }
+            AppAction::ToggleSensorsView => {
+                self.show_sensors = !self.show_sensors;
                 AppCommand::None
             }
             AppAction::ScrollLogsToBottom => {

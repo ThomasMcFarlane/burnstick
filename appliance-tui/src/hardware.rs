@@ -601,6 +601,347 @@ pub fn read_max_temp_c() -> Option<i32> {
     cpu_max_c.or(fallback_max_c)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TempSensorReading {
+    pub device: String,
+    pub label: String,
+    pub temp_c: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FanReading {
+    pub device: String,
+    pub label: String,
+    pub rpm: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskIoReading {
+    pub device: String,
+    pub read_kbps: u64,
+    pub write_kbps: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SystemTelemetry {
+    pub cpu_usage_pct: Option<u8>,
+    pub cpu_freq_mhz: Option<u32>,
+    pub cpu_power_w: Option<u32>,
+    pub cpu_temp_c: Option<i32>,
+    pub ram_used_mb: u64,
+    pub ram_total_mb: u64,
+    pub ram_usage_pct: u8,
+    pub edac_ce: u64,
+    pub edac_ue: u64,
+    pub temps: Vec<TempSensorReading>,
+    pub fans: Vec<FanReading>,
+    pub disks: Vec<DiskIoReading>,
+}
+
+/// Stateful sampler that computes CPU%, RAPL power (W), and disk throughput (KB/s) deltas.
+pub struct TelemetrySampler {
+    prev_cpu: Option<(u64, u64)>,
+    prev_rapl: Option<(u64, std::time::Instant)>,
+    prev_disks: std::collections::HashMap<String, (u64, u64)>,
+    prev_disk_time: Option<std::time::Instant>,
+}
+
+impl TelemetrySampler {
+    pub fn new() -> Self {
+        Self {
+            prev_cpu: read_cpu_stat_totals(),
+            prev_rapl: read_rapl_energy_uj().map(|e| (e, std::time::Instant::now())),
+            prev_disks: read_disk_sectors(),
+            prev_disk_time: Some(std::time::Instant::now()),
+        }
+    }
+
+    pub fn sample(&mut self) -> SystemTelemetry {
+        let now = std::time::Instant::now();
+
+        let cpu_usage_pct = read_cpu_stat_totals().and_then(|(idle, total)| {
+            let prev = self.prev_cpu.replace((idle, total))?;
+            let d_total = total.saturating_sub(prev.1);
+            let d_idle = idle.saturating_sub(prev.0);
+            if d_total == 0 {
+                return None;
+            }
+            let busy = d_total.saturating_sub(d_idle);
+            Some(((busy * 100) / d_total).min(100) as u8)
+        });
+
+        let cpu_power_w = read_rapl_energy_uj().and_then(|uj| {
+            let (prev_uj, prev_t) = self.prev_rapl.replace((uj, now))?;
+            let dt = now.duration_since(prev_t).as_secs_f64();
+            if dt <= 0.05 || uj < prev_uj {
+                return None;
+            }
+            let watts = ((uj - prev_uj) as f64 / 1_000_000.0) / dt;
+            if watts > 0.0 && watts < 2000.0 {
+                Some(watts.round() as u32)
+            } else {
+                None
+            }
+        });
+
+        let cpu_freq_mhz = read_cpu_avg_freq_mhz();
+        let (ram_used_mb, ram_total_mb, ram_usage_pct) = read_mem_usage_mb();
+        let (edac_ce, edac_ue) = read_edac_counters();
+        let (cpu_temp_c, temps, fans) = read_all_hwmon_sensors();
+
+        let cur_disks = read_disk_sectors();
+        let mut disks = Vec::new();
+        if let Some(prev_t) = self.prev_disk_time.replace(now) {
+            let dt = now.duration_since(prev_t).as_secs_f64();
+            if dt > 0.05 {
+                let mut names: Vec<String> = cur_disks.keys().cloned().collect();
+                names.sort();
+                for name in names {
+                    if let (Some(&(r_now, w_now)), Some(&(r_prev, w_prev))) =
+                        (cur_disks.get(&name), self.prev_disks.get(&name))
+                    {
+                        let r_bytes = r_now.saturating_sub(r_prev) * 512;
+                        let w_bytes = w_now.saturating_sub(w_prev) * 512;
+                        let read_kbps = ((r_bytes as f64 / 1024.0) / dt).round() as u64;
+                        let write_kbps = ((w_bytes as f64 / 1024.0) / dt).round() as u64;
+                        disks.push(DiskIoReading {
+                            device: name,
+                            read_kbps,
+                            write_kbps,
+                        });
+                    }
+                }
+            }
+        }
+        self.prev_disks = cur_disks;
+
+        SystemTelemetry {
+            cpu_usage_pct,
+            cpu_freq_mhz,
+            cpu_power_w,
+            cpu_temp_c,
+            ram_used_mb,
+            ram_total_mb,
+            ram_usage_pct,
+            edac_ce,
+            edac_ue,
+            temps,
+            fans,
+            disks,
+        }
+    }
+}
+
+fn read_cpu_stat_totals() -> Option<(u64, u64)> {
+    let raw = fs::read_to_string("/proc/stat").ok()?;
+    let line = raw.lines().next()?;
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "cpu" {
+        return None;
+    }
+    let vals: Vec<u64> = parts.filter_map(|p| p.parse::<u64>().ok()).collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
+    let total: u64 = vals.iter().sum();
+    Some((idle, total))
+}
+
+fn read_cpu_avg_freq_mhz() -> Option<u32> {
+    let mut sum_khz = 0u64;
+    let mut count = 0u64;
+    if let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if !s.starts_with("cpu") || !s[3..].chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let path = entry.path().join("cpufreq/scaling_cur_freq");
+            if let Ok(raw) = fs::read_to_string(path) {
+                if let Ok(khz) = raw.trim().parse::<u64>() {
+                    if khz > 0 {
+                        sum_khz += khz;
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(avg_khz) = sum_khz.checked_div(count) {
+        return Some((avg_khz / 1000) as u32);
+    }
+    if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
+        let mut sum_mhz = 0.0f64;
+        let mut n = 0u64;
+        for line in cpuinfo.lines() {
+            if let Some(rest) = line.strip_prefix("cpu MHz") {
+                if let Some((_, val)) = rest.split_once(':') {
+                    if let Ok(mhz) = val.trim().parse::<f64>() {
+                        sum_mhz += mhz;
+                        n += 1;
+                    }
+                }
+            }
+        }
+        if n > 0 {
+            return Some((sum_mhz / n as f64).round() as u32);
+        }
+    }
+    None
+}
+
+fn read_rapl_energy_uj() -> Option<u64> {
+    let raw = fs::read_to_string("/sys/class/powercap/intel-rapl:0/energy_uj").ok()?;
+    raw.trim().parse::<u64>().ok()
+}
+
+fn read_mem_usage_mb() -> (u64, u64, u8) {
+    let Ok(raw) = fs::read_to_string("/proc/meminfo") else {
+        return (0, 0, 0);
+    };
+    let mut total_kb = 0u64;
+    let mut avail_kb = 0u64;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+    let used_kb = total_kb.saturating_sub(avail_kb);
+    let pct = (used_kb * 100)
+        .checked_div(total_kb)
+        .map_or(0, |p| p.min(100) as u8);
+    (used_kb / 1024, total_kb / 1024, pct)
+}
+
+fn read_disk_sectors() -> std::collections::HashMap<String, (u64, u64)> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(raw) = fs::read_to_string("/proc/diskstats") else {
+        return map;
+    };
+    for line in raw.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 10 {
+            continue;
+        }
+        let name = parts[2];
+        // Include whole block devices (nvme0n1, sda, vda), skip partitions/loops/ram.
+        let is_nvme_disk = name.starts_with("nvme") && !name.contains('p');
+        let is_sd_or_vd = (name.starts_with("sd") || name.starts_with("vd"))
+            && name.chars().last().is_some_and(|c| c.is_ascii_alphabetic());
+        if !is_nvme_disk && !is_sd_or_vd {
+            continue;
+        }
+        let read_sec = parts[5].parse::<u64>().unwrap_or(0);
+        let write_sec = parts[9].parse::<u64>().unwrap_or(0);
+        map.insert(name.to_string(), (read_sec, write_sec));
+    }
+    map
+}
+
+fn read_all_hwmon_sensors() -> (Option<i32>, Vec<TempSensorReading>, Vec<FanReading>) {
+    let mut cpu_max: Option<i32> = None;
+    let mut fallback_max: Option<i32> = None;
+    let mut temps = Vec::new();
+    let mut fans = Vec::new();
+
+    if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
+        let mut dirs: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for hwmon_dir in dirs {
+            let chip = fs::read_to_string(hwmon_dir.join("name"))
+                .unwrap_or_else(|_| "hwmon".to_string())
+                .trim()
+                .to_string();
+            let chip_lower = chip.to_ascii_lowercase();
+            let is_cpu_chip = matches!(
+                chip_lower.as_str(),
+                "coretemp" | "k10temp" | "zenpower" | "cpu_thermal" | "soc_thermal"
+            );
+
+            let Ok(files) = fs::read_dir(&hwmon_dir) else {
+                continue;
+            };
+            let mut fnames: Vec<String> = files
+                .flatten()
+                .map(|f| f.file_name().to_string_lossy().into_owned())
+                .collect();
+            fnames.sort();
+
+            for fname in fnames {
+                if let Some(stem) = fname.strip_suffix("_input") {
+                    if stem.starts_with("temp") {
+                        if let Ok(raw) = fs::read_to_string(hwmon_dir.join(&fname)) {
+                            if let Ok(milli) = raw.trim().parse::<i32>() {
+                                let c = milli / 1000;
+                                // Skip invalid/unconnected sensors (<= 1 C or >= 115 C on non-CPU).
+                                let valid = if is_cpu_chip {
+                                    c > 1 && c < 125
+                                } else {
+                                    c > 1 && c < 115
+                                };
+                                if valid {
+                                    if is_cpu_chip {
+                                        cpu_max = Some(cpu_max.map_or(c, |p| p.max(c)));
+                                    } else {
+                                        fallback_max = Some(fallback_max.map_or(c, |p| p.max(c)));
+                                    }
+                                    let label =
+                                        fs::read_to_string(hwmon_dir.join(format!("{stem}_label")))
+                                            .ok()
+                                            .map(|s| s.trim().to_string())
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or_else(|| stem.to_string());
+                                    temps.push(TempSensorReading {
+                                        device: chip.clone(),
+                                        label,
+                                        temp_c: c,
+                                    });
+                                }
+                            }
+                        }
+                    } else if stem.starts_with("fan") {
+                        if let Ok(raw) = fs::read_to_string(hwmon_dir.join(&fname)) {
+                            if let Ok(rpm) = raw.trim().parse::<u32>() {
+                                if rpm > 0 && rpm < 25_000 {
+                                    let label =
+                                        fs::read_to_string(hwmon_dir.join(format!("{stem}_label")))
+                                            .ok()
+                                            .map(|s| s.trim().to_string())
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or_else(|| stem.to_string());
+                                    fans.push(FanReading {
+                                        device: chip.clone(),
+                                        label,
+                                        rpm,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if cpu_max.is_none() {
+        cpu_max = read_max_temp_c();
+    }
+
+    (cpu_max.or(fallback_max), temps, fans)
+}
+
 /// Read total EDAC correctable (`ce_count`) and uncorrectable (`ue_count`) counters.
 pub fn read_edac_counters() -> (u64, u64) {
     let mut ce = 0u64;

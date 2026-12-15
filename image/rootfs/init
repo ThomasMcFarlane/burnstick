@@ -43,7 +43,7 @@ for mod in \
     libata ahci nvme \
     virtio virtio_ring virtio_pci virtio_blk virtio_scsi \
     fat vfat exfat nls_cp437 nls_iso8859-1 nls_utf8 \
-    edac_core coretemp k10temp nct6775; do
+    edac_core coretemp k10temp nct6775 drivetemp jc42 spd5118; do
     modprobe "$mod" 2>/dev/null || true
 done
 

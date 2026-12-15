@@ -1171,15 +1171,37 @@ impl GuiRenderer {
         let metric_h = 72.0 * s;
         let banner_h = 40.0 * s;
 
-        // Flat hairline-separated telemetry strip (no nested boxes)
+        // Flat hairline-separated telemetry strip (CPU, RAM, Errors, Timer/Verdict)
         let tile_w = area.w / 4.0;
-        let temp_val = app
-            .max_temp_c
-            .map_or_else(|| "N/A".to_string(), |c| format!("{c} C"));
-        let edac_val = format!("{} / {}", app.edac_ce, app.edac_ue);
-        let edac_col = if app.edac_ue > 0 { DANGER } else { SUCCESS };
-        let mce_val = format!("{} / {}", app.mce_errors, app.kernel_hw_errors);
-        let mce_col = if app.mce_errors > 0 || app.kernel_hw_errors > 0 {
+        let cpu_val = match (app.telemetry.cpu_usage_pct, app.max_temp_c) {
+            (Some(pct), Some(c)) => format!("{pct}% · {c} C"),
+            (Some(pct), None) => format!("{pct}%"),
+            (None, Some(c)) => format!("{c} C"),
+            (None, None) => "N/A".to_string(),
+        };
+        let cpu_lbl = match (app.telemetry.cpu_freq_mhz, app.telemetry.cpu_power_w) {
+            (Some(mhz), Some(w)) => format!("CPU ({mhz} MHz · {w}W)"),
+            (Some(mhz), None) => format!("CPU ({mhz} MHz)"),
+            (None, Some(w)) => format!("CPU ({w}W)"),
+            (None, None) => "CPU USAGE / TEMP".to_string(),
+        };
+        let ram_val = if app.telemetry.ram_total_mb > 0 {
+            format!(
+                "{:.1}/{:.1}G ({}%)",
+                app.telemetry.ram_used_mb as f64 / 1024.0,
+                app.telemetry.ram_total_mb as f64 / 1024.0,
+                app.telemetry.ram_usage_pct
+            )
+        } else {
+            format!("{:.1} GiB", app.hw.ram_total_mb as f64 / 1024.0)
+        };
+        let err_val = format!(
+            "{}/{} · {}",
+            app.edac_ce,
+            app.edac_ue,
+            app.mce_errors + app.kernel_hw_errors
+        );
+        let err_col = if app.edac_ue > 0 || app.mce_errors > 0 || app.kernel_hw_errors > 0 {
             DANGER
         } else {
             SUCCESS
@@ -1196,9 +1218,9 @@ impl GuiRenderer {
         };
 
         let tiles = [
-            ("MAX TEMP", temp_val, WARN),
-            ("EDAC CE / UE", edac_val, edac_col),
-            ("MCE / HW", mce_val, mce_col),
+            (cpu_lbl.as_str(), cpu_val, WARN),
+            ("RAM USAGE", ram_val, ACCENT),
+            ("EDAC · MCE/HW", err_val, err_col),
             (time_lbl, time_val, time_col),
         ];
 
@@ -1353,34 +1375,79 @@ impl GuiRenderer {
             );
         }
 
-        // Word Wrap toggle button
-        cursor_x -= wrap_w + 8.0 * s;
-        let wrap_lbl = if app.log_wrap {
-            "Wrap: ON"
-        } else {
-            "Wrap: OFF"
-        };
+        // Word Wrap toggle button (only when viewing Logs)
+        if !app.show_sensors {
+            cursor_x -= wrap_w + 8.0 * s;
+            let wrap_lbl = if app.log_wrap {
+                "Wrap: ON"
+            } else {
+                "Wrap: OFF"
+            };
+            self.draw_button(
+                RectF::new(cursor_x, btn_y, wrap_w, btn_h),
+                wrap_lbl,
+                11.5 * s,
+                if app.log_wrap {
+                    (22, 54, 74)
+                } else {
+                    BG_SURFACE_ALT
+                },
+                BG_SURFACE_PRESS,
+                if app.log_wrap { ACCENT } else { TEXT_SECONDARY },
+                Some(if app.log_wrap {
+                    (ACCENT.0, ACCENT.1, ACCENT.2, 130)
+                } else {
+                    (226, 232, 240, 30)
+                }),
+                4.0 * s,
+                AppAction::ToggleLogWrap,
+            );
+        }
+
+        // Sensors / Logs toggle button
+        let sens_w = 82.0 * s;
+        cursor_x -= sens_w + 8.0 * s;
         self.draw_button(
-            RectF::new(cursor_x, btn_y, wrap_w, btn_h),
-            wrap_lbl,
+            RectF::new(cursor_x, btn_y, sens_w, btn_h),
+            if app.show_sensors { "Logs" } else { "Sensors" },
             11.5 * s,
-            if app.log_wrap {
+            if app.show_sensors {
                 (22, 54, 74)
             } else {
                 BG_SURFACE_ALT
             },
             BG_SURFACE_PRESS,
-            if app.log_wrap { ACCENT } else { TEXT_SECONDARY },
-            Some(if app.log_wrap {
+            if app.show_sensors { ACCENT } else { WARN },
+            Some(if app.show_sensors {
                 (ACCENT.0, ACCENT.1, ACCENT.2, 130)
             } else {
-                (226, 232, 240, 30)
+                (WARN.0, WARN.1, WARN.2, 85)
             }),
             4.0 * s,
-            AppAction::ToggleLogWrap,
+            AppAction::ToggleSensorsView,
         );
 
         let title_w = (cursor_x - (area.x + 18.0 * s) - 10.0 * s).max(60.0);
+        if app.show_sensors {
+            self.draw_text(
+                FontKind::SansBold,
+                "Live Device Temperatures, Fans & I/O",
+                area.x + 18.0 * s,
+                log_top + (head_h - 14.5 * s) * 0.5,
+                14.5 * s,
+                TEXT_PRIMARY,
+                title_w,
+            );
+            let well = RectF::new(
+                area.x,
+                log_top + head_h + 1.0,
+                area.w,
+                (area.y + area.h - (log_top + head_h + 1.0)).max(40.0),
+            );
+            self.fill_rect(well, (BG_INPUT.0, BG_INPUT.1, BG_INPUT.2, 255));
+            self.draw_sensors_well(app, well, s);
+            return;
+        }
         if let Some(item) = app.items.get(app.selected_index) {
             let title = if item.detail.is_empty() {
                 format!("{} Log", item.config.tool.display_name())
@@ -1470,6 +1537,115 @@ impl GuiRenderer {
                     );
                 }
             }
+        }
+    }
+
+    fn draw_sensors_well(&mut self, app: &App, well: RectF, s: f32) {
+        let t = &app.telemetry;
+        let mut rows: Vec<(String, String, (u8, u8, u8))> = Vec::new();
+
+        if let Some(pct) = t.cpu_usage_pct {
+            let mut detail = format!("{pct}%");
+            if let Some(mhz) = t.cpu_freq_mhz {
+                detail.push_str(&format!(" · {mhz} MHz"));
+            }
+            if let Some(w) = t.cpu_power_w {
+                detail.push_str(&format!(" · {w} W"));
+            }
+            rows.push(("CPU Load & Power".into(), detail, ACCENT));
+        }
+        if t.ram_total_mb > 0 {
+            rows.push((
+                "Memory Usage".into(),
+                format!(
+                    "{:.2} / {:.2} GiB ({}%)",
+                    t.ram_used_mb as f64 / 1024.0,
+                    t.ram_total_mb as f64 / 1024.0,
+                    t.ram_usage_pct
+                ),
+                ACCENT,
+            ));
+        }
+
+        for sens in &t.temps {
+            let col = if sens.temp_c >= 90 {
+                DANGER
+            } else if sens.temp_c >= 75 {
+                WARN
+            } else {
+                SUCCESS
+            };
+            rows.push((
+                format!("Temp · {} / {}", sens.device, sens.label),
+                format!("{} C", sens.temp_c),
+                col,
+            ));
+        }
+
+        for fan in &t.fans {
+            rows.push((
+                format!("Fan · {} / {}", fan.device, fan.label),
+                format!("{} RPM", fan.rpm),
+                TEXT_PRIMARY,
+            ));
+        }
+
+        for disk in &t.disks {
+            rows.push((
+                format!("Disk I/O · {}", disk.device),
+                format!("R {} KB/s · W {} KB/s", disk.read_kbps, disk.write_kbps),
+                TEXT_SECONDARY,
+            ));
+        }
+
+        let font_sz = 13.5 * s;
+        let row_h = 26.0 * s;
+        let max_rows = ((well.h - 20.0 * s) / row_h).floor().max(1.0) as usize;
+
+        if rows.is_empty() {
+            self.draw_text(
+                FontKind::MonoReg,
+                "(Waiting for first telemetry sample...)",
+                well.x + 18.0 * s,
+                well.y + 14.0 * s,
+                font_sz,
+                TEXT_MUTED,
+                well.w - 36.0 * s,
+            );
+            return;
+        }
+
+        let val_w = 230.0 * s;
+        let lbl_w = (well.w - val_w - 44.0 * s).max(120.0);
+        for (i, (label, value, col)) in rows.into_iter().take(max_rows).enumerate() {
+            let y = well.y + 10.0 * s + i as f32 * row_h;
+            self.draw_text(
+                FontKind::MonoReg,
+                &label,
+                well.x + 18.0 * s,
+                y,
+                font_sz,
+                TEXT_SECONDARY,
+                lbl_w,
+            );
+            self.draw_text(
+                FontKind::SansBold,
+                &value,
+                well.x + well.w - val_w - 18.0 * s,
+                y,
+                font_sz,
+                col,
+                val_w,
+            );
+            self.fill_rect(
+                RectF::new(
+                    well.x + 14.0 * s,
+                    y + row_h - 4.0 * s,
+                    well.w - 28.0 * s,
+                    1.0,
+                ),
+                DIVIDER,
+            );
         }
     }
 
