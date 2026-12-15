@@ -187,7 +187,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" release-files/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "burnstick ${GITHUB_REF_NAME}" \
+          RELEASE_ARGS=(
+            --repo "${GITHUB_REPOSITORY}"
+            --title "burnstick ${GITHUB_REF_NAME}"
             --generate-notes
+          )
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" release-files/* "${RELEASE_ARGS[@]}"
