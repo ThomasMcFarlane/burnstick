@@ -4,6 +4,7 @@ mod evdev_input;
 mod fb;
 mod gui;
 mod hardware;
+mod iso_boot;
 mod runner;
 mod time_util;
 mod uefi;
@@ -44,6 +45,7 @@ struct CliArgs {
     screenshot_size: (u32, u32),
     burnlog_dir: PathBuf,
     efivars_dir: PathBuf,
+    ventoy_dir: PathBuf,
     dmi_dir: PathBuf,
 }
 
@@ -60,6 +62,9 @@ fn parse_args() -> CliArgs {
         efivars_dir: PathBuf::from(
             std::env::var("EFIVARS_DIR")
                 .unwrap_or_else(|_| "/sys/firmware/efi/efivars".to_string()),
+        ),
+        ventoy_dir: PathBuf::from(
+            std::env::var("VENTOY_MNT").unwrap_or_else(|_| "/mnt/ventoy".to_string()),
         ),
         dmi_dir: PathBuf::from(
             std::env::var("DMI_DIR").unwrap_or_else(|_| "/sys/class/dmi/id".to_string()),
@@ -99,6 +104,11 @@ fn parse_args() -> CliArgs {
             "--efivars" => {
                 if let Some(val) = it.next() {
                     args.efivars_dir = PathBuf::from(val);
+                }
+            }
+            "--ventoy" => {
+                if let Some(val) = it.next() {
+                    args.ventoy_dir = PathBuf::from(val);
                 }
             }
             "--dmi" => {
@@ -242,6 +252,10 @@ fn main() {
     }
 
     let mut app = App::new(hw, &cfg, cli.burnlog_dir.clone(), cli.efivars_dir.clone());
+    app.set_ventoy_dir(cli.ventoy_dir.clone());
+    if iso_boot::ensure_ventoy_mounted(&cli.ventoy_dir) {
+        iso_boot::reset_ventoy_default_to_burnstick(&cli.ventoy_dir);
+    }
     let should_auto_resume = app.check_auto_resume();
 
     if cfg.ui_mode != UiMode::Tui {

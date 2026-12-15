@@ -1,0 +1,286 @@
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
+use std::process::Command;
+
+const BOOTABLE_EXTENSIONS: &[&str] = &["iso", "img", "wim", "vhd", "vhdx", "efi"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootImageEntry {
+    pub name: String,
+    /// Path relative to the Ventoy partition root, always starting with `/` (e.g. `/arch.iso`).
+    pub rel_path: String,
+    pub size_bytes: u64,
+}
+
+impl BootImageEntry {
+    pub fn size_label(&self) -> String {
+        format_bytes(self.size_bytes)
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    } else if bytes as f64 >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else if bytes as f64 >= KIB {
+        format!("{:.0} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn is_mounted(mount_dir: &Path) -> bool {
+    let target = mount_dir.to_string_lossy();
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+        for line in mounts.lines() {
+            if let Some(mp) = line.split_whitespace().nth(1) {
+                if mp == target.as_ref() {
+                    return true;
+                }
+            }
+        }
+    }
+    mount_dir.join("ventoy").exists() || mount_dir.join("burnstick.efi").exists()
+}
+
+/// Mount the `Ventoy` data partition at `mount_dir` if present.
+pub fn ensure_ventoy_mounted(mount_dir: &Path) -> bool {
+    if is_mounted(mount_dir) {
+        return true;
+    }
+    let _ = fs::create_dir_all(mount_dir);
+
+    let dev = find_ventoy_device();
+    let Some(dev) = dev else {
+        return false;
+    };
+
+    for args in [
+        vec!["-o", "sync,flush,utf8", &dev],
+        vec!["-o", "sync", &dev],
+        vec![&dev],
+    ] {
+        let mut cmd = Command::new("mount");
+        cmd.args(&args);
+        cmd.arg(mount_dir);
+        if cmd.status().map(|s| s.success()).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_ventoy_device() -> Option<String> {
+    for args in [
+        vec!["-L", "Ventoy"],
+        vec!["-L", "VENTOY"],
+        vec!["-t", "PARTLABEL=Ventoy", "-o", "device"],
+    ] {
+        if let Ok(out) = Command::new("blkid").args(&args).output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if let Some(first) = s.lines().next() {
+                    let trimmed = first.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Scan `mount_dir` recursively (up to depth 4) for Ventoy-bootable ISO/IMG/WIM/VHD/EFI files.
+pub fn scan_boot_images(mount_dir: &Path) -> Vec<BootImageEntry> {
+    let mut results = Vec::new();
+    if !mount_dir.exists() {
+        return results;
+    }
+    walk_dir(mount_dir, mount_dir, 0, &mut results);
+    results.sort_by(|a, b| {
+        a.rel_path
+            .to_ascii_lowercase()
+            .cmp(&b.rel_path.to_ascii_lowercase())
+    });
+    results
+}
+
+fn walk_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<BootImageEntry>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let lower_name = name_str.to_ascii_lowercase();
+        if path.is_dir() {
+            if matches!(
+                lower_name.as_str(),
+                "ventoy" | "system volume information" | "$recycle.bin" | "lost+found"
+            ) {
+                continue;
+            }
+            walk_dir(root, &path, depth + 1, out);
+            continue;
+        }
+
+        if depth == 0 && lower_name == "burnstick.efi" {
+            continue;
+        }
+
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let lower_ext = ext.to_ascii_lowercase();
+        if !BOOTABLE_EXTENSIONS.contains(&lower_ext.as_str()) {
+            continue;
+        }
+
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        out.push(BootImageEntry {
+            name: name_str.to_string(),
+            rel_path: rel_str,
+            size_bytes,
+        });
+    }
+}
+
+/// Update `<mount_dir>/ventoy/ventoy.json` with `VTOY_DEFAULT_IMAGE` and `VTOY_MENU_TIMEOUT`,
+/// preserving existing `menu_alias` and other Ventoy configuration keys.
+pub fn write_ventoy_default_image(
+    mount_dir: &Path,
+    image_path: &str,
+    timeout_secs: u32,
+) -> io::Result<()> {
+    let ventoy_dir = mount_dir.join("ventoy");
+    fs::create_dir_all(&ventoy_dir)?;
+    let json_path = ventoy_dir.join("ventoy.json");
+
+    let mut root: Value = fs::read_to_string(&json_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .filter(|v: &Value| v.is_object())
+        .unwrap_or_else(|| {
+            json!({
+                "control": [],
+                "menu_alias": [
+                    {
+                        "image": "/burnstick.efi",
+                        "alias": "Burnstick Hardware Burn-In"
+                    }
+                ]
+            })
+        });
+
+    let obj = root.as_object_mut().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "ventoy.json is not an object")
+    })?;
+
+    let control_entry = obj
+        .entry("control".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !control_entry.is_array() {
+        *control_entry = Value::Array(Vec::new());
+    }
+    let arr = control_entry.as_array_mut().expect("control array");
+
+    // Remove existing VTOY_DEFAULT_IMAGE / VTOY_MENU_TIMEOUT entries so there are no duplicates.
+    arr.retain(|item| {
+        !item.as_object().is_some_and(|m| {
+            m.contains_key("VTOY_DEFAULT_IMAGE") || m.contains_key("VTOY_MENU_TIMEOUT")
+        })
+    });
+    arr.push(json!({ "VTOY_DEFAULT_IMAGE": image_path }));
+    arr.push(json!({ "VTOY_MENU_TIMEOUT": timeout_secs.to_string() }));
+
+    let serialized = serde_json::to_string_pretty(&root)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        + "\n";
+    let mut file = fs::File::create(&json_path)?;
+    file.write_all(serialized.as_bytes())?;
+    file.sync_all()?;
+    let _ = Command::new("sync").status();
+    Ok(())
+}
+
+/// Reset Ventoy's default boot target back to `/burnstick.efi` (1s timeout) on startup.
+pub fn reset_ventoy_default_to_burnstick(mount_dir: &Path) {
+    if mount_dir.join("ventoy").exists() || mount_dir.join("burnstick.efi").exists() {
+        let _ = write_ventoy_default_image(mount_dir, "/burnstick.efi", 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(prefix: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("burnstick-iso-{prefix}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn scans_bootable_images_and_skips_burnstick_and_ventoy_dir() {
+        let dir = temp_dir("scan");
+        fs::create_dir_all(dir.join("ventoy")).unwrap();
+        fs::create_dir_all(dir.join("Linux")).unwrap();
+        fs::write(dir.join("burnstick.efi"), b"efi").unwrap();
+        fs::write(dir.join("ventoy/ventoy.json"), b"{}").unwrap();
+        fs::write(dir.join("archlinux-2026.12.01-x86_64.iso"), vec![0u8; 2048]).unwrap();
+        fs::write(dir.join("Linux/ubuntu-24.04.iso"), vec![0u8; 4096]).unwrap();
+        fs::write(dir.join("notes.txt"), b"ignore").unwrap();
+
+        let entries = scan_boot_images(&dir);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].rel_path, "/archlinux-2026.12.01-x86_64.iso");
+        assert_eq!(entries[1].rel_path, "/Linux/ubuntu-24.04.iso");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn updates_ventoy_json_default_image_preserving_aliases() {
+        let dir = temp_dir("json");
+        write_ventoy_default_image(&dir, "/archlinux-2026.12.01-x86_64.iso", 1).unwrap();
+        let raw = fs::read_to_string(dir.join("ventoy/ventoy.json")).unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            v["control"][0]["VTOY_DEFAULT_IMAGE"],
+            "/archlinux-2026.12.01-x86_64.iso"
+        );
+        assert_eq!(v["control"][1]["VTOY_MENU_TIMEOUT"], "1");
+        assert_eq!(v["menu_alias"][0]["image"], "/burnstick.efi");
+
+        // Reset back to Burnstick and verify no duplicate control keys.
+        reset_ventoy_default_to_burnstick(&dir);
+        let raw2 = fs::read_to_string(dir.join("ventoy/ventoy.json")).unwrap();
+        let v2: Value = serde_json::from_str(&raw2).unwrap();
+        assert_eq!(v2["control"].as_array().unwrap().len(), 2);
+        assert_eq!(v2["control"][0]["VTOY_DEFAULT_IMAGE"], "/burnstick.efi");
+        let _ = fs::remove_dir_all(dir);
+    }
+}

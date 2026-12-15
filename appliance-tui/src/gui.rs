@@ -545,6 +545,7 @@ impl GuiRenderer {
         // Mode status tag on far right
         let (mode_label, mode_fg, mode_bg) = match app.mode {
             AppMode::Setup | AppMode::EditingValue => ("SETUP", ACCENT, (56, 189, 248, 32)),
+            AppMode::BootIsos => ("BOOT ISOS", ACCENT, (56, 189, 248, 32)),
             AppMode::PowerMenu => ("POWER", WARN, (245, 158, 11, 36)),
             AppMode::Running => ("RUNNING", WARN, (245, 158, 11, 40)),
             AppMode::FinalReport => match app.overall_status.as_deref() {
@@ -598,6 +599,11 @@ impl GuiRenderer {
     }
 
     fn draw_body(&mut self, app: &App, area: RectF, s: f32) {
+        if app.mode == AppMode::BootIsos {
+            self.draw_boot_isos_panel(app, area, s);
+            return;
+        }
+
         let sidebar_w = (area.w * 0.33).clamp(240.0 * s, 410.0 * s);
         let sidebar = RectF::new(area.x, area.y, sidebar_w, area.h);
         let detail = RectF::new(
@@ -611,13 +617,179 @@ impl GuiRenderer {
         self.fill_rect(RectF::new(area.x + sidebar_w, area.y, 1.0, area.h), DIVIDER);
 
         match app.mode {
-            AppMode::Setup | AppMode::EditingValue | AppMode::PowerMenu => {
+            AppMode::Setup | AppMode::EditingValue | AppMode::PowerMenu | AppMode::BootIsos => {
                 self.draw_setup_panel(app, detail, s);
             }
             AppMode::Running | AppMode::FinalReport => {
                 self.draw_run_panel(app, detail, s);
             }
         }
+    }
+
+    fn draw_boot_isos_panel(&mut self, app: &App, area: RectF, s: f32) {
+        let pad = 26.0 * s;
+        let inner_x = area.x + pad;
+        let inner_w = area.w - pad * 2.0;
+
+        self.draw_text(
+            FontKind::SansBold,
+            "Bootable ISOs & Images",
+            inner_x,
+            area.y + pad,
+            22.0 * s,
+            TEXT_PRIMARY,
+            inner_w - 140.0 * s,
+        );
+        self.draw_text(
+            FontKind::SansReg,
+            "Tap an image on the Ventoy USB partition to boot it automatically with no keyboard.",
+            inner_x,
+            area.y + pad + 32.0 * s,
+            13.5 * s,
+            TEXT_SECONDARY,
+            inner_w - 140.0 * s,
+        );
+
+        self.draw_button(
+            RectF::new(
+                area.x + area.w - pad - 116.0 * s,
+                area.y + pad,
+                116.0 * s,
+                40.0 * s,
+            ),
+            "Refresh",
+            14.0 * s,
+            BG_SURFACE_ALT,
+            BG_SURFACE_PRESS,
+            ACCENT,
+            Some((ACCENT.0, ACCENT.1, ACCENT.2, 85)),
+            5.0 * s,
+            AppAction::RefreshIsos,
+        );
+
+        let list_top = area.y + pad + 64.0 * s;
+        self.fill_rect(RectF::new(inner_x, list_top, inner_w, 1.0), DIVIDER);
+
+        let status_h = 38.0 * s;
+        let list_bottom = area.y + area.h - pad - status_h - 14.0 * s;
+        let list_h = (list_bottom - list_top - 1.0).max(80.0);
+
+        if app.iso_entries.is_empty() {
+            self.draw_text(
+                FontKind::SansBold,
+                "No bootable ISO, IMG, WIM, or EFI files found",
+                inner_x,
+                list_top + 28.0 * s,
+                16.0 * s,
+                TEXT_PRIMARY,
+                inner_w,
+            );
+            self.draw_text(
+                FontKind::SansReg,
+                "Copy .iso files onto the Ventoy partition of this USB stick, then tap Refresh.",
+                inner_x,
+                list_top + 56.0 * s,
+                14.0 * s,
+                TEXT_SECONDARY,
+                inner_w,
+            );
+        } else {
+            let row_h = 64.0 * s;
+            let max_visible = (list_h / row_h).floor().max(1.0) as usize;
+            let scroll_start = if app.selected_iso >= max_visible {
+                app.selected_iso + 1 - max_visible
+            } else {
+                0
+            };
+            let end = (scroll_start + max_visible).min(app.iso_entries.len());
+
+            for (vis_idx, idx) in (scroll_start..end).enumerate() {
+                let entry = &app.iso_entries[idx];
+                let ry = list_top + 1.0 + vis_idx as f32 * row_h;
+                let row_rect = RectF::new(inner_x, ry, inner_w, row_h);
+                let selected = idx == app.selected_iso;
+                let row_id = self.alloc_id();
+                let pressed = self.pressed_id == Some(row_id);
+
+                if pressed {
+                    self.fill_rect(
+                        row_rect,
+                        (
+                            BG_SURFACE_PRESS.0,
+                            BG_SURFACE_PRESS.1,
+                            BG_SURFACE_PRESS.2,
+                            255,
+                        ),
+                    );
+                } else if selected {
+                    self.fill_rect(row_rect, (56, 189, 248, 24));
+                    self.fill_rect(
+                        RectF::new(row_rect.x, row_rect.y, 3.0 * s, row_rect.h),
+                        (ACCENT.0, ACCENT.1, ACCENT.2, 255),
+                    );
+                }
+                self.fill_rect(
+                    RectF::new(row_rect.x, row_rect.y + row_rect.h - 1.0, row_rect.w, 1.0),
+                    DIVIDER,
+                );
+
+                let size_w = 110.0 * s;
+                self.draw_text(
+                    FontKind::SansBold,
+                    &entry.name,
+                    row_rect.x + 18.0 * s,
+                    row_rect.y + 12.0 * s,
+                    16.0 * s,
+                    if selected {
+                        TEXT_PRIMARY
+                    } else {
+                        (222, 228, 238)
+                    },
+                    row_rect.w - size_w - 36.0 * s,
+                );
+                self.draw_text(
+                    FontKind::MonoReg,
+                    &entry.rel_path,
+                    row_rect.x + 18.0 * s,
+                    row_rect.y + 37.0 * s,
+                    12.5 * s,
+                    TEXT_SECONDARY,
+                    row_rect.w - size_w - 36.0 * s,
+                );
+                self.draw_text(
+                    FontKind::SansBold,
+                    &entry.size_label(),
+                    row_rect.x + row_rect.w - size_w - 14.0 * s,
+                    row_rect.y + (row_rect.h - 14.0 * s) * 0.5,
+                    14.0 * s,
+                    TEXT_SECONDARY,
+                    size_w,
+                );
+
+                self.hit_targets.push(HitTarget {
+                    id: row_id,
+                    rect: row_rect,
+                    action: AppAction::SelectIso(idx),
+                });
+            }
+        }
+
+        // Bottom status strip
+        let banner = RectF::new(inner_x, area.y + area.h - pad - status_h, inner_w, status_h);
+        self.fill_rect(banner, (56, 189, 248, 18));
+        self.fill_rect(
+            RectF::new(banner.x, banner.y, 3.0 * s, banner.h),
+            (ACCENT.0, ACCENT.1, ACCENT.2, 220),
+        );
+        self.draw_text(
+            FontKind::SansReg,
+            &app.status_message,
+            banner.x + 14.0 * s,
+            banner.y + (banner.h - 13.5 * s) * 0.5,
+            13.5 * s,
+            TEXT_PRIMARY,
+            banner.w - 24.0 * s,
+        );
     }
 
     fn draw_sidebar(&mut self, app: &App, area: RectF, s: f32) {
@@ -1216,6 +1388,7 @@ impl GuiRenderer {
         match app.mode {
             AppMode::Setup | AppMode::EditingValue | AppMode::PowerMenu => {
                 let start_w = 228.0 * s;
+                let iso_w = 148.0 * s;
                 let power_w = 172.0 * s;
                 let shell_w = 104.0 * s;
                 self.draw_button(
@@ -1228,6 +1401,22 @@ impl GuiRenderer {
                     None,
                     rad,
                     AppAction::StartRun,
+                );
+                self.draw_button(
+                    RectF::new(
+                        rect.w - pad - start_w - 10.0 * s - iso_w,
+                        btn_y,
+                        iso_w,
+                        btn_h,
+                    ),
+                    "Boot ISOs",
+                    15.0 * s,
+                    BG_SURFACE_ALT,
+                    BG_SURFACE_PRESS,
+                    ACCENT,
+                    Some((ACCENT.0, ACCENT.1, ACCENT.2, 95)),
+                    rad,
+                    AppAction::OpenBootIsos,
                 );
                 self.draw_button(
                     RectF::new(pad, btn_y, power_w, btn_h),
@@ -1250,6 +1439,45 @@ impl GuiRenderer {
                     Some((226, 232, 240, 30)),
                     rad,
                     AppAction::ExitToShell,
+                );
+            }
+            AppMode::BootIsos => {
+                let back_w = 178.0 * s;
+                let power_w = 172.0 * s;
+                let boot_w = 236.0 * s;
+                self.draw_button(
+                    RectF::new(pad, btn_y, back_w, btn_h),
+                    "Back to Burn-In",
+                    14.5 * s,
+                    BG_SURFACE_ALT,
+                    BG_SURFACE_PRESS,
+                    TEXT_PRIMARY,
+                    Some((226, 232, 240, 34)),
+                    rad,
+                    AppAction::CloseBootIsos,
+                );
+                self.draw_button(
+                    RectF::new(pad + back_w + 10.0 * s, btn_y, power_w, btn_h),
+                    "Power & Reboot",
+                    14.5 * s,
+                    BG_SURFACE_ALT,
+                    BG_SURFACE_PRESS,
+                    WARN,
+                    Some((WARN.0, WARN.1, WARN.2, 75)),
+                    rad,
+                    AppAction::OpenPowerMenu,
+                );
+                let has_iso = !app.iso_entries.is_empty();
+                self.draw_button(
+                    RectF::new(rect.w - pad - boot_w, btn_y, boot_w, btn_h),
+                    "Boot Selected ISO",
+                    15.5 * s,
+                    if has_iso { ACCENT_SOLID } else { CONTROL_OFF },
+                    if has_iso { ACCENT_PRESS } else { CONTROL_OFF },
+                    if has_iso { BG_APP } else { TEXT_MUTED },
+                    None,
+                    rad,
+                    AppAction::BootSelectedIso,
                 );
             }
             AppMode::Running => {

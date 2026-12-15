@@ -76,6 +76,7 @@ pub fn draw(frame: &mut Frame, app: &App) -> TuiHitMap {
 fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     let mode_label = match app.mode {
         AppMode::Setup | AppMode::EditingValue => "SETUP",
+        AppMode::BootIsos => "BOOT ISOS",
         AppMode::PowerMenu => "POWER MENU",
         AppMode::Running => "RUNNING",
         AppMode::FinalReport => match app.overall_status.as_deref() {
@@ -132,6 +133,11 @@ fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_main_panes(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMap) {
+    if app.mode == AppMode::BootIsos {
+        draw_boot_isos_tui(frame, app, area, hits);
+        return;
+    }
+
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
@@ -139,6 +145,63 @@ fn draw_main_panes(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMa
 
     draw_sidebar(frame, app, chunks[0], hits);
     draw_right_pane(frame, app, chunks[1], hits);
+}
+
+fn draw_boot_isos_tui(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMap) {
+    let items: Vec<ListItem> = if app.iso_entries.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "No bootable ISO/IMG/WIM/EFI files found on the Ventoy partition.",
+            Style::default().fg(Color::DarkGray),
+        )))]
+    } else {
+        app.iso_entries
+            .iter()
+            .map(|e| {
+                ListItem::new(Line::from(vec![
+                    Span::raw(e.rel_path.as_str()),
+                    Span::styled(
+                        format!("  ({})", e.size_label()),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]))
+            })
+            .collect()
+    };
+
+    let mut state = ListState::default();
+    if !app.iso_entries.is_empty() {
+        state.select(Some(app.selected_iso));
+    }
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .title(" Bootable ISOs on Ventoy (Tap) ")
+                .borders(Borders::ALL),
+        )
+        .highlight_style(
+            Style::default()
+                .bg(Color::Blue)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
+    frame.render_stateful_widget(list, area, &mut state);
+
+    let inner_x = area.x.saturating_add(1);
+    let inner_y = area.y.saturating_add(1);
+    let inner_w = area.width.saturating_sub(2);
+    let inner_h = area.height.saturating_sub(2);
+    for idx in 0..app.iso_entries.len() {
+        let row_y = inner_y.saturating_add(idx as u16);
+        if row_y >= inner_y.saturating_add(inner_h) {
+            break;
+        }
+        hits.push(
+            Rect::new(inner_x, row_y, inner_w, 1),
+            AppAction::SelectIso(idx),
+        );
+    }
 }
 
 fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMap) {
@@ -237,7 +300,7 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMap) 
 
 fn draw_right_pane(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMap) {
     match app.mode {
-        AppMode::Setup | AppMode::EditingValue | AppMode::PowerMenu => {
+        AppMode::Setup | AppMode::EditingValue | AppMode::PowerMenu | AppMode::BootIsos => {
             draw_setup_detail(frame, app, area, hits);
         }
         AppMode::Running | AppMode::FinalReport => {
@@ -678,6 +741,12 @@ fn draw_bottom_bar(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMa
                     AppAction::StartRun,
                 ),
                 (
+                    "[I] Boot ISOs",
+                    Color::White,
+                    Color::Blue,
+                    AppAction::OpenBootIsos,
+                ),
+                (
                     "[P] Power Menu",
                     Color::Black,
                     Color::Yellow,
@@ -688,6 +757,31 @@ fn draw_bottom_bar(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMa
                     Color::White,
                     Color::DarkGray,
                     AppAction::ExitToShell,
+                ),
+            ],
+            hits,
+        ),
+        AppMode::BootIsos => draw_button_row(
+            frame,
+            inner,
+            &[
+                (
+                    "[Enter] Boot ISO",
+                    Color::Black,
+                    Color::Cyan,
+                    AppAction::BootSelectedIso,
+                ),
+                (
+                    "[R] Refresh",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::RefreshIsos,
+                ),
+                (
+                    "[Esc] Back",
+                    Color::White,
+                    Color::DarkGray,
+                    AppAction::CloseBootIsos,
                 ),
             ],
             hits,
