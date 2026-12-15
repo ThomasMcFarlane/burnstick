@@ -116,6 +116,44 @@ impl ToolConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayRotation {
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+impl DisplayRotation {
+    pub fn from_degrees(val: &str) -> Option<Self> {
+        match val.trim() {
+            "0" => Some(Self::Deg0),
+            "90" => Some(Self::Deg90),
+            "180" => Some(Self::Deg180),
+            "270" => Some(Self::Deg270),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiMode {
+    Auto,
+    Gui,
+    Tui,
+}
+
+impl UiMode {
+    pub fn parse(val: &str) -> Option<Self> {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "gui" => Some(Self::Gui),
+            "tui" => Some(Self::Tui),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BurnstickConfig {
     pub profile: String,
@@ -127,6 +165,8 @@ pub struct BurnstickConfig {
     pub per_core_secs: u64,
     pub auto_reboot_after_memtest: bool,
     pub poweroff_on_complete: bool,
+    pub ui_mode: UiMode,
+    pub display_rotation: DisplayRotation,
 }
 
 impl Default for BurnstickConfig {
@@ -141,6 +181,8 @@ impl Default for BurnstickConfig {
             per_core_secs: 60,
             auto_reboot_after_memtest: true,
             poweroff_on_complete: false,
+            ui_mode: UiMode::Auto,
+            display_rotation: DisplayRotation::Deg0,
         }
     }
 }
@@ -198,6 +240,16 @@ impl BurnstickConfig {
                 }
                 "POWEROFF_ON_COMPLETE" => {
                     cfg.poweroff_on_complete = val == "1" || val.eq_ignore_ascii_case("true");
+                }
+                "UI_MODE" => {
+                    if let Some(m) = UiMode::parse(val) {
+                        cfg.ui_mode = m;
+                    }
+                }
+                "DISPLAY_ROTATION" => {
+                    if let Some(r) = DisplayRotation::from_degrees(val) {
+                        cfg.display_rotation = r;
+                    }
                 }
                 _ => {}
             }
@@ -372,8 +424,22 @@ pub fn write_grubenv_next_boot(burnlog_dir: &Path, target: &str) -> std::io::Res
 
 /// Read `burnstick.profile=<name>` from `/proc/cmdline` if present.
 pub fn read_cmdline_profile(cmdline: &str) -> Option<String> {
+    read_cmdline_param(cmdline, "burnstick.profile=")
+}
+
+/// Read `burnstick.ui=<auto|gui|tui>` from `/proc/cmdline` if present.
+pub fn read_cmdline_ui_mode(cmdline: &str) -> Option<UiMode> {
+    read_cmdline_param(cmdline, "burnstick.ui=").and_then(|v| UiMode::parse(&v))
+}
+
+/// Read `burnstick.rotate=<0|90|180|270>` from `/proc/cmdline` if present.
+pub fn read_cmdline_rotation(cmdline: &str) -> Option<DisplayRotation> {
+    read_cmdline_param(cmdline, "burnstick.rotate=").and_then(|v| DisplayRotation::from_degrees(&v))
+}
+
+fn read_cmdline_param(cmdline: &str, prefix: &str) -> Option<String> {
     for token in cmdline.split_whitespace() {
-        if let Some(val) = token.strip_prefix("burnstick.profile=") {
+        if let Some(val) = token.strip_prefix(prefix) {
             if !val.is_empty() {
                 return Some(val.to_string());
             }
