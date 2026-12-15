@@ -523,43 +523,82 @@ fn run_cmd_capture(program: &str, args: &[&str]) -> String {
 }
 
 /// Read highest CPU/system temperature in degrees Celsius from sysfs thermal/hwmon.
+/// Read the highest valid CPU temperature in degrees Celsius.
+///
+/// Prefers real CPU thermal drivers (`coretemp`, `k10temp`, `zenpower`, `x86_pkg_temp`, etc.)
+/// so floating/unconnected motherboard Super I/O thermistor pins (e.g. `nct6775` AUXTIN
+/// reading 121-127 C) never pollute the display. Falls back to other sensors only when no
+/// CPU sensor is present, filtering out disconnected/bogus readings (>= 115 C).
 pub fn read_max_temp_c() -> Option<i32> {
-    let mut max_c: Option<i32> = None;
+    let mut cpu_max_c: Option<i32> = None;
+    let mut fallback_max_c: Option<i32> = None;
 
-    let mut check_file = |path: &Path| {
-        if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(milli) = raw.trim().parse::<i32>() {
-                if milli > 1000 && milli < 150_000 {
-                    let c = milli / 1000;
-                    max_c = Some(max_c.map_or(c, |prev| prev.max(c)));
-                }
-            }
+    let read_millic = |path: &Path| -> Option<i32> {
+        let raw = fs::read_to_string(path).ok()?;
+        let milli = raw.trim().parse::<i32>().ok()?;
+        if milli > 1_000 && milli < 125_000 {
+            Some(milli / 1000)
+        } else {
+            None
         }
     };
 
-    if let Ok(entries) = fs::read_dir("/sys/class/thermal") {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with("thermal_zone") {
-                check_file(&entry.path().join("temp"));
-            }
-        }
-    }
-
     if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
         for entry in entries.flatten() {
-            if let Ok(files) = fs::read_dir(entry.path()) {
+            let hwmon_dir = entry.path();
+            let chip_name = fs::read_to_string(hwmon_dir.join("name"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let is_cpu_chip = matches!(
+                chip_name.as_str(),
+                "coretemp" | "k10temp" | "zenpower" | "cpu_thermal" | "soc_thermal" | "acpitz"
+            ) && chip_name != "acpitz";
+
+            if let Ok(files) = fs::read_dir(&hwmon_dir) {
                 for f in files.flatten() {
                     let fname = f.file_name().to_string_lossy().into_owned();
                     if fname.starts_with("temp") && fname.ends_with("_input") {
-                        check_file(&f.path());
+                        if let Some(c) = read_millic(&f.path()) {
+                            if is_cpu_chip {
+                                cpu_max_c = Some(cpu_max_c.map_or(c, |prev| prev.max(c)));
+                            } else if c < 115 {
+                                fallback_max_c = Some(fallback_max_c.map_or(c, |prev| prev.max(c)));
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    max_c
+    if let Ok(entries) = fs::read_dir("/sys/class/thermal") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with("thermal_zone") {
+                continue;
+            }
+            let zdir = entry.path();
+            let ztype = fs::read_to_string(zdir.join("type"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let is_cpu_zone = ztype.contains("x86_pkg_temp")
+                || ztype.contains("cpu")
+                || ztype == "tcpu"
+                || ztype.contains("coretemp");
+
+            if let Some(c) = read_millic(&zdir.join("temp")) {
+                if is_cpu_zone {
+                    cpu_max_c = Some(cpu_max_c.map_or(c, |prev| prev.max(c)));
+                } else if c < 115 {
+                    fallback_max_c = Some(fallback_max_c.map_or(c, |prev| prev.max(c)));
+                }
+            }
+        }
+    }
+
+    cpu_max_c.or(fallback_max_c)
 }
 
 /// Read total EDAC correctable (`ce_count`) and uncorrectable (`ue_count`) counters.
