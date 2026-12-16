@@ -466,13 +466,14 @@ fn process_raw_event(
                         y: ly,
                         is_mouse: false,
                     });
-                } else if dev.mt_up_edge {
+                }
+                if dev.mt_up_edge {
                     out.push(InputEvent::PointerUp {
                         x: lx,
                         y: ly,
                         is_mouse: false,
                     });
-                } else if dev.mt_moved && dev.mt_active {
+                } else if !dev.mt_down_edge && dev.mt_moved && dev.mt_active {
                     out.push(InputEvent::PointerMove {
                         x: lx,
                         y: ly,
@@ -491,13 +492,14 @@ fn process_raw_event(
                         y: ly,
                         is_mouse: false,
                     });
-                } else if dev.st_up_edge {
+                }
+                if dev.st_up_edge {
                     out.push(InputEvent::PointerUp {
                         x: lx,
                         y: ly,
                         is_mouse: false,
                     });
-                } else if dev.st_moved && dev.st_active {
+                } else if !dev.st_down_edge && dev.st_moved && dev.st_active {
                     out.push(InputEvent::PointerMove {
                         x: lx,
                         y: ly,
