@@ -216,6 +216,9 @@ pub fn generate_ventoy_json() -> String {
             { "VTOY_DEFAULT_IMAGE": "/burnstick.efi" },
             { "VTOY_MENU_TIMEOUT": "1" }
         ],
+        "theme": {
+            "display_mode": "CLI"
+        },
         "menu_alias": [
             {
                 "image": "/burnstick.efi",
