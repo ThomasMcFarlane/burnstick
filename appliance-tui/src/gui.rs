@@ -484,7 +484,7 @@ impl GuiRenderer {
             .fill(Color::from_rgba8(BG_APP.0, BG_APP.1, BG_APP.2, 255));
 
         let header_h = 56.0 * s;
-        let footer_h = 68.0 * s;
+        let footer_h = 74.0 * s;
 
         let header_rect = RectF::new(0.0, 0.0, w, header_h);
         let footer_rect = RectF::new(0.0, h - footer_h, w, footer_h);
@@ -1654,8 +1654,8 @@ impl GuiRenderer {
         self.fill_rect(RectF::new(0.0, rect.y, rect.w, 1.0), DIVIDER);
 
         let pad = 18.0 * s;
-        let btn_h = 44.0 * s;
-        let btn_y = rect.y + (rect.h - btn_h) * 0.5;
+        let btn_h = 50.0 * s;
+        let btn_y = rect.y + 8.0 * s;
         let rad = 5.0 * s;
 
         match app.mode {
@@ -2088,6 +2088,35 @@ impl GuiRenderer {
         for target in self.hit_targets.iter().rev() {
             if target.rect.contains(px, py) {
                 return Some((target.id, target.action.clone()));
+            }
+        }
+        // Touch slop fallback: snap taps within 14px of a button/row edge (helps near recessed bezels).
+        if self.modal_backdrop_action.is_none() {
+            let slop = 14.0_f32;
+            let mut best: Option<(f32, u32, AppAction)> = None;
+            for target in self.hit_targets.iter().rev() {
+                let r = target.rect;
+                let dx = if px < r.x {
+                    r.x - px
+                } else if px > r.x + r.w {
+                    px - (r.x + r.w)
+                } else {
+                    0.0
+                };
+                let dy = if py < r.y {
+                    r.y - py
+                } else if py > r.y + r.h {
+                    py - (r.y + r.h)
+                } else {
+                    0.0
+                };
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist <= slop && best.as_ref().is_none_or(|(b, _, _)| dist < *b) {
+                    best = Some((dist, target.id, target.action.clone()));
+                }
+            }
+            if let Some((_, id, act)) = best {
+                return Some((id, act));
             }
         }
         None

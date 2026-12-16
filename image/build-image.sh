@@ -166,11 +166,18 @@ insmod search
 insmod search_fs_file
 insmod search_label
 insmod configfile
-if ! search --no-floppy --label --set=root BURNBOOT; then
+insmod true
+if search --no-floppy --label --set=root BURNBOOT; then
+    true
+else
     search --no-floppy --file --set=root /EFI/burnstick/grubx64.efi
 fi
 configfile ($root)/EFI/BOOT/grub.cfg
 EOF
+if command -v grub-script-check >/dev/null 2>&1; then
+    grub-script-check "$EMBED_CFG"
+    grub-script-check "${SCRIPT_DIR}/grub/grub.cfg"
+fi
 
 grub-mkstandalone \
     --format=x86_64-efi \

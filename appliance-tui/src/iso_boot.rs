@@ -182,6 +182,9 @@ pub fn write_ventoy_default_image(
         .unwrap_or_else(|| {
             json!({
                 "control": [],
+                "theme": {
+                    "display_mode": "CLI"
+                },
                 "menu_alias": [
                     {
                         "image": "/burnstick.efi",
