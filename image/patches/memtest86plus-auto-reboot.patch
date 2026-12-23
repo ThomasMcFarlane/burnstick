@@ -121,14 +121,23 @@ index 7662518..259760e 100644
   * Initialises the error records.
   */
 diff --git a/app/main.c b/app/main.c
-index 7a2634f..585ded6 100644
+index 7a2634f..448c06d 100644
 --- a/app/main.c
 +++ b/app/main.c
-@@ -732,6 +732,16 @@ void main(void)
+@@ -732,6 +732,25 @@ void main(void)
              } else {
                  display_big_status(false);
              }
 +            if (max_passes > 0 && pass_num >= max_passes) {
++                if (!efi_can_save_burnstick_result()) {
++                    if (error_count > 0) {
++                        // The next boot cannot learn about these errors, so keep them on screen.
++                        display_notice("Errors found, but UEFI NVRAM is out of reach. Not rebooting.");
++                        continue;
++                    }
++                    display_notice("Pass, but UEFI NVRAM is out of reach. Result not saved.");
++                    sleep(30);
++                }
 +                efi_save_burnstick_result_and_bootnext(
 +                    (uint32_t)pass_num,
 +                    error_count,
@@ -172,7 +181,7 @@ index 8cacd76..5035811 100644
      efi_status_t        (efiapi *reset_system)(int, int, int);
      unsigned long       update_capsule;
 diff --git a/system/hwctrl.c b/system/hwctrl.c
-index f04da50..c4da76e 100644
+index f04da50..0b9b741 100644
 --- a/system/hwctrl.c
 +++ b/system/hwctrl.c
 @@ -18,6 +18,7 @@
@@ -203,7 +212,7 @@ index f04da50..c4da76e 100644
  void hwctrl_init(void)
  {
      boot_params_t *boot_params = (boot_params_t *)boot_params_addr;
-@@ -37,21 +51,92 @@ void hwctrl_init(void)
+@@ -37,21 +51,96 @@ void hwctrl_init(void)
      if (boot_params->efi_info.loader_signature == EFI64_LOADER_SIGNATURE) {
          uintptr_t system_table_addr = (uintptr_t)boot_params->efi_info.sys_tab_hi << 32 | boot_params->efi_info.sys_tab;
          if (system_table_addr != 0) {
@@ -232,6 +241,16 @@ index f04da50..c4da76e 100644
  #endif
  }
  
++bool efi_can_save_burnstick_result(void)
++{
++#if (ARCH_BITS == 64)
++    // Only the first 4GB can be identity mapped for a UEFI runtime services call.
++    return efi_rs_table != NULL && (uintptr_t)efi_rs_table < (UINT64_C(4) << 30);
++#else
++    return efi_rs_table != NULL;
++#endif
++}
++
 +void efi_save_burnstick_result_and_bootnext(
 +    uint32_t passes,
 +    uint64_t errors,
@@ -240,15 +259,9 @@ index f04da50..c4da76e 100644
 +    uint64_t last_addr
 +)
 +{
-+    if (efi_rs_table == NULL) {
++    if (!efi_can_save_burnstick_result()) {
 +        return;
 +    }
-+
-+#if (ARCH_BITS == 64)
-+    if ((uintptr_t)efi_rs_table >= (UINT64_C(4) << 30)) {
-+        return;
-+    }
-+#endif
 +
 +    // Disable interrupts and restore the 0..4GB identity map so UEFI Runtime
 +    // Services tables, code, data, and MMIO in 2..4GB are reachable.
@@ -301,13 +314,14 @@ index f04da50..c4da76e 100644
  {
      // Use cf9 method as first try
 diff --git a/system/hwctrl.h b/system/hwctrl.h
-index 7fc2f97..427d74e 100644
+index 7fc2f97..36620b0 100644
 --- a/system/hwctrl.h
 +++ b/system/hwctrl.h
-@@ -10,11 +10,25 @@
+@@ -10,11 +10,32 @@
   * Copyright (C) 2020-2022 Martin Whitaker.
   */
  
++#include <stdbool.h>
 +#include <stdint.h>
 +
  /**
@@ -315,6 +329,12 @@ index 7fc2f97..427d74e 100644
   */
  void hwctrl_init(void);
  
++/**
++ * Returns false when the UEFI runtime services table is missing or out of
++ * reach, so the result cannot be persisted to UEFI NVRAM.
++ */
++bool efi_can_save_burnstick_result(void);
++
 +/**
 + * Persists the burnstick MemTest86+ result struct to UEFI NVRAM and sets
 + * BootNext to BootCurrent so the machine reboots straight back into burnstick.
