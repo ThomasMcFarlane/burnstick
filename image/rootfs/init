@@ -43,7 +43,26 @@ for mod in \
     libata ahci nvme \
     virtio virtio_ring virtio_pci virtio_blk virtio_scsi \
     fat vfat exfat nls_cp437 nls_iso8859-1 nls_utf8 \
-    edac_core coretemp k10temp nct6775 drivetemp jc42 spd5118; do
+    coretemp k10temp drivetemp; do
+    modprobe "$mod" 2>/dev/null || true
+done
+
+# Load the driver of every device that the kernel found: chipset EDAC, SMBus, thermal and more.
+coldplug() {
+    find /sys/devices -name modalias -type f -exec cat {} + 2>/dev/null \
+        | sort -u | tr '\n' '\0' | xargs -0 -r modprobe -a -b -q 2>/dev/null || true
+}
+# The second pass covers devices behind a bus that the first pass started.
+coldplug
+coldplug
+
+# Load sensor, power and EDAC drivers that need a probe or have no modalias on some boards.
+# A driver for other hardware refuses to load, which is harmless.
+for mod in \
+    intel_rapl_common intel_rapl_msr rapl \
+    nct6775 nct6683 it87 w83627ehf f71882fg \
+    i2c-i801 i2c-piix4 jc42 spd5118 \
+    amd64_edac skx_edac i10nm_edac sb_edac ie31200_edac igen6_edac pnd2_edac; do
     modprobe "$mod" 2>/dev/null || true
 done
 
@@ -51,11 +70,14 @@ if command -v mdev >/dev/null 2>&1; then
     mdev -s 2>/dev/null || true
 fi
 
-# Wait up to 15 seconds for the USB or virtual disk exposing LABEL=BURNLOG.
+# Wait up to 15 seconds for the boot disk and its BURNLOG partition.
+boot_uuid="$(sed -n 's/.*burnstick\.bootuuid=\([0-9A-Fa-f-]*\).*/\1/p' /proc/cmdline 2>/dev/null | tr 'a-f' 'A-F')"
 i=0
 while [ "$i" -lt 30 ]; do
-    if blkid -L BURNLOG >/dev/null 2>&1; then
-        break
+    if blkid -c /dev/null -t LABEL=BURNLOG >/dev/null 2>&1; then
+        if [ -z "$boot_uuid" ] || blkid -c /dev/null -t "UUID=${boot_uuid}" >/dev/null 2>&1; then
+            break
+        fi
     fi
     if command -v mdev >/dev/null 2>&1; then
         mdev -s 2>/dev/null || true
@@ -64,15 +86,16 @@ while [ "$i" -lt 30 ]; do
     i=$((i + 1))
 done
 
-if [ -x /usr/local/bin/burnstick-tui ]; then
-    /usr/local/bin/burnstick-tui
-    echo "[burnstick] TUI exited. Dropping to shell."
-    exec /bin/sh
-fi
-
-if [ -x /usr/local/bin/burnstick-runner ]; then
-    exec /usr/local/bin/burnstick-runner
-fi
-
-echo "ERROR: /usr/local/bin/burnstick-tui not found. Dropping to shell."
-exec /bin/sh
+# PID 1 must never exit, or the kernel panics. Leaving the shell starts the appliance again.
+while true; do
+    if [ -x /usr/local/bin/burnstick-tui ]; then
+        /usr/local/bin/burnstick-tui
+    elif [ -x /usr/local/bin/burnstick-runner ]; then
+        /usr/local/bin/burnstick-runner
+    else
+        echo "ERROR: /usr/local/bin/burnstick-tui not found."
+    fi
+    echo "[burnstick] Opening a shell. Type 'exit' to start Burnstick again."
+    /bin/sh
+    sleep 1
+done

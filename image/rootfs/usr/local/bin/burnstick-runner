@@ -9,6 +9,7 @@ BURNLOG_MNT="${BURNLOG_MNT:-/mnt/burnlog}"
 BURNBOOT_MNT="${BURNBOOT_MNT:-/mnt/burnboot}"
 EFIVARS_DIR="${EFIVARS_DIR:-/sys/firmware/efi/efivars}"
 DMI_DIR="${DMI_DIR:-/sys/class/dmi/id}"
+CMDLINE_FILE="${CMDLINE_FILE:-/proc/cmdline}"
 
 EFI_GLOBAL_GUID="8be4df61-93ca-11d2-aa0d-00e098032b8c"
 BURNSTICK_EFI_GUID="b7e3c914-5a2d-4f88-9c12-6e4b8a7d3f01"
@@ -255,13 +256,13 @@ select_boot_profile() {
     esac
 }
 
-write_grub_override_cfg() {
-    local override_file="$1"
-    cat > "$override_file" <<EOF
-set MEMTEST_PASSES=${MEMTEST_PASSES}
-set AUTO_REBOOT_AFTER_MEMTEST=${AUTO_REBOOT_AFTER_MEMTEST}
-EOF
-    sync
+# Run IDs and machine hashes become directory names, so accept only their exact formats.
+is_valid_run_id() {
+    [[ "$1" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]
+}
+
+is_valid_machine_hash() {
+    [[ "$1" =~ ^[0-9a-fA-F]{12}$ ]]
 }
 
 read_dmi_field() {
@@ -727,14 +728,14 @@ clear_memtest_nvram_var() {
 write_grubenv_next_boot() {
     local env_file="$1"
     local target="$2"
-    local header="# GRUB Environment Block\nnext_boot=${target}\n"
-    printf '%b' "$header" > "$env_file"
-    local sz
-    sz="$(wc -c < "$env_file")"
-    if [ "$sz" -lt 1024 ]; then
-        local pad=$((1024 - sz))
-        dd if=/dev/zero bs=1 count="$pad" 2>/dev/null | tr '\0' '#' >> "$env_file"
+    local passes="${3:-}"
+    local header=$'# GRUB Environment Block\n'"next_boot=${target}"$'\n'
+    if [ -n "$passes" ]; then
+        header+="MEMTEST_PASSES=${passes}"$'\n'
     fi
+    local padding
+    printf -v padding '%*s' $((1024 - ${#header})) ''
+    printf '%s' "${header}${padding// /#}" > "$env_file" || return 1
     sync
 }
 
@@ -773,6 +774,10 @@ count_dmesg_matches() {
     local count
     count="$(printf '%s\n' "$log_text" | grep -Eic "$pattern" || true)"
     echo "${count:-0}"
+}
+
+count_since() {
+    echo $(($2 > $1 ? $2 - $1 : 0))
 }
 
 classify_fault_domain() {
@@ -922,11 +927,15 @@ merge_memtest_into_run() {
 
     local linux_status="PASS"
     if [ -f "${run_dir}/summary.json" ]; then
-        linux_status="$(sed -n 's/.*"status":[[:space:]]*"\([^"]*\)".*/\1/p' "${run_dir}/summary.json" | head -n 1)"
+        linux_status="$(sed -n 's/^  "status":[[:space:]]*"\([^"]*\)".*/\1/p' "${run_dir}/summary.json" | head -n 1)"
     fi
 
     local combined_status="PASS"
-    if [ "$linux_status" != "PASS" ] || [ "$mt_status" != "PASS" ] || [ "${mt_errors:-0}" -gt 0 ]; then
+    if [ "$linux_status" != "PASS" ] || [ "${mt_errors:-0}" -gt 0 ]; then
+        combined_status="FAIL"
+    elif [ "$mt_status" = "INCONCLUSIVE" ]; then
+        combined_status="INCONCLUSIVE"
+    elif [ "$mt_status" != "PASS" ]; then
         combined_status="FAIL"
     fi
 
@@ -934,17 +943,18 @@ merge_memtest_into_run() {
     mt_compact="$(tr -d '\n' < "$mt_json_file" | sed 's/[[:space:]]\+/ /g')"
 
     if [ -f "${run_dir}/summary.json" ]; then
-        # Update status, after_memtest, and attach memtest86plus object cleanly.
+        # Update the top-level status and after_memtest, and attach the memtest86plus object.
+        # The two-space indent excludes the "status" fields of the stages.
         local tmp_summary="${run_dir}/summary.json.tmp"
         awk -v st="$combined_status" -v mt="$mt_compact" '
             { lines[NR] = $0 }
             END {
                 for (i = 1; i <= NR; i++) {
                     line = lines[i]
-                    if (line ~ /"status":/) {
+                    if (line ~ /^  "status":/) {
                         sub(/"status":[[:space:]]*"[^"]*"/, "\"status\": \"" st "\"", line)
                     }
-                    if (line ~ /"after_memtest":/) {
+                    if (line ~ /^  "after_memtest":/) {
                         sub(/"after_memtest":[[:space:]]*(true|false)/, "\"after_memtest\": true", line)
                     }
                     if (i == NR && line ~ /^[[:space:]]*}[[:space:]]*$/) {
@@ -964,8 +974,10 @@ merge_memtest_into_run() {
         STAGE_JSON_ITEMS=()
         FAILED_CORES=()
         local fault="NONE (Hardware Healthy)"
-        if [ "$combined_status" != "PASS" ]; then
+        if [ "$combined_status" = "FAIL" ]; then
             fault="RAM DIMM / Memory Stick"
+        elif [ "$combined_status" = "INCONCLUSIVE" ]; then
+            fault="NONE DETECTED (MemTest86+ result missing)"
         fi
         write_summary_files "$run_dir" "$run_id" "$combined_status" "true" 0 0 0 0 "$fault" "$mt_compact"
     fi
@@ -984,17 +996,52 @@ merge_memtest_into_run() {
     echo "$combined_status"
 }
 
+blkid_devices() {
+    blkid -c /dev/null -o device -t "$1" 2>/dev/null || true
+}
+
+parent_disk() {
+    local sys
+    sys="$(readlink -f "/sys/class/block/$(basename "$1")" 2>/dev/null || true)"
+    if [ -n "$sys" ] && [ -e "${sys}/partition" ]; then
+        basename "$(dirname "$sys")"
+    fi
+}
+
+# Print the partition with the given label on the disk that booted Burnstick, so an internal
+# disk with the same label is never mounted.
+find_boot_disk_partition() {
+    local label="$1" uuid boot dev disk
+    local -a candidates=()
+    mapfile -t candidates < <(blkid_devices "LABEL=${label}")
+    uuid="$(sed -n 's/.*burnstick\.bootuuid=\([0-9A-Fa-f]\{4\}-[0-9A-Fa-f]\{4\}\).*/\1/p' "$CMDLINE_FILE" 2>/dev/null)"
+    if [ -z "$uuid" ]; then
+        # GRUB passed no boot partition: accept the label only when it is unambiguous.
+        [ "${#candidates[@]}" -eq 1 ] || return 1
+        echo "${candidates[0]}"
+        return 0
+    fi
+    while IFS= read -r boot; do
+        disk="$(parent_disk "$boot")"
+        for dev in "${candidates[@]}"; do
+            if [ -n "$disk" ] && [ "$(parent_disk "$dev")" = "$disk" ]; then
+                echo "$dev"
+                return 0
+            fi
+        done
+    done < <(blkid_devices "UUID=${uuid^^}")
+    return 1
+}
+
 mount_burnlog() {
     mkdir -p "$BURNLOG_MNT"
     local dev
-    dev="$(blkid -L BURNLOG 2>/dev/null || true)"
-    if [ -z "$dev" ]; then
-        echo "ERROR: Could not locate partition with label BURNLOG."
+    if ! dev="$(find_boot_disk_partition BURNLOG)"; then
+        echo "ERROR: Could not locate the BURNLOG partition on the boot disk."
         return 1
     fi
-    if ! mount -t vfat -o sync,flush,utf8 "$dev" "$BURNLOG_MNT" 2>/dev/null; then
-        mount -t vfat -o sync "$dev" "$BURNLOG_MNT"
-    fi
+    mount -t vfat -o flush,utf8 "$dev" "$BURNLOG_MNT" 2>/dev/null \
+        || mount -t vfat "$dev" "$BURNLOG_MNT"
 }
 
 capture_hardware_info() {
@@ -1056,10 +1103,15 @@ start_watchers() {
 
     # Continuous kernel dmesg watcher
     if command -v dmesg >/dev/null 2>&1; then
-        (
-            dmesg -wT 2>/dev/null || dmesg -w 2>/dev/null
-        ) >> "$mce_log" &
-        WATCHER_PIDS+=("$!")
+        # Start dmesg without a subshell, so that kill stops it and BURNLOG can unmount.
+        dmesg -wT >> "$mce_log" 2>/dev/null &
+        local dmesg_pid="$!"
+        sleep 0.2
+        if ! kill -0 "$dmesg_pid" 2>/dev/null; then
+            dmesg -w >> "$mce_log" 2>/dev/null &
+            dmesg_pid="$!"
+        fi
+        WATCHER_PIDS+=("$dmesg_pid")
     fi
 
     # Periodic 10-second heartbeat + EDAC + thermal flush to USB
@@ -1122,6 +1174,41 @@ compute_target_ram_mb() {
         target_mb=64
     fi
     echo "$target_mb"
+}
+
+# Print the directory that holds y-cruncher and Binaries/: extras/ or extras/y-cruncher/.
+find_ycruncher_dir() {
+    local dir
+    for dir in "$1" "$1/y-cruncher"; do
+        if [ -f "${dir}/y-cruncher" ]; then
+            echo "$dir"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# The y-cruncher launcher exits 0 even when it starts nothing, so ask for a passed test and at
+# least 80% of the target time.
+ycruncher_proved_pass() {
+    local log="$1" secs="$2" target="$3"
+    [ $((secs * 10)) -ge $((target * 8)) ] \
+        && sed $'s/\x1b\\[[0-9;]*m//g' "$log" | grep -q 'VT3: Passed'
+}
+
+# Prepare the MemTest86+ boot. The run marker comes last, because its presence is what makes the
+# next boot expect a result.
+arm_memtest() {
+    clear_memtest_nvram_var
+    if write_grubenv_next_boot "${BURNLOG_MNT}/grubenv" "memtest" "$MEMTEST_PASSES" \
+        && set_uefi_bootnext_to_current \
+        && printf 'ACTIVE_MACHINE_HASH=%s\nACTIVE_RUN_ID=%s\n' "$MACHINE_HASH" "$RUN_ID" \
+            > "${BURNLOG_MNT}/active-run.env"; then
+        return 0
+    fi
+    rm -f "${BURNLOG_MNT}/active-run.env"
+    write_grubenv_next_boot "${BURNLOG_MNT}/grubenv" "linux" || true
+    return 1
 }
 
 print_banner() {
@@ -1199,13 +1286,13 @@ handle_pending_memtest_result() {
         rm -f "$active_file"
     fi
 
-    if [ -n "$active_hash" ]; then
+    if is_valid_machine_hash "$active_hash"; then
         MACHINE_HASH="$active_hash"
     fi
     local machine_dir="${BURNLOG_MNT}/machines/${MACHINE_HASH}"
     write_machine_json "$machine_dir"
 
-    if [ -n "$active_run_id" ]; then
+    if is_valid_run_id "$active_run_id"; then
         RUN_ID="$active_run_id"
     else
         RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -1226,7 +1313,7 @@ handle_pending_memtest_result() {
         log_msg "WARNING: Pending MemTest86+ run found but no valid UEFI NVRAM result present."
         cat > "$mt_json" <<'EOF'
 {
-  "status": "FAIL",
+  "status": "INCONCLUSIVE",
   "passes_completed": 0,
   "error_count": 0,
   "elapsed_secs": 0,
@@ -1242,7 +1329,9 @@ EOF
     local combined_status
     combined_status="$(merge_memtest_into_run "$RUN_DIR" "$mt_json")"
     local fault="NONE (Hardware Healthy)"
-    if [ "$combined_status" != "PASS" ]; then
+    if [ "$combined_status" = "INCONCLUSIVE" ]; then
+        fault="NONE DETECTED (MemTest86+ result missing)"
+    elif [ "$combined_status" != "PASS" ]; then
         fault="See REPORT.txt / burnstick logs"
     fi
     sync
@@ -1283,9 +1372,6 @@ run_main() {
         select_boot_profile
     fi
 
-    # Persist selected MemTest86+ pass count and auto-reboot flag for GRUB before running stages.
-    write_grub_override_cfg "${BURNLOG_MNT}/grub-override.cfg"
-
     # Ensure GRUB defaults to linux unless we explicitly arm memtest below.
     write_grubenv_next_boot "${BURNLOG_MNT}/grubenv" "linux"
 
@@ -1298,6 +1384,12 @@ run_main() {
     sync
 
     log_msg "Burnstick run ${RUN_ID} started for machine ${MACHINE_HASH} (profile=${PROFILE})"
+    # Errors from before this run must not fail it.
+    local dmesg_before edac_ce_before edac_ue_before
+    dmesg_before="$(dmesg 2>/dev/null || true)"
+    edac_ce_before="$(read_edac_counters ce_count)"
+    edac_ue_before="$(read_edac_counters ue_count)"
+
     capture_hardware_info
     start_watchers
 
@@ -1337,30 +1429,37 @@ run_main() {
     sync
 
     # Stage 2: optional y-cruncher VT3
+    local yc_dir
     set_stage "y-cruncher-vt3"
     t0="$(date +%s)"
     if [ "${YCRUNCHER_SECS:-0}" -eq 0 ]; then
         record_stage "y-cruncher-vt3" "SKIPPED" 0 0 "duration set to 0s"
-    elif [ -f "${BURNLOG_MNT}/extras/y-cruncher" ]; then
-        cp "${BURNLOG_MNT}/extras/y-cruncher" /run/y-cruncher
-        chmod +x /run/y-cruncher
+    elif ! yc_dir="$(find_ycruncher_dir "${BURNLOG_MNT}/extras")"; then
+        record_stage "y-cruncher-vt3" "SKIPPED" 0 0 "optional binary absent"
+    elif [ -z "$(ls -A "${yc_dir}/Binaries" 2>/dev/null)" ]; then
+        record_stage "y-cruncher-vt3" "FAIL" 127 0 "y-cruncher Binaries/ folder missing: install y-cruncher again"
+    else
+        rm -rf /run/burnstick-y-cruncher
+        mkdir -p /run/burnstick-y-cruncher
+        cp -r "${yc_dir}/y-cruncher" "${yc_dir}/Binaries" /run/burnstick-y-cruncher/
+        chmod -R a+rx /run/burnstick-y-cruncher
         log_msg "Running y-cruncher VT3 for ${YCRUNCHER_SECS}s"
-        timeout "$((YCRUNCHER_SECS + 60))" /run/y-cruncher skip-warnings stress "-TL:${YCRUNCHER_SECS}" VT3 \
-            > "${RUN_DIR}/stage2-ycruncher.log" 2>&1
+        timeout "$((YCRUNCHER_SECS + YCRUNCHER_SECS / 10 + 180))" /run/burnstick-y-cruncher/y-cruncher \
+            skip-warnings stress "-D:$((YCRUNCHER_SECS < 120 ? YCRUNCHER_SECS : 120))" "-TL:${YCRUNCHER_SECS}" VT3 \
+            < /dev/null > "${RUN_DIR}/stage2-ycruncher.log" 2>&1
         rc=$?
         t1="$(date +%s)"
         dur=$((t1 - t0))
-        if [ "$rc" -eq 0 ]; then
-            record_stage "y-cruncher-vt3" "PASS" "$rc" "$dur" "VT3 completed"
-        else
+        if [ "$rc" -ne 0 ]; then
             yc_stage_failed=1
             record_stage "y-cruncher-vt3" "FAIL" "$rc" "$dur" "see stage2-ycruncher.log"
             dump_stage_failure_log "y-cruncher-vt3" "${RUN_DIR}/stage2-ycruncher.log"
+        elif ! ycruncher_proved_pass "${RUN_DIR}/stage2-ycruncher.log" "$dur" "$YCRUNCHER_SECS"; then
+            record_stage "y-cruncher-vt3" "FAIL" "$rc" "$dur" "y-cruncher ended early or reported no passed VT3 test"
+        else
+            record_stage "y-cruncher-vt3" "PASS" "$rc" "$dur" "VT3 completed"
         fi
-        rm -f /run/y-cruncher
-    else
-        t1="$(date +%s)"
-        record_stage "y-cruncher-vt3" "SKIPPED" 0 $((t1 - t0)) "optional binary absent"
+        rm -rf /run/burnstick-y-cruncher
     fi
     sync
 
@@ -1453,10 +1552,14 @@ run_main() {
     printf '%s\n' "$dmesg_all" > "${RUN_DIR}/dmesg-final.log"
 
     local edac_ce edac_ue mce_err hw_err
-    edac_ce="$(read_edac_counters ce_count)"
-    edac_ue="$(read_edac_counters ue_count)"
-    mce_err="$(count_dmesg_matches 'Machine check events logged|mce: \[Hardware Error\]' "$dmesg_all")"
-    hw_err="$(count_dmesg_matches 'Bad page state|Hardware Error|Kernel panic|EDAC .* UE' "$dmesg_all")"
+    edac_ce="$(count_since "$edac_ce_before" "$(read_edac_counters ce_count)")"
+    edac_ue="$(count_since "$edac_ue_before" "$(read_edac_counters ue_count)")"
+    local mce_pattern='Machine check events logged|mce: \[Hardware Error\]'
+    local hw_pattern='Bad page state|Hardware Error|Kernel panic|EDAC .* UE'
+    mce_err="$(count_since "$(count_dmesg_matches "$mce_pattern" "$dmesg_before")" \
+        "$(count_dmesg_matches "$mce_pattern" "$dmesg_all")")"
+    hw_err="$(count_since "$(count_dmesg_matches "$hw_pattern" "$dmesg_before")" \
+        "$(count_dmesg_matches "$hw_pattern" "$dmesg_all")")"
 
     local overall_status="PASS"
     if [ "$ANY_STAGE_FAILED" -ne 0 ] || [ "$edac_ue" -gt 0 ] || [ "$mce_err" -gt 0 ] || [ "$hw_err" -gt 0 ]; then
@@ -1473,17 +1576,15 @@ run_main() {
     # pin UEFI BootNext to BootCurrent, and reboot into MemTest86+.
     if [ "${MEMTEST_PASSES:-0}" -gt 0 ] && [ "${AUTO_REBOOT_AFTER_MEMTEST:-1}" = "1" ]; then
         log_msg "Linux suite complete (${overall_status}). Arming MemTest86+ (${MEMTEST_PASSES} pass(es))..."
-        cat > "${BURNLOG_MNT}/active-run.env" <<EOF
-ACTIVE_MACHINE_HASH=${MACHINE_HASH}
-ACTIVE_RUN_ID=${RUN_ID}
-EOF
-        write_grubenv_next_boot "${BURNLOG_MNT}/grubenv" "memtest"
-        set_uefi_bootnext_to_current || true
-        sync
-        umount "$BURNLOG_MNT" 2>/dev/null || true
-        sync
-        reboot -f 2>/dev/null || echo b > /proc/sysrq-trigger 2>/dev/null || true
-        sleep 5
+        if arm_memtest; then
+            sync
+            umount "$BURNLOG_MNT" 2>/dev/null || true
+            sync
+            reboot -f 2>/dev/null || echo b > /proc/sysrq-trigger 2>/dev/null || true
+            sleep 5
+        else
+            log_msg "ERROR: Could not arm MemTest86+. It did not run."
+        fi
     fi
 
     print_banner "$overall_status" "$fault_domain" "machines/${MACHINE_HASH}/runs/${RUN_ID}"
