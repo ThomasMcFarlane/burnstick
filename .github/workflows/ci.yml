@@ -72,7 +72,7 @@ jobs:
         run: |
           cargo-audit audit --deny unsound --deny yanked --file Cargo.lock
           cargo-audit audit --deny unsound --deny yanked --file desktop-gui/Cargo.lock
-          cargo-audit audit --file appliance-tui/Cargo.lock
+          cargo-audit audit --deny unsound --deny yanked --file appliance-tui/Cargo.lock
 
   scripts:
     name: Shellcheck, Python syntax, and runner tests
