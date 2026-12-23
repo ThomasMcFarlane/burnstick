@@ -1,27 +1,28 @@
 use crate::config::{BurnstickConfig, Profile};
-use crate::devices::is_device_removable;
 use crate::gpt_fat::{
-    detect_gpt_free_space, extract_burnboot_efi, install_into_gpt_free_space, patch_burnlog,
-    replace_burnboot_in_place, sync_file_or_device, update_burnlog_in_place,
+    append_to_gpt, copy_range, extract_burnboot_efi, inspect_target, replace_burnboot,
+    update_burnlog, BurnlogUpdate, ConfigMerge, GptPartition, TargetLayout,
     MIN_GPT_FREE_SPACE_BYTES, SECTOR_SIZE,
 };
+use crate::release_signing::{self, ManifestTrust};
+use crate::sector_io::SectorIo;
+use crate::target::{self, DeviceIdentity, TargetDevice};
 use crate::ventoy::{
-    fetch_and_extract_latest_ventoy, flash_unified_ventoy_disk, load_ventoy_payload_from_path,
+    download_ventoy_payload, flash_unified_ventoy_disk, load_ventoy_payload_from_path,
     update_ventoy_burnstick_launcher,
 };
-use anyhow::{anyhow, bail, Context, Result};
+use crate::ycruncher::{self, YCruncherBundle};
+use anyhow::{bail, ensure, Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 pub const DEFAULT_RELEASE_REPO: &str = "https://github.com/ThomasMcFarlane/burnstick";
 pub const DEFAULT_IMAGE_ASSET: &str = "burnstick-x86_64.img.zst";
-const YCRUNCHER_INDEX_URL: &str = "https://www.numberworld.org/y-cruncher/";
-const DEFAULT_YCRUNCHER_URL: &str =
-    "https://cdn.numberworld.org/y-cruncher-downloads/y-cruncher%20v0.8.7.9547-static.tar.xz";
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
 pub struct FlashOptions {
     pub device: PathBuf,
@@ -66,163 +67,305 @@ pub struct ReconfigureReport {
     pub updated_ventoy_launcher: bool,
 }
 
-pub fn run_flash(opts: FlashOptions) -> Result<()> {
-    let free_space_info = if opts.wipe {
-        None
-    } else {
-        detect_gpt_free_space(&opts.device, MIN_GPT_FREE_SPACE_BYTES)
-    };
+/// How a flash changes the target disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlashPlan {
+    WholeDisk,
+    Append,
+    UpdateInPlace,
+}
 
-    if let Some(info) = free_space_info {
-        if info.has_existing_burnstick {
-            println!(
-                "Detected existing GPT drive on {} with {} preserved partition(s) and existing BURNBOOT/BURNLOG partitions.",
-                opts.device.display(),
-                info.preserved_partitions.len()
-            );
-            println!("Updating BURNBOOT and BURNLOG in place without wiping existing partitions (pass --wipe to overwrite the whole disk).");
-        } else {
-            println!(
-                "Detected existing GPT drive on {} with {} preserved partition(s) and {:.1} MiB of free trailing space.",
-                opts.device.display(),
-                info.preserved_partitions.len(),
-                info.trailing_free_bytes as f64 / (1024.0 * 1024.0)
-            );
-            println!("Appending BURNBOOT and BURNLOG into free GPT space without wiping existing partitions (pass --wipe to overwrite the whole disk).");
-        }
+/// Choose the plan. A disk with data is only erased when `wipe` is set.
+fn plan_flash(layout: &TargetLayout, wipe: bool) -> Result<FlashPlan> {
+    match layout {
+        _ if wipe => Ok(FlashPlan::WholeDisk),
+        TargetLayout::Blank => Ok(FlashPlan::WholeDisk),
+        TargetLayout::Usable(info) if info.has_existing_burnstick => Ok(FlashPlan::UpdateInPlace),
+        TargetLayout::Usable(_) => Ok(FlashPlan::Append),
+        TargetLayout::NeedsWipe(reason) => bail!(
+            "refusing to erase the disk: {reason}. Nothing was written. Pass --wipe to erase the whole disk."
+        ),
+    }
+}
 
-        let warning_verb = if info.has_existing_burnstick {
-            "This will update existing BURNBOOT and BURNLOG partitions (preserving other partitions) on"
-        } else {
-            "This will append BURNBOOT and BURNLOG into free GPT space (preserving existing partitions) on"
+/// Where the burnstick image comes from.
+#[derive(Debug, PartialEq, Eq)]
+enum ImageSource {
+    LatestRelease,
+    Local(PathBuf, Option<String>),
+    Remote(String, String),
+}
+
+impl ImageSource {
+    /// Check an `--image` value. A URL needs a digest, from `--image-sha256` or from a
+    /// `#sha256=<digest>` suffix.
+    fn parse(spec: Option<&str>, sha256: Option<&str>) -> Result<Self> {
+        let Some(spec) = spec else {
+            ensure!(sha256.is_none(), "--image-sha256 needs --image");
+            return Ok(Self::LatestRelease);
         };
-        guard_device_and_confirm(
-            &opts.device,
-            opts.allow_non_removable,
-            opts.yes,
-            warning_verb,
-        )?;
-
-        let temp_img = stage_and_patch_image(&opts)?;
-        let report = install_into_gpt_free_space(temp_img.path(), &opts.device)?;
-
-        println!(
-            "GPT free-space install complete ({}).",
-            if report.updated_in_place {
-                "updated existing BURNBOOT/BURNLOG in place"
-            } else {
-                "created new BURNBOOT and BURNLOG partitions"
-            }
-        );
-        for part in &report.preserved_partitions {
-            println!(
-                "  Preserved partition {}: '{}' (LBA {}..{}, {:.1} MiB)",
-                part.index,
-                part.name,
-                part.first_lba,
-                part.last_lba,
-                part.byte_len() as f64 / (1024.0 * 1024.0)
+        let scheme = spec.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+        let (location, suffix) = match (&scheme, spec.split_once("#sha256=")) {
+            (Some(_), Some((url, digest))) => (url, Some(digest)),
+            _ => (spec, None),
+        };
+        let digest = sha256.or(suffix).map(str::to_ascii_lowercase);
+        if let Some(digest) = &digest {
+            ensure!(
+                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid image SHA-256 digest '{digest}'"
             );
         }
-        println!(
-            "  Installed partition {}: 'BURNBOOT' (LBA {}..{}, {:.1} MiB, EFI)",
-            report.burnboot.index,
-            report.burnboot.first_lba,
-            report.burnboot.last_lba,
-            report.burnboot.byte_len() as f64 / (1024.0 * 1024.0)
-        );
-        println!(
-            "  Installed partition {}: 'BURNLOG' (LBA {}..{}, {:.1} MiB)",
-            report.burnlog.index,
-            report.burnlog.first_lba,
-            report.burnlog.last_lba,
-            report.burnlog.byte_len() as f64 / (1024.0 * 1024.0)
-        );
-        println!("UEFI bootloader path on BURNBOOT: \\EFI\\burnstick\\grubx64.efi (and \\EFI\\BOOT\\BOOTX64.EFI).");
-        return Ok(());
+        match scheme.as_deref() {
+            None => Ok(Self::Local(PathBuf::from(location), digest)),
+            Some("https") => match digest {
+                Some(digest) => Ok(Self::Remote(location.to_string(), digest)),
+                None => bail!(
+                    "a remote image needs its SHA-256 digest. Pass --image-sha256 <digest>, or add #sha256=<digest> to the URL."
+                ),
+            },
+            Some(other) => bail!("refusing to download an image over {other}://. Use https://."),
+        }
     }
+}
 
-    if opts.wipe {
-        println!(
-            "Flashing whole disk {} (--wipe requested).",
-            opts.device.display()
-        );
-    } else {
-        println!(
-            "Flashing whole disk {} (no existing GPT drive with >= 520 MiB of free trailing space detected).",
-            opts.device.display()
-        );
-    }
+/// Flash a burnstick image. See [`run_flash_with_image_sha256`].
+pub fn run_flash(opts: FlashOptions) -> Result<()> {
+    run_flash_with_image_sha256(opts, None)
+}
 
-    guard_device_and_confirm(
-        &opts.device,
-        opts.allow_non_removable,
-        opts.yes,
-        "This will erase all data on",
-    )?;
+/// Flash a burnstick image, and check a custom `--image` against `image_sha256`.
+///
+/// The target is identified first. All downloads finish before it is opened for writing, and the
+/// open handle must still refer to the disk that was confirmed.
+pub fn run_flash_with_image_sha256(opts: FlashOptions, image_sha256: Option<&str>) -> Result<()> {
+    let image = ImageSource::parse(opts.image.as_deref(), image_sha256)?;
+    let identity = target::probe(&opts.device)?;
+    guard_removable(&opts.device, identity.as_ref(), opts.allow_non_removable)?;
 
-    let temp_img = stage_and_patch_image(&opts)?;
+    let layout = match &identity {
+        Some(id) if !opts.wipe => inspect_path(&opts.device, id)?,
+        _ => TargetLayout::Blank,
+    };
+    let plan = plan_flash(&layout, opts.wipe)?;
+    describe_plan(&opts, plan, &layout);
 
     // Whole-disk flash installs unified Ventoy + Burnstick 4-partition GPT by default.
     // Disable Ventoy when --no-ventoy is passed, or during headless CI --smoke unless --ventoy-path is given.
-    let use_ventoy = !opts.no_ventoy && (!opts.smoke || opts.ventoy_path.is_some());
-    if use_ventoy {
-        let payload = if let Some(local_ventoy) = &opts.ventoy_path {
-            println!("Loading local Ventoy archive {}...", local_ventoy.display());
-            load_ventoy_payload_from_path(local_ventoy)?
-        } else {
-            let (_rel, payload) = fetch_and_extract_latest_ventoy()?;
-            payload
-        };
-
-        let report = flash_unified_ventoy_disk(temp_img.path(), &opts.device, &payload)?;
-        println!(
-            "Unified Ventoy + Burnstick flash complete on {}.",
+    let use_ventoy = plan == FlashPlan::WholeDisk
+        && !opts.no_ventoy
+        && (!opts.smoke || opts.ventoy_path.is_some());
+    if use_ventoy && identity.as_ref().is_none_or(|id| id.size_bytes == 0) {
+        bail!(
+            "{} does not exist or is empty. Create a file of the wanted size first, or pass --no-ventoy.",
             opts.device.display()
         );
+    }
+    confirm(
+        &opts.device,
+        identity.as_ref(),
+        opts.yes,
+        match plan {
+            FlashPlan::WholeDisk => "This will erase all data on",
+            FlashPlan::Append => {
+                "This will append BURNBOOT and BURNLOG into free GPT space (preserving existing partitions) on"
+            }
+            FlashPlan::UpdateInPlace => {
+                "This will replace BURNBOOT (preserving BURNLOG history and other partitions) on"
+            }
+        },
+    )?;
+
+    // Finish every download before the target is opened.
+    let staged = stage_image(&image)?;
+    let ycruncher = acquire_ycruncher(opts.ycruncher_path.as_deref(), opts.with_ycruncher)?;
+    let ventoy = match (&opts.ventoy_path, use_ventoy) {
+        (Some(path), true) => {
+            println!("Loading local Ventoy archive {}...", path.display());
+            Some(load_ventoy_payload_from_path(path)?)
+        }
+        (None, true) => Some(download_ventoy_payload()?),
+        (_, false) => None,
+    };
+    let cfg = BurnstickConfig::for_profile(if opts.smoke {
+        Profile::Smoke
+    } else {
+        Profile::Standard
+    });
+    // An existing BURNLOG keeps its settings, unless the user asked for the smoke profile.
+    let merge = if plan == FlashPlan::UpdateInPlace && !opts.smoke {
+        ConfigMerge::KeepExisting
+    } else {
+        ConfigMerge::Replace
+    };
+    let burnlog_update = BurnlogUpdate {
+        config: Some((&cfg, merge)),
+        ycruncher: ycruncher.as_ref(),
+        remove_ycruncher: false,
+    };
+    if plan != FlashPlan::UpdateInPlace {
         println!(
-            "  Partition {}: 'Ventoy' (LBA {}..{}, {:.1} MiB)",
-            report.ventoy.index,
-            report.ventoy.first_lba,
-            report.ventoy.last_lba,
-            report.ventoy.byte_len() as f64 / (1024.0 * 1024.0)
+            "Patching BURNLOG partition with '{}' profile...",
+            cfg.profile
         );
-        println!(
-            "  Partition {}: 'VTOYEFI' (LBA {}..{}, {:.1} MiB, EFI)",
-            report.vtoyefi.index,
-            report.vtoyefi.first_lba,
-            report.vtoyefi.last_lba,
-            report.vtoyefi.byte_len() as f64 / (1024.0 * 1024.0)
+        let mut image = SectorIo::from_file(staged.reopen()?)?;
+        update_burnlog(&mut image, &burnlog_update)?;
+        image.flush()?;
+    }
+    let image_len = staged.as_file().metadata()?.len();
+
+    let mut dev = match &identity {
+        Some(id) => {
+            let min_len = if ventoy.is_none() && plan == FlashPlan::WholeDisk {
+                image_len
+            } else {
+                0
+            };
+            target::open(&opts.device, id, opts.allow_non_removable, min_len)?
+        }
+        None => target::create_image(&opts.device, image_len)?,
+    };
+    if !opts.wipe {
+        let len = dev.len();
+        let current = inspect_target(&mut dev, len, MIN_GPT_FREE_SPACE_BYTES)?;
+        ensure!(
+            plan_flash(&current, false)? == plan,
+            "the contents of {} changed after they were checked. Nothing was written.",
+            opts.device.display()
         );
-        println!(
-            "  Partition {}: 'BURNBOOT' (LBA {}..{}, {:.1} MiB, EFI)",
-            report.burnboot.index,
-            report.burnboot.first_lba,
-            report.burnboot.last_lba,
-            report.burnboot.byte_len() as f64 / (1024.0 * 1024.0)
-        );
-        println!(
-            "  Partition {}: 'BURNLOG' (LBA {}..{}, {:.1} MiB)",
-            report.burnlog.index,
-            report.burnlog.first_lba,
-            report.burnlog.last_lba,
-            report.burnlog.byte_len() as f64 / (1024.0 * 1024.0)
-        );
-        return Ok(());
     }
 
-    // Write raw 2-partition image to target device with progress, sync_all(), and GPT read-back verification.
-    write_and_verify_device(temp_img.path(), &opts.device)?;
-    println!(
-        "Flash complete and GPT header verified on {}.",
-        opts.device.display()
-    );
+    println!("Writing to {}...", opts.device.display());
+    let summary = match plan {
+        FlashPlan::WholeDisk => match &ventoy {
+            Some(payload) => {
+                let len = dev.len();
+                let report = flash_unified_ventoy_disk(staged.path(), &mut dev, len, payload)?;
+                FlashSummary {
+                    title: "Unified Ventoy + Burnstick flash complete",
+                    preserved: Vec::new(),
+                    installed: vec![
+                        report.ventoy,
+                        report.vtoyefi,
+                        report.burnboot,
+                        report.burnlog,
+                    ],
+                }
+            }
+            None => {
+                write_raw_image(staged.path(), &mut dev)?;
+                FlashSummary {
+                    title: "Flash complete",
+                    preserved: Vec::new(),
+                    installed: Vec::new(),
+                }
+            }
+        },
+        FlashPlan::Append => {
+            let report = append_to_gpt(staged.path(), &mut dev)?;
+            FlashSummary {
+                title: "GPT free-space install complete: created BURNBOOT and BURNLOG",
+                preserved: report.preserved_partitions,
+                installed: vec![report.burnboot, report.burnlog],
+            }
+        }
+        FlashPlan::UpdateInPlace => {
+            update_burnlog(&mut dev, &burnlog_update)?;
+            let report = replace_burnboot(staged.path(), &mut dev)?;
+            let mut preserved = report.preserved_partitions;
+            preserved.push(report.burnlog);
+            FlashSummary {
+                title: "Update complete: replaced BURNBOOT and kept BURNLOG history",
+                preserved,
+                installed: vec![report.burnboot],
+            }
+        }
+    };
+    finish_device(&mut dev)?;
+    summary.print(&opts.device);
+    Ok(())
+}
+
+struct FlashSummary {
+    title: &'static str,
+    preserved: Vec<GptPartition>,
+    installed: Vec<GptPartition>,
+}
+
+impl FlashSummary {
+    fn print(&self, device: &Path) {
+        println!(
+            "{} on {} (read-back verified).",
+            self.title,
+            device.display()
+        );
+        for (verb, parts) in [
+            ("Preserved", &self.preserved),
+            ("Installed", &self.installed),
+        ] {
+            for part in parts {
+                println!(
+                    "  {verb} partition {}: '{}' (LBA {}..{}, {:.1} MiB{})",
+                    part.index,
+                    part.name,
+                    part.first_lba,
+                    part.last_lba,
+                    part.byte_len() as f64 / (1024.0 * 1024.0),
+                    if part.is_efi_system() { ", EFI" } else { "" }
+                );
+            }
+        }
+    }
+}
+
+fn describe_plan(opts: &FlashOptions, plan: FlashPlan, layout: &TargetLayout) {
+    let device = opts.device.display();
+    match (plan, layout) {
+        (FlashPlan::WholeDisk, _) if opts.wipe => {
+            println!("Flashing whole disk {device} (--wipe requested).");
+        }
+        (FlashPlan::WholeDisk, _) => println!("Flashing whole disk {device} (it is blank)."),
+        (FlashPlan::Append, TargetLayout::Usable(info)) => println!(
+            "{device} has {} partition(s) to preserve and {:.1} MiB of free trailing space. Burnstick will use the free space (pass --wipe to erase the whole disk).",
+            info.preserved_partitions.len(),
+            info.trailing_free_bytes as f64 / (1024.0 * 1024.0)
+        ),
+        _ => println!(
+            "{device} already holds Burnstick. Burnstick will update BURNBOOT in place and keep the BURNLOG history (pass --wipe to erase the whole disk)."
+        ),
+    }
+    if plan != FlashPlan::WholeDisk && opts.ventoy_path.is_some() {
+        println!("Note: Ventoy is only installed when the whole disk is erased with --wipe.");
+    }
+}
+
+fn inspect_path(path: &Path, identity: &DeviceIdentity) -> Result<TargetLayout> {
+    let file = File::open(path)
+        .with_context(|| format!("read {} (administrator rights needed?)", path.display()))?;
+    let mut dev = SectorIo::new(file, identity.size_bytes);
+    inspect_target(&mut dev, identity.size_bytes, MIN_GPT_FREE_SPACE_BYTES)
+}
+
+/// Prove that the medium holds the written data, then reload the partition table.
+fn finish_device(dev: &mut SectorIo<TargetDevice>) -> Result<()> {
+    println!("Verifying written data...");
+    dev.finish()?;
+    dev.inner().reload_partitions();
     Ok(())
 }
 
 /// Update `BURNBOOT`, `burnstick.conf`, or `/extras/y-cruncher` on an existing stick in place
 /// without modifying `Ventoy` ISOs or `BURNLOG` machine/run history.
 pub fn reconfigure_stick(device: &Path, opts: ReconfigureOptions) -> Result<ReconfigureReport> {
+    reconfigure_stick_with_image_sha256(device, opts, None)
+}
+
+/// [`reconfigure_stick`] that also checks a custom image against `image_sha256`.
+pub fn reconfigure_stick_with_image_sha256(
+    device: &Path,
+    opts: ReconfigureOptions,
+    image_sha256: Option<&str>,
+) -> Result<ReconfigureReport> {
     if opts.image.is_none()
         && opts.config.is_none()
         && !opts.with_ycruncher
@@ -231,423 +374,227 @@ pub fn reconfigure_stick(device: &Path, opts: ReconfigureOptions) -> Result<Reco
     {
         bail!("nothing to reconfigure: specify --image, --profile, --with-ycruncher, --ycruncher-path, or --remove-ycruncher");
     }
-
     if opts.remove_ycruncher && (opts.with_ycruncher || opts.ycruncher_path.is_some()) {
         bail!("cannot combine --remove-ycruncher with --with-ycruncher or --ycruncher-path");
     }
-
-    guard_device_and_confirm(
+    let image = ImageSource::parse(opts.image.as_deref(), image_sha256)?;
+    let Some(identity) = target::probe(device)? else {
+        bail!("{} does not exist", device.display());
+    };
+    guard_removable(device, Some(&identity), opts.allow_non_removable)?;
+    confirm(
         device,
-        opts.allow_non_removable,
+        Some(&identity),
         opts.yes,
         "This will update Burnstick boot/config files (preserving Ventoy ISOs and BURNLOG history) on",
     )?;
 
+    // Finish every download before the target is opened.
+    let staged = match &opts.image {
+        Some(_) => Some(stage_image(&image)?),
+        None => None,
+    };
+    let launcher = match &staged {
+        Some(img) => extract_burnboot_efi(img.path())?,
+        None => None,
+    };
+    let ycruncher = acquire_ycruncher(opts.ycruncher_path.as_deref(), opts.with_ycruncher)?;
+
+    let mut dev = target::open(device, &identity, opts.allow_non_removable, 0)?;
     let mut report = ReconfigureReport {
         updated_burnboot: false,
-        updated_config: false,
-        updated_ycruncher: false,
+        updated_config: opts.config.is_some(),
+        updated_ycruncher: ycruncher.is_some(),
         removed_ycruncher: false,
         updated_ventoy_launcher: false,
     };
-
-    if let Some(image_spec) = &opts.image {
-        let mut temp_img = NamedTempFile::new().context("create temporary raw image file")?;
-        acquire_raw_image_spec(Some(image_spec), temp_img.as_file_mut())?;
-        temp_img.as_file_mut().flush()?;
-
-        replace_burnboot_in_place(temp_img.path(), device)?;
+    if opts.config.is_some() || ycruncher.is_some() || opts.remove_ycruncher {
+        report.removed_ycruncher = update_burnlog(
+            &mut dev,
+            &BurnlogUpdate {
+                config: opts.config.as_ref().map(|cfg| (cfg, ConfigMerge::Replace)),
+                ycruncher: ycruncher.as_ref(),
+                remove_ycruncher: opts.remove_ycruncher,
+            },
+        )? && opts.remove_ycruncher;
+    }
+    if let Some(img) = &staged {
+        replace_burnboot(img.path(), &mut dev)?;
         report.updated_burnboot = true;
-
-        if let Some(efi_bytes) = extract_burnboot_efi(temp_img.path())? {
-            if update_ventoy_burnstick_launcher(device, &efi_bytes)? {
-                report.updated_ventoy_launcher = true;
-            }
+        if let Some(efi_bytes) = &launcher {
+            report.updated_ventoy_launcher = update_ventoy_burnstick_launcher(&mut dev, efi_bytes)?;
         }
     }
-
-    let ycruncher_bytes = if let Some(local_path) = &opts.ycruncher_path {
-        Some(load_ycruncher_from_path(local_path)?)
-    } else if opts.with_ycruncher {
-        Some(download_and_extract_ycruncher(
-            &resolve_latest_ycruncher_url(),
-        )?)
-    } else {
-        None
-    };
-
-    if opts.config.is_some() || ycruncher_bytes.is_some() || opts.remove_ycruncher {
-        let conf_text = opts.config.as_ref().map(|c| c.to_conf_string());
-        let grub_override = opts.config.as_ref().map(|cfg| {
-            format!(
-                "set MEMTEST_PASSES={}\nset AUTO_REBOOT_AFTER_MEMTEST={}\n",
-                cfg.memtest_passes,
-                if cfg.auto_reboot_after_memtest { 1 } else { 0 }
-            )
-        });
-
-        let removed = update_burnlog_in_place(
-            device,
-            conf_text.as_deref(),
-            grub_override.as_deref(),
-            ycruncher_bytes.as_deref(),
-            opts.remove_ycruncher,
-        )?;
-        report.updated_config = opts.config.is_some();
-        report.updated_ycruncher = ycruncher_bytes.is_some();
-        report.removed_ycruncher = removed;
-    }
-
+    finish_device(&mut dev)?;
     Ok(report)
 }
 
-fn guard_device_and_confirm(
+/// Refuse disks that are not removable, unless the user overrides the check.
+fn guard_removable(
     device: &Path,
+    identity: Option<&DeviceIdentity>,
     allow_non_removable: bool,
+) -> Result<()> {
+    if !allow_non_removable && !identity.is_some_and(|id| id.removable) {
+        bail!(
+            "refusing to write to {}: device is not listed as a removable USB drive. Pass --allow-non-removable to override.",
+            device.display()
+        );
+    }
+    Ok(())
+}
+
+fn confirm(
+    device: &Path,
+    identity: Option<&DeviceIdentity>,
     yes: bool,
     warning_verb: &str,
 ) -> Result<()> {
-    // 1. Guard against writing to non-removable/system drives.
-    if !allow_non_removable {
-        let removable = is_device_removable(device).unwrap_or(false);
-        if !removable {
-            bail!(
-                "refusing to write to {}: device is not listed as a removable USB drive. Pass --allow-non-removable to override.",
-                device.display()
-            );
-        }
+    let details = identity.map_or("new image file".to_string(), DeviceIdentity::describe);
+    if yes {
+        println!("Target: {} ({details})", device.display());
+        return Ok(());
     }
-
-    // 2. Ask for interactive confirmation unless --yes is set.
-    if !yes {
-        eprint!(
-            "WARNING: {warning_verb} {}. Type 'yes' to continue: ",
-            device.display()
-        );
-        io::stderr().flush()?;
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        if answer.trim() != "yes" {
-            bail!("aborted by user");
-        }
+    eprint!(
+        "WARNING: {warning_verb} {} ({details}). Type 'yes' to continue: ",
+        device.display()
+    );
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    if answer.trim() != "yes" {
+        bail!("aborted by user");
     }
-    unmount_macos_disk_if_needed(device);
     Ok(())
 }
 
-fn unmount_macos_disk_if_needed(device: &Path) {
-    #[cfg(target_os = "macos")]
-    {
-        let raw = device.to_string_lossy();
-        if raw.starts_with("/dev/disk") || raw.starts_with("/dev/rdisk") {
-            let disk_arg = raw.replace("/dev/rdisk", "/dev/disk");
-            let _ = std::process::Command::new("diskutil")
-                .args(["unmountDisk", "force", &disk_arg])
-                .status();
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = device;
+fn acquire_ycruncher(local: Option<&Path>, download: bool) -> Result<Option<YCruncherBundle>> {
+    match local {
+        Some(path) => ycruncher::load(path).map(Some),
+        None if download => ycruncher::download().map(Some),
+        None => Ok(None),
     }
 }
 
-fn stage_and_patch_image(opts: &FlashOptions) -> Result<NamedTempFile> {
-    // 3. Acquire a writable decompressed raw .img file in a temporary location.
-    let mut temp_img = NamedTempFile::new().context("create temporary raw image file")?;
-    acquire_raw_image(opts, temp_img.as_file_mut())?;
-    temp_img.as_file_mut().flush()?;
-
-    // 4. Build burnstick.conf and optional y-cruncher payload.
-    let profile = if opts.smoke {
-        Profile::Smoke
-    } else {
-        Profile::Standard
-    };
-    let cfg = BurnstickConfig::for_profile(profile);
-
-    let ycruncher_bytes = if let Some(local_path) = &opts.ycruncher_path {
-        Some(load_ycruncher_from_path(local_path)?)
-    } else if opts.with_ycruncher {
-        Some(download_and_extract_ycruncher(
-            &resolve_latest_ycruncher_url(),
-        )?)
-    } else {
-        None
-    };
-
-    // 5. Patch BURNLOG FAT32 partition directly in pure Rust.
-    println!(
-        "Patching BURNLOG partition with '{}' profile...",
-        cfg.profile
-    );
-    let grub_override = format!(
-        "set MEMTEST_PASSES={}\nset AUTO_REBOOT_AFTER_MEMTEST={}\n",
-        cfg.memtest_passes,
-        if cfg.auto_reboot_after_memtest { 1 } else { 0 }
-    );
-    patch_burnlog(
-        temp_img.path(),
-        &cfg.to_conf_string(),
-        Some(&grub_override),
-        ycruncher_bytes.as_deref(),
-    )?;
-
-    Ok(temp_img)
-}
-
-fn acquire_raw_image(opts: &FlashOptions, dest: &mut File) -> Result<()> {
-    acquire_raw_image_spec(opts.image.as_deref(), dest)
-}
-
-fn acquire_raw_image_spec(image: Option<&str>, dest: &mut File) -> Result<()> {
-    match image {
-        Some(spec) if spec.starts_with("http://") || spec.starts_with("https://") => {
-            println!("Downloading image from {spec}...");
-            let mut tmp_dl = NamedTempFile::new()?;
-            download_to_file(spec, tmp_dl.as_file_mut())?;
-            tmp_dl.as_file_mut().seek(SeekFrom::Start(0))?;
-            if spec.ends_with(".zst") {
-                decompress_zst(tmp_dl.as_file_mut(), dest)?;
-            } else {
-                io::copy(tmp_dl.as_file_mut(), dest)?;
-            }
-            Ok(())
-        }
-        Some(local) => {
-            let path = Path::new(local);
+/// Store the decompressed raw image in a temporary file.
+fn stage_image(source: &ImageSource) -> Result<NamedTempFile> {
+    let mut staged = NamedTempFile::new().context("create temporary raw image file")?;
+    match source {
+        ImageSource::Local(path, digest) => {
             let mut src =
                 File::open(path).with_context(|| format!("open image {}", path.display()))?;
-            if local.ends_with(".zst") {
-                println!("Decompressing {}...", path.display());
-                decompress_zst(&mut src, dest)?;
-            } else {
-                println!("Copying {} to staging file...", path.display());
-                io::copy(&mut src, dest)?;
+            if let Some(expected) = digest {
+                let mut hasher = Sha256::new();
+                io::copy(&mut src, &mut hasher).context("read image")?;
+                check_digest(&path.display(), &hex::encode(hasher.finalize()), expected)?;
             }
-            Ok(())
+            unpack_image(&mut src, staged.as_file_mut())?;
         }
-        None => {
-            let pkg_ver = env!("CARGO_PKG_VERSION");
-            let base = if pkg_ver.contains('-') {
-                format!("{DEFAULT_RELEASE_REPO}/releases/download/v{pkg_ver}")
+        ImageSource::Remote(url, digest) => {
+            download_image(url, digest, staged.as_file_mut())?;
+        }
+        ImageSource::LatestRelease => {
+            let version = env!("CARGO_PKG_VERSION");
+            let (base, tag) = if version.contains('-') {
+                let tag = format!("v{version}");
+                (
+                    format!("{DEFAULT_RELEASE_REPO}/releases/download/{tag}"),
+                    Some(tag),
+                )
             } else {
-                format!("{DEFAULT_RELEASE_REPO}/releases/latest/download")
+                (
+                    format!("{DEFAULT_RELEASE_REPO}/releases/latest/download"),
+                    None,
+                )
             };
-            let img_url = format!("{base}/{DEFAULT_IMAGE_ASSET}");
-            let sums_url = format!("{base}/SHA256SUMS.txt");
-
-            println!("Downloading SHA256SUMS.txt from {sums_url}...");
-            let sums_text = download_to_string(&sums_url)?;
-            let expected_hash = find_expected_sha256(&sums_text, DEFAULT_IMAGE_ASSET)?;
-
-            println!("Downloading {DEFAULT_IMAGE_ASSET} from {img_url}...");
-            let mut tmp_zst = NamedTempFile::new()?;
-            let actual_hash = download_to_file(&img_url, tmp_zst.as_file_mut())?;
-            if !actual_hash.eq_ignore_ascii_case(&expected_hash) {
-                bail!(
-                    "SHA-256 mismatch for {DEFAULT_IMAGE_ASSET}: expected {expected_hash}, got {actual_hash}"
-                );
+            let (manifest, trust) =
+                release_signing::fetch_manifest(&format!("{base}/SHA256SUMS.txt"), tag.as_deref())?;
+            if trust == ManifestTrust::ChecksumOnly {
+                println!("Note: this build has no release signing key, so only the SHA-256 digest is checked.");
             }
-            println!("SHA-256 verified: {actual_hash}");
-
-            tmp_zst.as_file_mut().seek(SeekFrom::Start(0))?;
-            println!("Decompressing {DEFAULT_IMAGE_ASSET}...");
-            decompress_zst(tmp_zst.as_file_mut(), dest)?;
-            Ok(())
+            let digest = crate::updater::parse_sha256sums(&manifest, DEFAULT_IMAGE_ASSET)?;
+            download_image(
+                &format!("{base}/{DEFAULT_IMAGE_ASSET}"),
+                &digest,
+                staged.as_file_mut(),
+            )?;
         }
     }
+    staged.as_file_mut().flush()?;
+    Ok(staged)
 }
 
-fn find_expected_sha256(sums_text: &str, filename: &str) -> Result<String> {
-    for line in sums_text.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(hash) = parts.next() else { continue };
-        let Some(name) = parts.next() else { continue };
-        let cleaned = name.trim_start_matches('*');
-        if cleaned == filename || cleaned.ends_with(&format!("/{filename}")) {
-            return Ok(hash.to_string());
-        }
-    }
-    bail!("SHA256SUMS.txt does not contain an entry for {filename}")
-}
-
-fn download_to_string(url: &str) -> Result<String> {
-    let resp = ureq::get(url)
-        .call()
-        .with_context(|| format!("HTTP GET {url}"))?;
-    resp.into_string().context("read response text")
-}
-
-fn download_to_file(url: &str, out: &mut File) -> Result<String> {
-    let resp = ureq::get(url)
-        .call()
-        .with_context(|| format!("HTTP GET {url}"))?;
-    let total_size = resp
-        .header("Content-Length")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-
-    let pb = make_progress_bar(total_size);
-    let mut reader = resp.into_reader();
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n])?;
-        hasher.update(&buf[..n]);
-        pb.inc(n as u64);
-    }
-    pb.finish_and_clear();
-    out.flush()?;
-    Ok(hex::encode(hasher.finalize()))
-}
-
-fn decompress_zst(src: &mut File, dest: &mut File) -> Result<()> {
-    let mut decoder =
-        zstd::stream::read::Decoder::new(BufReader::new(src)).context("initialise zstd decoder")?;
-    io::copy(&mut decoder, dest).context("decompress zstd image")?;
-    dest.flush()?;
-    Ok(())
-}
-
-/// Extract the latest Linux static `.tar.xz` download URL from the y-cruncher homepage HTML.
-pub fn parse_latest_ycruncher_url(html: &str) -> Option<String> {
-    let mut search_start = 0;
-    while let Some(rel) = html[search_start..].find("https://") {
-        let abs = search_start + rel;
-        let rest = &html[abs..];
-        let end = rest
-            .find(['"', '\'', '<', '>', '\n', '\r'])
-            .unwrap_or(rest.len());
-        let candidate = &rest[..end];
-        if candidate.contains("y-cruncher") && candidate.ends_with("-static.tar.xz") {
-            return Some(candidate.replace(' ', "%20"));
-        }
-        search_start = abs + 8;
-    }
-    None
-}
-
-fn resolve_latest_ycruncher_url() -> String {
-    if let Ok(html) = download_to_string(YCRUNCHER_INDEX_URL) {
-        if let Some(url) = parse_latest_ycruncher_url(&html) {
-            return url;
-        }
-    }
-    DEFAULT_YCRUNCHER_URL.to_string()
-}
-
-fn download_and_extract_ycruncher(url: &str) -> Result<Vec<u8>> {
-    println!("Downloading y-cruncher from {url}...");
-    let mut tmp = NamedTempFile::new()?;
-    download_to_file(url, tmp.as_file_mut())?;
-    tmp.as_file_mut().seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::new();
-    tmp.as_file_mut().read_to_end(&mut bytes)?;
-    extract_ycruncher_bytes(&bytes, url)
-}
-
-fn load_ycruncher_from_path(path: &Path) -> Result<Vec<u8>> {
-    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let name = path.to_string_lossy();
-    extract_ycruncher_bytes(&bytes, &name)
-}
-
-/// Extract the Linux x86_64 `y-cruncher` ELF binary from a `.tar.xz` archive or raw ELF file.
-pub fn extract_ycruncher_bytes(data: &[u8], hint_name: &str) -> Result<Vec<u8>> {
-    // Raw ELF executable magic: 0x7F 'E' 'L' 'F'
-    if data.len() >= 4 && &data[0..4] == b"\x7fELF" {
-        return Ok(data.to_vec());
-    }
-
-    // XZ magic: FD 37 7A 58 5A 00
-    if data.len() >= 6 && &data[0..6] == b"\xFD7zXZ\x00" || hint_name.ends_with(".tar.xz") {
-        let mut tar_bytes = Vec::new();
-        let mut cursor = BufReader::new(Cursor::new(data));
-        lzma_rs::xz_decompress(&mut cursor, &mut tar_bytes)
-            .context("decompress y-cruncher .tar.xz archive")?;
-        let mut archive = tar::Archive::new(Cursor::new(tar_bytes));
-        for entry in archive.entries().context("read tar entries")? {
-            let mut entry = entry?;
-            let path = entry.path()?.to_string_lossy().to_string();
-            let file_name = Path::new(&path)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if file_name == "y-cruncher" && entry.header().entry_type().is_file() {
-                let mut bin = Vec::new();
-                entry.read_to_end(&mut bin)?;
-                if bin.len() >= 4 && &bin[0..4] == b"\x7fELF" {
-                    return Ok(bin);
-                }
-            }
-        }
-        bail!("archive does not contain a Linux ELF 'y-cruncher' binary");
-    }
-
-    Err(anyhow!(
-        "unrecognised y-cruncher input '{hint_name}': expected a Linux ELF binary or .tar.xz archive"
-    ))
-}
-
-fn write_and_verify_device(img_path: &Path, device_path: &Path) -> Result<()> {
-    let mut src = File::open(img_path)?;
-    let total_bytes = src.metadata()?.len();
-    if total_bytes < SECTOR_SIZE * 2 {
-        bail!("image is too small to hold a GPT header");
-    }
-
-    // Capture the expected first two sectors (protective MBR + primary GPT header).
-    let mut expected_header = [0u8; 1024];
-    src.read_exact(&mut expected_header)?;
-    src.seek(SeekFrom::Start(0))?;
-
-    let mut dst = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(device_path)
-        .with_context(|| format!("open target device {}", device_path.display()))?;
-
-    println!(
-        "Writing {:.1} MiB to {}...",
-        total_bytes as f64 / (1024.0 * 1024.0),
-        device_path.display()
+fn check_digest(what: &dyn std::fmt::Display, actual: &str, expected: &str) -> Result<()> {
+    ensure!(
+        actual.eq_ignore_ascii_case(expected),
+        "SHA-256 mismatch for {what}: expected {expected}, got {actual}"
     );
-    let pb = make_progress_bar(total_bytes);
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop {
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        dst.write_all(&buf[..n])?;
-        pb.inc(n as u64);
-    }
-    pb.finish_and_clear();
-    dst.flush()?;
-    sync_file_or_device(&dst).context("sync target device")?;
+    println!("SHA-256 verified: {actual}");
+    Ok(())
+}
 
-    // Read back and verify the primary GPT header at LBA 1.
-    dst.seek(SeekFrom::Start(0))?;
-    let mut readback = [0u8; 1024];
-    dst.read_exact(&mut readback)
-        .context("read back GPT header from target device")?;
-    if readback[512..1024] != expected_header[512..1024] {
-        bail!(
-            "GPT header read-back verification failed on {}",
-            device_path.display()
-        );
+fn download_image(url: &str, expected: &str, dest: &mut File) -> Result<()> {
+    println!("Downloading image from {url}...");
+    let resp = crate::net::get(url)?;
+    let bar = make_progress_bar(crate::net::content_length(&resp));
+    let mut download = NamedTempFile::new()?;
+    let actual = crate::net::save_body(resp, download.as_file_mut(), |n| bar.inc(n))?;
+    bar.finish_and_clear();
+    check_digest(&url, &actual, expected)?;
+    unpack_image(download.as_file_mut(), dest)
+}
+
+/// Copy a raw image, and decompress it when it is zstd data.
+fn unpack_image(src: &mut File, dest: &mut File) -> Result<()> {
+    src.seek(SeekFrom::Start(0))?;
+    let mut magic = Vec::new();
+    Read::by_ref(src).take(4).read_to_end(&mut magic)?;
+    src.seek(SeekFrom::Start(0))?;
+    if magic == ZSTD_MAGIC {
+        println!("Decompressing image...");
+        let mut decoder = zstd::stream::read::Decoder::new(BufReader::new(src))
+            .context("initialise zstd decoder")?;
+        io::copy(&mut decoder, dest).context("decompress zstd image")?;
+    } else {
+        io::copy(src, dest).context("copy image")?;
     }
     Ok(())
 }
 
-fn make_progress_bar(total: u64) -> ProgressBar {
+/// Write a raw 2-partition image to the start of the disk.
+fn write_raw_image(img_path: &Path, dev: &mut SectorIo<TargetDevice>) -> Result<()> {
+    let mut src = File::open(img_path)?;
+    let total = src.metadata()?.len();
+    ensure!(
+        total >= SECTOR_SIZE * 34 && total.is_multiple_of(SECTOR_SIZE),
+        "the image size of {total} bytes is not valid"
+    );
+    ensure!(
+        total <= dev.len(),
+        "the image needs {:.1} MiB, but the disk has {:.1} MiB",
+        total as f64 / (1024.0 * 1024.0),
+        dev.len() as f64 / (1024.0 * 1024.0)
+    );
+    const CHUNK: u64 = 1024 * 1024;
+    let head = total.min(CHUNK);
+    // Write the partition table last, so that an interrupted flash is not mistaken for a complete one.
+    dev.seek(SeekFrom::Start(0))?;
+    dev.write_all(&vec![0u8; head as usize])?;
+    let bar = make_progress_bar(total);
+    let mut offset = head;
+    while offset < total {
+        let len = (total - offset).min(CHUNK);
+        copy_range(&mut src, offset, dev, offset, len)?;
+        bar.inc(len);
+        offset += len;
+    }
+    copy_range(&mut src, 0, dev, 0, head)?;
+    dev.flush()?;
+    bar.finish_and_clear();
+    Ok(())
+}
+
+pub(crate) fn make_progress_bar(total: u64) -> ProgressBar {
     if total > 0 {
         let pb = ProgressBar::new(total);
         pb.set_style(
@@ -666,214 +613,235 @@ fn make_progress_bar(total: u64) -> ProgressBar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exfat::ExfatVolume;
+    use crate::gpt_fat::test_helpers::{
+        create_synthetic_image, read_partition_file, write_partition_files,
+    };
+    use crate::gpt_fat::{inspect_burnlog, GptTable, SliceIo};
+    use crate::ventoy::VentoyPayload;
+    use std::fs::{self, OpenOptions};
+    use tempfile::tempdir;
+
+    const RUN: &str = "machines/deadbeef1234/runs/20261210T010000Z/summary.json";
+
+    fn open_rw(path: &Path) -> SectorIo<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        SectorIo::from_file(file).unwrap()
+    }
+
+    fn with_ventoy<R>(
+        img: &Path,
+        f: impl FnOnce(&mut ExfatVolume<SliceIo<&mut SectorIo<File>>>) -> R,
+    ) -> R {
+        let mut dev = open_rw(img);
+        let part = GptTable::read_from(&mut dev)
+            .unwrap()
+            .find_by_name("Ventoy")
+            .unwrap()
+            .clone();
+        let slice = SliceIo::new(&mut dev, part.byte_offset(), part.byte_len()).unwrap();
+        let mut volume = ExfatVolume::open(slice, part.byte_len()).unwrap();
+        f(&mut volume)
+    }
+
+    /// Image with a recognisable EFI loader.
+    fn image_with_loader(path: &Path, loader: &[u8]) {
+        create_synthetic_image(path).unwrap();
+        write_partition_files(path, "BURNBOOT", &[("EFI/burnstick/grubx64.efi", loader)]);
+    }
+
+    fn flash_options(device: &Path, image: &Path) -> FlashOptions {
+        FlashOptions {
+            device: device.to_path_buf(),
+            image: Some(image.to_string_lossy().to_string()),
+            with_ycruncher: false,
+            ycruncher_path: None,
+            wipe: false,
+            allow_non_removable: true,
+            yes: true,
+            smoke: false,
+            no_ventoy: true,
+            ventoy_path: None,
+        }
+    }
 
     #[test]
-    fn parses_sha256sums_lines() {
-        let text = "deadbeef00112233  burnstick-x86_64.img.zst\n\
-                    cafebabe44556677 *burnstick-linux-x86_64\n";
+    fn a_disk_with_data_is_never_erased_without_wipe() {
+        let dir = tempdir().unwrap();
+        let image = dir.path().join("burnstick.img");
+        image_with_loader(&image, b"loader");
+        let disk = dir.path().join("mbr-disk.img");
+        let mut data = vec![0u8; 64 * 1024 * 1024];
+        data[510..512].copy_from_slice(&[0x55, 0xAA]);
+        data[30 * 1024 * 1024] = 0x42;
+        fs::write(&disk, &data).unwrap();
+
+        let err = run_flash(flash_options(&disk, &image)).unwrap_err();
+        assert!(err.to_string().contains("--wipe"), "unexpected: {err}");
+        assert!(
+            fs::read(&disk).unwrap() == data,
+            "the refused flash wrote data"
+        );
+
+        run_flash(FlashOptions {
+            wipe: true,
+            ..flash_options(&disk, &image)
+        })
+        .unwrap();
+        assert!(inspect_burnlog(&disk).unwrap().0.is_some());
+    }
+
+    #[test]
+    fn a_new_image_file_is_created_and_a_second_flash_keeps_history() {
+        let dir = tempdir().unwrap();
+        let v1 = dir.path().join("v1.img");
+        let v2 = dir.path().join("v2.img");
+        image_with_loader(&v1, b"loader v1");
+        image_with_loader(&v2, b"loader v2");
+        let disk = dir.path().join("new-disk.img");
+        run_flash(flash_options(&disk, &v1)).unwrap();
+        write_partition_files(&disk, "BURNLOG", &[(RUN, b"history")]);
+
+        run_flash(flash_options(&disk, &v2)).unwrap();
+        let mut dev = open_rw(&disk);
         assert_eq!(
-            find_expected_sha256(text, "burnstick-x86_64.img.zst").unwrap(),
-            "deadbeef00112233"
+            read_partition_file(&mut dev, "BURNLOG", RUN).unwrap(),
+            b"history"
         );
         assert_eq!(
-            find_expected_sha256(text, "burnstick-linux-x86_64").unwrap(),
-            "cafebabe44556677"
+            read_partition_file(&mut dev, "BURNBOOT", "EFI/burnstick/grubx64.efi").unwrap(),
+            b"loader v2"
         );
     }
 
     #[test]
-    fn accepts_raw_elf_ycruncher() {
-        let elf = b"\x7fELF\x02\x01\x01\x00test";
-        let out = extract_ycruncher_bytes(elf, "y-cruncher").unwrap();
-        assert_eq!(out, elf);
+    fn a_wrong_image_digest_leaves_the_disk_unchanged() {
+        let dir = tempdir().unwrap();
+        let image = dir.path().join("burnstick.img");
+        image_with_loader(&image, b"loader");
+        let disk = dir.path().join("blank.img");
+        fs::write(&disk, vec![0u8; 64 * 1024 * 1024]).unwrap();
+
+        let err = run_flash_with_image_sha256(flash_options(&disk, &image), Some(&"0".repeat(64)))
+            .unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+        assert!(fs::read(&disk).unwrap().iter().all(|&b| b == 0));
+
+        let digest = hex::encode(Sha256::digest(fs::read(&image).unwrap()));
+        run_flash_with_image_sha256(flash_options(&disk, &image), Some(&digest)).unwrap();
     }
 
     #[test]
-    fn reconfigure_stick_updates_boot_config_and_ycruncher_preserving_ventoy_and_history() {
-        use crate::gpt_fat::{
-            inspect_burnlog, test_helpers::create_synthetic_image, GptTable, SliceIo,
-        };
-        use crate::ventoy::{flash_unified_ventoy_disk, VentoyPayload};
-        use fatfs::{FileSystem, FsOptions};
-        use tempfile::tempdir;
+    fn remote_images_need_https_and_a_digest() {
+        let digest = "Ab".repeat(32);
+        let url = "https://example.invalid/burnstick.img.zst";
+        let remote = ImageSource::Remote(url.into(), digest.to_ascii_lowercase());
+        let suffixed = format!("{url}#sha256={digest}");
+        assert_eq!(
+            ImageSource::parse(Some(url), Some(&digest)).unwrap(),
+            remote
+        );
+        assert_eq!(ImageSource::parse(Some(&suffixed), None).unwrap(), remote);
+        assert!(ImageSource::parse(Some(url), None)
+            .unwrap_err()
+            .to_string()
+            .contains("--image-sha256"));
+        for bad in [
+            "http://example.invalid/a.img",
+            "ftp://example.invalid/a.img",
+        ] {
+            assert!(ImageSource::parse(Some(bad), Some(&digest)).is_err());
+        }
+        assert!(ImageSource::parse(Some(url), Some("abc")).is_err());
+        assert!(ImageSource::parse(None, Some(&digest)).is_err());
+        assert_eq!(
+            ImageSource::parse(Some("local.img"), None).unwrap(),
+            ImageSource::Local("local.img".into(), None)
+        );
+    }
 
+    #[test]
+    fn reconfigure_keeps_isos_history_and_user_settings() {
         let dir = tempdir().unwrap();
         let src_v1 = dir.path().join("burnstick-v1.img");
         let src_v2 = dir.path().join("burnstick-v2.img");
         let stick = dir.path().join("unified-stick.img");
+        image_with_loader(&src_v1, b"BURNSTICK_EFI_V1");
+        image_with_loader(&src_v2, b"BURNSTICK_EFI_V2_UPDATED");
 
-        create_synthetic_image(&src_v1).unwrap();
-        create_synthetic_image(&src_v2).unwrap();
-
-        // Populate distinct EFI binaries in v1 and v2 BURNBOOT.
-        for (img_path, efi_bytes) in [
-            (&src_v1, b"MZ\x90\x00BURNSTICK_EFI_V1".as_slice()),
-            (&src_v2, b"MZ\x90\x00BURNSTICK_EFI_V2_UPDATED".as_slice()),
-        ] {
-            let mut f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(img_path)
-                .unwrap();
-            let gpt = GptTable::read_from(&mut f).unwrap();
-            let boot = gpt.find_by_name("BURNBOOT").unwrap().clone();
-            let slice = SliceIo::new(&mut f, boot.byte_offset(), boot.byte_len()).unwrap();
-            let fs = FileSystem::new(slice, FsOptions::new()).unwrap();
-            {
-                let efi = fs.root_dir().create_dir("EFI").unwrap();
-                let bs = efi.create_dir("burnstick").unwrap();
-                let mut ef = bs.create_file("grubx64.efi").unwrap();
-                ef.write_all(efi_bytes).unwrap();
-            }
-            fs.unmount().unwrap();
-        }
-
-        let initial_cfg = BurnstickConfig::for_profile(Profile::Quick);
-        patch_burnlog(&src_v1, &initial_cfg.to_conf_string(), None, None).unwrap();
-
-        {
-            let f = File::create(&stick).unwrap();
-            f.set_len(128 * 1024 * 1024).unwrap();
-        }
+        let len = 128 * 1024 * 1024;
+        File::create(&stick).unwrap().set_len(len).unwrap();
         let payload = VentoyPayload {
             boot_img: vec![0x90u8; 512],
             core_img: None,
             vtoyefi_img: vec![0x42u8; 2 * 1024 * 1024],
         };
-        flash_unified_ventoy_disk(&src_v1, &stick, &payload).unwrap();
+        let mut dev = open_rw(&stick);
+        flash_unified_ventoy_disk(&src_v1, &mut dev, len, &payload).unwrap();
+        dev.finish().unwrap();
+        drop(dev);
 
-        // Plant a user ISO on Ventoy and a historical run file in BURNLOG.
-        let iso_data = b"FAKE_LINUX_ISO_CONTENT_MUST_SURVIVE";
-        let history_data = b"{\"run_id\":\"20261210T010000Z\",\"status\":\"PASS\"}";
-        {
-            let mut f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&stick)
+        with_ventoy(&stick, |volume| {
+            volume.write_file("ubuntu.iso", b"ISO").unwrap();
+            volume
+                .write_file("ventoy/ventoy.json", br#"{"theme":{"file":"/t.txt"}}"#)
                 .unwrap();
-            let gpt = GptTable::read_from(&mut f).unwrap();
+        });
+        write_partition_files(
+            &stick,
+            "BURNLOG",
+            &[(RUN, b"history"), ("burnstick.conf", b"UI_MODE=tui\n")],
+        );
 
-            let ventoy = gpt.find_by_name("Ventoy").unwrap().clone();
-            {
-                let slice = SliceIo::new(&mut f, ventoy.byte_offset(), ventoy.byte_len()).unwrap();
-                let fs = FileSystem::new(slice, FsOptions::new()).unwrap();
-                {
-                    let mut iso = fs.root_dir().create_file("ubuntu.iso").unwrap();
-                    iso.write_all(iso_data).unwrap();
-                }
-                fs.unmount().unwrap();
-            }
+        let yc_dir = dir.path().join("yc");
+        fs::create_dir_all(yc_dir.join("Binaries")).unwrap();
+        fs::write(yc_dir.join("y-cruncher"), b"\x7fELF launcher").unwrap();
+        fs::write(yc_dir.join("Binaries/05-A64"), b"\x7fELF program").unwrap();
 
-            let burnlog = gpt.find_by_name("BURNLOG").unwrap().clone();
-            {
-                let slice =
-                    SliceIo::new(&mut f, burnlog.byte_offset(), burnlog.byte_len()).unwrap();
-                let fs = FileSystem::new(slice, FsOptions::new()).unwrap();
-                {
-                    let m = fs
-                        .root_dir()
-                        .create_dir("machines")
-                        .unwrap()
-                        .create_dir("deadbeef1234")
-                        .unwrap();
-                    let r = m
-                        .create_dir("runs")
-                        .unwrap()
-                        .create_dir("20261210T010000Z")
-                        .unwrap();
-                    let mut sf = r.create_file("summary.json").unwrap();
-                    sf.write_all(history_data).unwrap();
-                }
-                fs.unmount().unwrap();
-            }
-        }
-
-        // Write a fake y-cruncher ELF on disk.
-        let yc_file = dir.path().join("y-cruncher");
-        let fake_yc = b"\x7fELF_FAKE_YCRUNCHER_BINARY";
-        fs::write(&yc_file, fake_yc).unwrap();
-
-        // 1. Reconfigure BURNBOOT + config + inject y-cruncher.
         let new_cfg = BurnstickConfig::for_profile(Profile::Thorough);
         let rep = reconfigure_stick(
             &stick,
             ReconfigureOptions {
                 image: Some(src_v2.to_string_lossy().to_string()),
                 config: Some(new_cfg.clone()),
-                with_ycruncher: false,
-                ycruncher_path: Some(yc_file),
-                remove_ycruncher: false,
+                ycruncher_path: Some(yc_dir.join("y-cruncher")),
                 allow_non_removable: true,
                 yes: true,
+                ..Default::default()
             },
         )
         .unwrap();
+        assert!(rep.updated_burnboot && rep.updated_config && rep.updated_ycruncher);
+        assert!(rep.updated_ventoy_launcher && !rep.removed_ycruncher);
 
-        assert!(rep.updated_burnboot);
-        assert!(rep.updated_config);
-        assert!(rep.updated_ycruncher);
-        assert!(!rep.removed_ycruncher);
-        assert!(rep.updated_ventoy_launcher);
-
-        // Verify updated config + y-cruncher.
-        let (conf_after, yc_after) = inspect_burnlog(&stick).unwrap();
+        let (conf, yc_size) = inspect_burnlog(&stick).unwrap();
+        let conf = conf.unwrap();
+        assert!(conf.starts_with("UI_MODE=tui\n"));
+        assert_eq!(BurnstickConfig::from_conf_str(&conf).unwrap(), new_cfg);
+        assert_eq!(yc_size, Some(13));
+        let mut dev = open_rw(&stick);
         assert_eq!(
-            conf_after.as_deref(),
-            Some(new_cfg.to_conf_string().as_str())
+            read_partition_file(&mut dev, "BURNLOG", "extras/Binaries/05-A64").unwrap(),
+            b"\x7fELF program"
         );
-        assert_eq!(yc_after, Some(fake_yc.len() as u64));
+        assert_eq!(
+            read_partition_file(&mut dev, "BURNLOG", RUN).unwrap(),
+            b"history"
+        );
+        drop(dev);
+        with_ventoy(&stick, |volume| {
+            let mut read = |path: &str| volume.read_file(path, 1 << 20).unwrap().unwrap();
+            assert_eq!(read("ubuntu.iso"), b"ISO");
+            assert_eq!(read("burnstick.efi"), b"BURNSTICK_EFI_V2_UPDATED");
+            let json = String::from_utf8(read("ventoy/ventoy.json")).unwrap();
+            assert!(json.contains("/t.txt") && json.contains("/burnstick.efi"));
+        });
 
-        // Verify Ventoy ISO and BURNLOG history survived, and /burnstick.efi was updated.
-        {
-            let mut f = File::open(&stick).unwrap();
-            let gpt = GptTable::read_from(&mut f).unwrap();
-
-            let ventoy = gpt.find_by_name("Ventoy").unwrap().clone();
-            {
-                let slice = SliceIo::new(&mut f, ventoy.byte_offset(), ventoy.byte_len()).unwrap();
-                let fs = FileSystem::new(slice, FsOptions::new()).unwrap();
-                let mut iso_read = Vec::new();
-                fs.root_dir()
-                    .open_file("ubuntu.iso")
-                    .unwrap()
-                    .read_to_end(&mut iso_read)
-                    .unwrap();
-                assert_eq!(iso_read, iso_data);
-
-                let mut efi_read = Vec::new();
-                fs.root_dir()
-                    .open_file("burnstick.efi")
-                    .unwrap()
-                    .read_to_end(&mut efi_read)
-                    .unwrap();
-                assert_eq!(efi_read, b"MZ\x90\x00BURNSTICK_EFI_V2_UPDATED");
-            }
-
-            let burnlog = gpt.find_by_name("BURNLOG").unwrap().clone();
-            {
-                let slice =
-                    SliceIo::new(&mut f, burnlog.byte_offset(), burnlog.byte_len()).unwrap();
-                let fs = FileSystem::new(slice, FsOptions::new()).unwrap();
-                let mut hist_read = Vec::new();
-                fs.root_dir()
-                    .open_dir("machines")
-                    .unwrap()
-                    .open_dir("deadbeef1234")
-                    .unwrap()
-                    .open_dir("runs")
-                    .unwrap()
-                    .open_dir("20261210T010000Z")
-                    .unwrap()
-                    .open_file("summary.json")
-                    .unwrap()
-                    .read_to_end(&mut hist_read)
-                    .unwrap();
-                assert_eq!(hist_read, history_data);
-            }
-        }
-
-        // 2. Remove y-cruncher via reconfigure_stick.
-        let rep2 = reconfigure_stick(
+        let rep = reconfigure_stick(
             &stick,
             ReconfigureOptions {
                 remove_ycruncher: true,
@@ -883,26 +851,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(rep2.removed_ycruncher);
-        let (conf_after2, yc_after2) = inspect_burnlog(&stick).unwrap();
-        assert_eq!(
-            conf_after2.as_deref(),
-            Some(new_cfg.to_conf_string().as_str())
-        );
-        assert!(yc_after2.is_none());
-    }
-
-    #[test]
-    fn parses_latest_ycruncher_url_from_homepage_html() {
-        let html = r#"
-            <a href="https://cdn.numberworld.org/y-cruncher-downloads/y-cruncher%20v0.8.7.9547-static.tar.xz">
-              y-cruncher v0.8.7.9547-static.tar.xz
-            </a>
-        "#;
-        assert_eq!(
-            parse_latest_ycruncher_url(html).as_deref(),
-            Some("https://cdn.numberworld.org/y-cruncher-downloads/y-cruncher%20v0.8.7.9547-static.tar.xz")
-        );
-        assert_eq!(parse_latest_ycruncher_url("<html>no links</html>"), None);
+        assert!(rep.removed_ycruncher);
+        let (conf_after, yc_after) = inspect_burnlog(&stick).unwrap();
+        assert_eq!(conf_after, Some(conf));
+        assert!(yc_after.is_none());
     }
 }

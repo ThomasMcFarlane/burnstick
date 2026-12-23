@@ -133,6 +133,15 @@ impl BurnstickConfig {
         )
     }
 
+    /// Render the `grub-override.cfg` file that GRUB sources at boot.
+    pub fn to_grub_override(&self) -> String {
+        format!(
+            "set MEMTEST_PASSES={}\nset AUTO_REBOOT_AFTER_MEMTEST={}\n",
+            self.memtest_passes,
+            u8::from(self.auto_reboot_after_memtest)
+        )
+    }
+
     /// Parse a `burnstick.conf` string into a typed configuration.
     pub fn from_conf_str(input: &str) -> Result<Self> {
         let mut cfg = Self::for_profile(Profile::Standard);
@@ -177,6 +186,63 @@ impl BurnstickConfig {
         }
         Ok(cfg)
     }
+}
+
+/// Return the key of a `KEY=value` or GRUB `set KEY=value` line.
+fn line_key(line: &str) -> Option<&str> {
+    let line = line.trim();
+    let line = line.strip_prefix("set ").unwrap_or(line);
+    if line.starts_with('#') {
+        return None;
+    }
+    line.split_once('=').map(|(key, _)| key.trim())
+}
+
+/// Replace the keys of `updates` in `existing`. Comments, unknown keys and their order stay.
+pub fn merge_keys(existing: &str, updates: &str) -> String {
+    let mut pending: Vec<(&str, &str)> = updates
+        .lines()
+        .filter_map(|line| Some((line_key(line)?, line)))
+        .collect();
+    if existing.trim().is_empty() {
+        return updates.to_string();
+    }
+    let known: Vec<&str> = pending.iter().map(|(key, _)| *key).collect();
+    let mut out = String::new();
+    for line in existing.lines() {
+        match line_key(line).filter(|key| known.contains(key)) {
+            // A repeated key would override the new value, so only the first one stays.
+            Some(key) => {
+                if let Some(at) = pending.iter().position(|(k, _)| *k == key) {
+                    out.push_str(pending.remove(at).1);
+                    out.push('\n');
+                }
+            }
+            None => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    for (_, line) in pending {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Add the keys of `defaults` that `existing` does not set.
+pub fn fill_missing_keys(existing: &str, defaults: &str) -> String {
+    let present: Vec<&str> = existing.lines().filter_map(line_key).collect();
+    let missing: String = defaults
+        .lines()
+        .filter(|line| match line_key(line) {
+            Some(key) => !present.contains(&key),
+            None => existing.trim().is_empty(),
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    merge_keys(existing, &missing)
 }
 
 fn parse_bool(val: &str) -> Result<bool> {
@@ -227,5 +293,41 @@ mod tests {
         assert!(quick.memtest_passes < thorough.memtest_passes);
         assert_eq!(quick.profile, Profile::Quick);
         assert_eq!(thorough.profile, Profile::Thorough);
+    }
+
+    #[test]
+    fn merging_keeps_unknown_keys_comments_and_order() {
+        let existing = "# my notes\r\nPROFILE=quick\nUI_MODE=tui\nMEMTEST_PASSES=9\nDISPLAY_ROTATION=90\nPROFILE=smoke\n";
+        let cfg = BurnstickConfig::for_profile(Profile::Thorough);
+        let merged = merge_keys(existing, &cfg.to_conf_string());
+        assert!(merged.starts_with(
+            "# my notes\nPROFILE=thorough\nUI_MODE=tui\nMEMTEST_PASSES=8\nDISPLAY_ROTATION=90\n"
+        ));
+        assert_eq!(merged.matches("PROFILE=").count(), 1);
+        assert_eq!(BurnstickConfig::from_conf_str(&merged).unwrap(), cfg);
+        // Merging the same values again changes nothing.
+        assert_eq!(merge_keys(&merged, &cfg.to_conf_string()), merged);
+
+        let filled = fill_missing_keys(existing, &cfg.to_conf_string());
+        assert!(filled.contains("MEMTEST_PASSES=9\n"));
+        assert!(!filled.contains("MEMTEST_PASSES=8"));
+        assert!(filled.contains("STRESSAPPTEST_SECS=7200\n"));
+        assert_eq!(
+            fill_missing_keys("", &cfg.to_conf_string()),
+            cfg.to_conf_string()
+        );
+    }
+
+    #[test]
+    fn grub_overrides_merge_by_variable() {
+        let cfg = BurnstickConfig::for_profile(Profile::Quick);
+        let merged = merge_keys(
+            "set MEMTEST_PASSES=4\nset gfxmode=1024x768\n",
+            &cfg.to_grub_override(),
+        );
+        assert_eq!(
+            merged,
+            "set MEMTEST_PASSES=1\nset gfxmode=1024x768\nset AUTO_REBOOT_AFTER_MEMTEST=1\n"
+        );
     }
 }

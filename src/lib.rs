@@ -2,10 +2,16 @@ pub mod cli;
 pub mod config;
 pub mod devices;
 pub mod doctor;
+pub mod exfat;
 pub mod flash;
 pub mod gpt_fat;
 pub mod logs;
 #[cfg(target_os = "macos")]
 pub mod macos_auth;
+pub(crate) mod net;
+pub mod release_signing;
+pub mod sector_io;
+pub mod target;
 pub mod updater;
 pub mod ventoy;
+pub mod ycruncher;

@@ -1,5 +1,6 @@
 use crate::config::BurnstickConfig;
 use crate::gpt_fat::{inspect_burnlog, GptTable, SliceIo};
+use crate::sector_io::SectorIo;
 use anyhow::{bail, Context, Result};
 use fatfs::{FileSystem, FsOptions};
 use std::fmt::Write as _;
@@ -9,14 +10,14 @@ use std::path::Path;
 /// Inspect a burnstick disk image and return a human-readable validation report.
 pub fn inspect_doctor_report(image_path: &Path) -> Result<String> {
     let mut out = String::new();
-    let mut file =
+    let file =
         File::open(image_path).with_context(|| format!("open image {}", image_path.display()))?;
-    let meta = file.metadata()?;
+    let mut file = SectorIo::from_file(file)?;
     let _ = writeln!(
         out,
         "Image: {} ({:.1} MiB)",
         image_path.display(),
-        meta.len() as f64 / (1024.0 * 1024.0)
+        file.len() as f64 / (1024.0 * 1024.0)
     );
 
     let gpt = GptTable::read_from(&mut file)?;

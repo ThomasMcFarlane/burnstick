@@ -1,7 +1,8 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 use burnstick::cli::{Cli, Commands};
 use burnstick::config::{BurnstickConfig, Profile};
 use burnstick::flash::{FlashOptions, ReconfigureOptions};
+use burnstick::release_signing::ManifestTrust;
 use burnstick::updater::TargetKind;
 use burnstick::{devices, doctor, flash, logs, updater};
 use clap::Parser;
@@ -36,6 +37,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Flash {
             device,
             image,
+            image_sha256,
             with_ycruncher,
             ycruncher_path,
             wipe,
@@ -44,21 +46,25 @@ fn run(cli: Cli) -> Result<()> {
             smoke,
             no_ventoy,
             ventoy_path,
-        } => flash::run_flash(FlashOptions {
-            device,
-            image,
-            with_ycruncher,
-            ycruncher_path,
-            wipe,
-            allow_non_removable,
-            yes,
-            smoke,
-            no_ventoy,
-            ventoy_path,
-        }),
+        } => flash::run_flash_with_image_sha256(
+            FlashOptions {
+                device,
+                image,
+                with_ycruncher,
+                ycruncher_path,
+                wipe,
+                allow_non_removable,
+                yes,
+                smoke,
+                no_ventoy,
+                ventoy_path,
+            },
+            image_sha256.as_deref(),
+        ),
         Commands::Reconfigure {
             device,
             image,
+            image_sha256,
             profile,
             with_ycruncher,
             ycruncher_path,
@@ -70,7 +76,7 @@ fn run(cli: Cli) -> Result<()> {
                 Some(p) => Some(BurnstickConfig::for_profile(Profile::parse(&p)?)),
                 None => None,
             };
-            let report = flash::reconfigure_stick(
+            let report = flash::reconfigure_stick_with_image_sha256(
                 &device,
                 ReconfigureOptions {
                     image,
@@ -81,6 +87,7 @@ fn run(cli: Cli) -> Result<()> {
                     allow_non_removable,
                     yes,
                 },
+                image_sha256.as_deref(),
             )?;
             println!("Reconfigure complete on {}:", device.display());
             println!("  BURNBOOT updated: {}", report.updated_burnboot);
@@ -105,7 +112,11 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Commands::Update { check, channel } => {
+        Commands::Update {
+            check,
+            channel,
+            allow_downgrade,
+        } => {
             let selected_channel = match channel.as_deref() {
                 Some("stable") => updater::ReleaseChannel::Stable,
                 Some("canary") => updater::ReleaseChannel::Canary,
@@ -122,7 +133,20 @@ fn run(cli: Cli) -> Result<()> {
                 println!("Release URL:     {}", info.release_url);
             }
 
-            if !info.can_install() {
+            if info.is_downgrade() && !allow_downgrade {
+                let reason = format!(
+                    "The latest {} release {} is older than this version {}.",
+                    selected_channel.label(),
+                    info.latest_version,
+                    info.current_version
+                );
+                if check {
+                    println!("{reason}");
+                    return Ok(());
+                }
+                bail!("{reason} Pass --allow-downgrade to install it.");
+            }
+            if !info.is_different_version() {
                 println!("Burnstick is already up to date.");
                 return Ok(());
             }
@@ -135,7 +159,7 @@ fn run(cli: Cli) -> Result<()> {
                     );
                 } else {
                     println!(
-                        "Channel switch available: {} -> {} ({}).",
+                        "Other version available: {} -> {} ({}).",
                         info.current_version, info.latest_version, info.asset_name
                     );
                 }
@@ -147,9 +171,13 @@ fn run(cli: Cli) -> Result<()> {
 
             let staging_dir = tempfile::tempdir()?;
             println!("Downloading {}...", info.asset_name);
-            let downloaded = updater::download_and_verify_update(&info, staging_dir.path())?;
-            if info.checksums_url.is_some() {
-                println!("SHA-256 checksum verified.");
+            let (downloaded, trust) =
+                updater::download_and_verify_signed_update(&info, staging_dir.path())?;
+            match trust {
+                ManifestTrust::Signed => println!("Release signature and SHA-256 digest verified."),
+                ManifestTrust::ChecksumOnly => println!(
+                    "SHA-256 digest verified. This build has no release signing key, so the signature was not checked."
+                ),
             }
             let status = updater::apply_update(&info, &downloaded, TargetKind::Cli)?;
             println!("{status}");

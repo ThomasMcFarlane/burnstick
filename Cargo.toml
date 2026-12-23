@@ -13,11 +13,13 @@ categories = ["command-line-utilities", "hardware-support"]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 crc32fast = "1.4"
-fatfs = "0.3"
+fatfs = { version = "0.3", default-features = false, features = ["std", "alloc"] }
 flate2 = "1.0"
+getrandom = "0.4"
 hex = "0.4"
-indicatif = "0.17"
+indicatif = "0.18"
 lzma-rs = "0.3"
+minisign-verify = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
@@ -26,10 +28,23 @@ tempfile = "3.14"
 ureq = { version = "2.12", features = ["tls"] }
 zstd = "0.13"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_SystemInformation",
+] }
 
 [profile.release]
 lto = true
 codegen-units = 1
 strip = true
+
+# Read-back verification hashes every written block, which is very slow without optimisation.
+[profile.dev.package.sha2]
+opt-level = 3

@@ -1,14 +1,23 @@
-use anyhow::{anyhow, bail, Context, Result};
-use fatfs::{FileSystem, FsOptions};
-use sha2::{Digest, Sha256};
-use std::fs::{File, OpenOptions};
+use crate::config::{fill_missing_keys, merge_keys, BurnstickConfig};
+use crate::sector_io::SectorIo;
+use crate::ycruncher::{self, YCruncherBundle};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use fatfs::{Dir, FileSystem, FsOptions, ReadWriteSeek};
+use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SECTOR_SIZE: u64 = 512;
 pub const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
 /// Minimum trailing unallocated GPT space (520 MiB) required for auto-appending BURNBOOT + BURNLOG.
 pub const MIN_GPT_FREE_SPACE_BYTES: u64 = 520 * 1024 * 1024;
+/// The specification allows entry sizes of 128 * 2^n bytes. Real disks use 128.
+const MAX_GPT_ENTRY_SIZE: usize = 4096;
+/// Largest text file that Burnstick reads from a FAT partition.
+const MAX_TEXT_BYTES: u64 = 1024 * 1024;
+/// Largest EFI loader that Burnstick reads from `BURNBOOT`.
+const MAX_EFI_BYTES: u64 = 64 * 1024 * 1024;
 
 fn is_unsupported_sync_error(err: &io::Error) -> bool {
     if matches!(err.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) {
@@ -57,15 +66,15 @@ pub struct GptPartition {
 
 impl GptPartition {
     pub fn byte_offset(&self) -> u64 {
-        self.first_lba * SECTOR_SIZE
+        self.first_lba.saturating_mul(SECTOR_SIZE)
     }
 
     pub fn byte_len(&self) -> u64 {
-        (self.last_lba - self.first_lba + 1) * SECTOR_SIZE
+        self.sector_len().saturating_mul(SECTOR_SIZE)
     }
 
     pub fn sector_len(&self) -> u64 {
-        self.last_lba - self.first_lba + 1
+        (self.last_lba.saturating_add(1)).saturating_sub(self.first_lba)
     }
 
     pub fn is_efi_system(&self) -> bool {
@@ -100,7 +109,7 @@ impl GptTable {
 
     /// Parse and validate a GPT header at the given LBA (1 for primary, backup_lba for backup).
     pub fn read_at_lba<R: Read + Seek>(reader: &mut R, header_lba: u64) -> Result<Self> {
-        reader.seek(SeekFrom::Start(header_lba * SECTOR_SIZE))?;
+        reader.seek(SeekFrom::Start(lba_offset(header_lba)?))?;
         let mut header = [0u8; 512];
         reader
             .read_exact(&mut header)
@@ -134,7 +143,10 @@ impl GptTable {
         let part_entry_size = u32::from_le_bytes(header[84..88].try_into()?) as usize;
         let stored_entries_crc = u32::from_le_bytes(header[88..92].try_into()?);
 
-        if part_entry_size < 128 || num_part_entries > 4096 {
+        if !(128..=MAX_GPT_ENTRY_SIZE).contains(&part_entry_size)
+            || !part_entry_size.is_power_of_two()
+            || !(1..=4096).contains(&num_part_entries)
+        {
             bail!(
                 "invalid GPT partition entry layout: count={num_part_entries}, size={part_entry_size}"
             );
@@ -144,7 +156,7 @@ impl GptTable {
             .checked_mul(part_entry_size)
             .ok_or_else(|| anyhow!("GPT entry table size overflow"))?;
         let mut table_bytes = vec![0u8; table_bytes_len];
-        reader.seek(SeekFrom::Start(part_entries_lba * SECTOR_SIZE))?;
+        reader.seek(SeekFrom::Start(lba_offset(part_entries_lba)?))?;
         reader
             .read_exact(&mut table_bytes)
             .context("read GPT partition entries")?;
@@ -162,6 +174,13 @@ impl GptTable {
             }
             let first_lba = u64::from_le_bytes(entry[32..40].try_into()?);
             let last_lba = u64::from_le_bytes(entry[40..48].try_into()?);
+            if first_lba > last_lba || first_lba < first_usable_lba || last_lba > last_usable_lba {
+                bail!(
+                    "GPT partition {} has an invalid range: LBA {first_lba}..{last_lba}, usable LBA {first_usable_lba}..{last_usable_lba}",
+                    idx + 1
+                );
+            }
+            lba_offset(last_lba.saturating_add(1))?;
             let name = decode_utf16le_name(&entry[56..128]);
             partitions.push(GptPartition {
                 index: idx + 1,
@@ -170,6 +189,19 @@ impl GptTable {
                 first_lba,
                 last_lba,
             });
+        }
+
+        let mut by_start: Vec<&GptPartition> = partitions.iter().collect();
+        by_start.sort_by_key(|p| p.first_lba);
+        if let Some(pair) = by_start
+            .windows(2)
+            .find(|pair| pair[0].last_lba >= pair[1].first_lba)
+        {
+            bail!(
+                "GPT partitions {} and {} overlap",
+                pair[0].index,
+                pair[1].index
+            );
         }
 
         Ok(Self {
@@ -207,17 +239,76 @@ pub(crate) fn encode_utf16le_name(name: &str) -> [u8; 72] {
     out
 }
 
-pub(crate) fn derive_partition_guid(disk_guid: &[u8; 16], label: &str) -> [u8; 16] {
-    let mut hasher = Sha256::new();
-    hasher.update(disk_guid);
-    hasher.update(label.as_bytes());
-    let digest = hasher.finalize();
+fn lba_offset(lba: u64) -> Result<u64> {
+    lba.checked_mul(SECTOR_SIZE)
+        .ok_or_else(|| anyhow!("LBA {lba} is out of range"))
+}
+
+/// Create a random version 4 GUID in GPT byte order.
+pub(crate) fn random_guid() -> Result<[u8; 16]> {
     let mut guid = [0u8; 16];
-    guid.copy_from_slice(&digest[..16]);
-    // Set RFC 4122 version 4 and variant bits.
+    getrandom::fill(&mut guid).map_err(|e| anyhow!("read random bytes: {e}"))?;
+    // GPT stores the first three fields little-endian, so the version is in byte 7.
     guid[7] = (guid[7] & 0x0F) | 0x40;
     guid[8] = (guid[8] & 0x3F) | 0x80;
-    guid
+    Ok(guid)
+}
+
+/// Current UTC time in the form that FAT and exFAT store.
+pub(crate) fn utc_now() -> (fatfs::Date, fatfs::Time) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    utc_from_unix(secs)
+}
+
+fn utc_from_unix(secs: u64) -> (fatfs::Date, fatfs::Time) {
+    // FAT dates cover 1980 to 2107.
+    let secs = secs.clamp(315_532_800, 4_354_819_199);
+    // Civil date from a day count, with years that start in March.
+    let days = secs / 86_400 + 719_468;
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let date = fatfs::Date {
+        year: (year_of_era + era * 400 + u64::from(month <= 2)) as u16,
+        month: month as u16,
+        day: (day_of_year - (153 * shifted_month + 2) / 5 + 1) as u16,
+    };
+    let time = fatfs::Time {
+        hour: (secs / 3600 % 24) as u16,
+        min: (secs / 60 % 60) as u16,
+        sec: (secs % 60) as u16,
+        millis: 0,
+    };
+    (date, time)
+}
+
+#[derive(Debug)]
+struct UtcClock;
+
+impl fatfs::TimeProvider for UtcClock {
+    fn get_current_date(&self) -> fatfs::Date {
+        utc_now().0
+    }
+
+    fn get_current_date_time(&self) -> fatfs::DateTime {
+        let (date, time) = utc_now();
+        fatfs::DateTime { date, time }
+    }
+}
+
+fn fat_options() -> FsOptions {
+    FsOptions::new().time_provider(&UtcClock)
 }
 
 pub(crate) fn align_up(value: u64, align: u64) -> u64 {
@@ -232,7 +323,7 @@ pub(crate) fn align_up(value: u64, align: u64) -> u64 {
     }
 }
 
-/// Details about an existing GPT disk eligible for non-destructive trailing-space installation.
+/// Details about a GPT disk that Burnstick can use without erasing it.
 #[derive(Debug, Clone)]
 pub struct GptFreeSpaceInfo {
     pub preserved_partitions: Vec<GptPartition>,
@@ -240,329 +331,368 @@ pub struct GptFreeSpaceInfo {
     pub has_existing_burnstick: bool,
 }
 
-/// Inspect `target_dev` to check if it is an existing GPT disk with non-burnstick partitions and
-/// either an existing `BURNBOOT` + `BURNLOG` pair or at least `min_free_bytes` of trailing
-/// unallocated space (plus 2 free GPT partition slots).
-pub fn detect_gpt_free_space(target_dev: &Path, min_free_bytes: u64) -> Option<GptFreeSpaceInfo> {
-    let mut file = File::open(target_dev).ok()?;
-    let gpt = GptTable::read_from(&mut file).ok()?;
+/// What the target disk holds before a flash.
+#[derive(Debug, Clone)]
+pub enum TargetLayout {
+    /// No data was found, so nothing can be lost.
+    Blank,
+    /// Burnstick can update or append its partitions without touching the others.
+    Usable(GptFreeSpaceInfo),
+    /// The disk holds data that only an explicit whole-disk wipe may replace.
+    NeedsWipe(String),
+}
+
+fn is_burnstick_partition(part: &GptPartition) -> bool {
+    part.name.eq_ignore_ascii_case("BURNBOOT") || part.name.eq_ignore_ascii_case("BURNLOG")
+}
+
+/// Return `true` when no data is found. Reads the first and last MiB, where partition tables and
+/// filesystem, encryption, RAID and LVM headers sit, plus evenly spaced samples between them.
+fn is_blank<D: Read + Seek>(dev: &mut D, len: u64) -> Result<bool> {
+    const EDGE: u64 = 1024 * 1024;
+    const SAMPLE: u64 = 64 * 1024;
+    const SAMPLES: u64 = 256;
+    let edges = [(0, EDGE), (len.saturating_sub(EDGE), EDGE)];
+    let samples = (1..SAMPLES).map(|i| (len / SAMPLES * i / SAMPLE * SAMPLE, SAMPLE));
+    let mut buf = vec![0u8; EDGE as usize];
+    for (start, size) in edges.into_iter().chain(samples) {
+        let n = (len - start).min(size) as usize;
+        dev.seek(SeekFrom::Start(start))?;
+        dev.read_exact(&mut buf[..n])
+            .context("read the target disk")?;
+        if buf[..n].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Decide how Burnstick can use a disk of `len` bytes that is not explicitly wiped.
+pub fn inspect_target<D: Read + Seek>(
+    dev: &mut D,
+    len: u64,
+    min_free_bytes: u64,
+) -> Result<TargetLayout> {
+    if is_blank(dev, len)? {
+        return Ok(TargetLayout::Blank);
+    }
+    let needs_wipe = |reason: String| Ok(TargetLayout::NeedsWipe(reason));
+    let gpt = match GptTable::read_from(dev) {
+        Ok(gpt) => gpt,
+        Err(err) => return needs_wipe(format!("it has no usable GPT partition table ({err})")),
+    };
     if !gpt.header_crc_valid || !gpt.entries_crc_valid {
-        return None;
+        return needs_wipe("its GPT checksums are invalid".into());
     }
 
     let preserved_partitions: Vec<GptPartition> = gpt
         .partitions
         .iter()
-        .filter(|p| {
-            !p.name.eq_ignore_ascii_case("BURNBOOT") && !p.name.eq_ignore_ascii_case("BURNLOG")
-        })
+        .filter(|p| !is_burnstick_partition(p))
         .cloned()
         .collect();
-
-    if preserved_partitions.is_empty() {
-        return None;
-    }
-
-    let has_boot = gpt.find_by_name("BURNBOOT").is_some();
-    let has_log = gpt.find_by_name("BURNLOG").is_some();
-    match (has_boot, has_log) {
+    match (
+        gpt.find_by_name("BURNBOOT").is_some(),
+        gpt.find_by_name("BURNLOG").is_some(),
+    ) {
         (true, true) => {
-            return Some(GptFreeSpaceInfo {
+            return Ok(TargetLayout::Usable(GptFreeSpaceInfo {
                 preserved_partitions,
                 trailing_free_bytes: 0,
                 has_existing_burnstick: true,
-            });
+            }));
         }
-        (true, false) | (false, true) => return None,
+        (true, false) | (false, true) => {
+            return needs_wipe("it holds only one of the BURNBOOT and BURNLOG partitions".into());
+        }
         (false, false) => {}
     }
-
-    let entry_size = gpt.part_entry_size;
-    let mut free_slots = 0usize;
-    for idx in 0..gpt.num_part_entries {
-        let e = &gpt.raw_entries[idx * entry_size..(idx + 1) * entry_size];
-        if e[0..16].iter().all(|&b| b == 0) {
-            free_slots += 1;
-            if free_slots >= 2 {
-                break;
-            }
-        }
+    if free_entry_slots(&gpt).len() < 2 {
+        return needs_wipe("its GPT has fewer than 2 free partition entries".into());
     }
-    if free_slots < 2 {
-        return None;
+    let trailing_free_bytes = first_free_lba(&gpt)
+        .filter(|start| *start <= gpt.last_usable_lba)
+        .map_or(0, |start| (gpt.last_usable_lba - start + 1) * SECTOR_SIZE);
+    if trailing_free_bytes < min_free_bytes {
+        let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        return needs_wipe(format!(
+            "it has {:.1} MiB of free space after the last partition, and Burnstick needs {:.1} MiB",
+            mib(trailing_free_bytes),
+            mib(min_free_bytes)
+        ));
     }
+    Ok(TargetLayout::Usable(GptFreeSpaceInfo {
+        preserved_partitions,
+        trailing_free_bytes,
+        has_existing_burnstick: false,
+    }))
+}
 
-    let highest_end = gpt
+/// First 1 MiB-aligned LBA after the last partition.
+fn first_free_lba(gpt: &GptTable) -> Option<u64> {
+    let after_last = gpt
         .partitions
         .iter()
         .map(|p| p.last_lba)
         .max()
-        .unwrap_or(gpt.first_usable_lba.saturating_sub(1));
-    let start_lba = align_up(highest_end + 1, 2048).max(gpt.first_usable_lba);
-    if start_lba > gpt.last_usable_lba {
-        return None;
-    }
-    let trailing_free_bytes = (gpt.last_usable_lba - start_lba + 1) * SECTOR_SIZE;
-    if trailing_free_bytes < min_free_bytes {
-        return None;
-    }
-
-    Some(GptFreeSpaceInfo {
-        preserved_partitions,
-        trailing_free_bytes,
-        has_existing_burnstick: false,
-    })
+        .map_or(Some(gpt.first_usable_lba), |last| last.checked_add(1))?;
+    after_last
+        .checked_next_multiple_of(2048)
+        .map(|lba| lba.max(gpt.first_usable_lba))
 }
 
-/// Summary returned after installing `BURNBOOT` and `BURNLOG` into trailing GPT free space.
+fn free_entry_slots(gpt: &GptTable) -> Vec<usize> {
+    gpt.raw_entries
+        .chunks_exact(gpt.part_entry_size)
+        .enumerate()
+        .filter(|(_, entry)| entry[0..16].iter().all(|&b| b == 0))
+        .map(|(slot, _)| slot)
+        .collect()
+}
+
+/// Summary returned after installing or updating `BURNBOOT` and `BURNLOG`.
 #[derive(Debug, Clone)]
 pub struct GptFreeSpaceInstallReport {
     pub preserved_partitions: Vec<GptPartition>,
     pub burnboot: GptPartition,
     pub burnlog: GptPartition,
-    pub updated_in_place: bool,
 }
 
-/// Install `BURNBOOT` and `BURNLOG` from a staged burnstick image into the trailing unallocated
-/// space of an existing GPT disk (for example a Ventoy or macOS-partitioned USB drive).
-/// Existing partitions are never modified.
-pub fn install_into_gpt_free_space(
-    source_img: &Path,
-    target_dev: &Path,
-) -> Result<GptFreeSpaceInstallReport> {
-    let mut src =
+/// `BURNBOOT` and `BURNLOG` of a staged burnstick image.
+pub(crate) struct SourceImage {
+    pub(crate) file: File,
+    pub(crate) burnboot: GptPartition,
+    pub(crate) burnlog: GptPartition,
+}
+
+pub(crate) fn open_source_image(source_img: &Path) -> Result<SourceImage> {
+    let mut file =
         File::open(source_img).with_context(|| format!("open source {}", source_img.display()))?;
-    let src_gpt = GptTable::read_from(&mut src).context("parse source burnstick GPT")?;
-    if !src_gpt.header_crc_valid || !src_gpt.entries_crc_valid {
+    let gpt = GptTable::read_from(&mut file).context("parse source burnstick GPT")?;
+    if !gpt.header_crc_valid || !gpt.entries_crc_valid {
         bail!("source burnstick image has invalid GPT CRCs");
     }
-    let src_burnboot = src_gpt
-        .find_by_name("BURNBOOT")
-        .ok_or_else(|| anyhow!("source image is missing BURNBOOT partition"))?
-        .clone();
-    let src_burnlog = src_gpt
-        .find_by_name("BURNLOG")
-        .ok_or_else(|| anyhow!("source image is missing BURNLOG partition"))?
-        .clone();
-
-    let mut dst = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(target_dev)
-        .with_context(|| format!("open target device {}", target_dev.display()))?;
-    let dst_gpt = GptTable::read_from(&mut dst)
-        .context("target device does not have a valid GPT partition table")?;
-    if !dst_gpt.header_crc_valid || !dst_gpt.entries_crc_valid {
-        bail!("target device GPT CRC validation failed; refusing to modify disk");
-    }
-
-    let preserved_partitions: Vec<GptPartition> = dst_gpt
-        .partitions
-        .iter()
-        .filter(|p| {
-            !p.name.eq_ignore_ascii_case("BURNBOOT") && !p.name.eq_ignore_ascii_case("BURNLOG")
-        })
-        .cloned()
-        .collect();
-
-    let existing_boot = dst_gpt.find_by_name("BURNBOOT").cloned();
-    let existing_log = dst_gpt.find_by_name("BURNLOG").cloned();
-
-    let mut new_entries = dst_gpt.raw_entries.clone();
-    let entry_size = dst_gpt.part_entry_size;
-    let updated_in_place;
-    let boot_first_lba;
-    let boot_last_lba;
-    let log_first_lba;
-    let log_last_lba;
-    let boot_slot;
-    let log_slot;
-
-    match (existing_boot, existing_log) {
-        (Some(eb), Some(el)) => {
-            if eb.sector_len() < src_burnboot.sector_len() {
-                bail!(
-                    "existing BURNBOOT partition ({} sectors) is smaller than source ({} sectors)",
-                    eb.sector_len(),
-                    src_burnboot.sector_len()
-                );
-            }
-            if el.sector_len() < src_burnlog.sector_len() {
-                bail!(
-                    "existing BURNLOG partition ({} sectors) is smaller than source ({} sectors)",
-                    el.sector_len(),
-                    src_burnlog.sector_len()
-                );
-            }
-            updated_in_place = true;
-            boot_first_lba = eb.first_lba;
-            boot_last_lba = eb.last_lba;
-            log_first_lba = el.first_lba;
-            log_last_lba = el.last_lba;
-            boot_slot = eb.index - 1;
-            log_slot = el.index - 1;
-        }
-        (Some(_), None) | (None, Some(_)) => {
-            bail!("target disk contains only one of BURNBOOT/BURNLOG; remove the partial partition before installing");
-        }
-        (None, None) => {
-            updated_in_place = false;
-            let highest_end = dst_gpt
-                .partitions
-                .iter()
-                .map(|p| p.last_lba)
-                .max()
-                .unwrap_or(dst_gpt.first_usable_lba.saturating_sub(1));
-
-            let align = 2048u64; // 1 MiB alignment
-            boot_first_lba = align_up(highest_end + 1, align).max(dst_gpt.first_usable_lba);
-            boot_last_lba = boot_first_lba + src_burnboot.sector_len() - 1;
-            log_first_lba = align_up(boot_last_lba + 1, align);
-            log_last_lba = log_first_lba + src_burnlog.sector_len() - 1;
-
-            if log_last_lba > dst_gpt.last_usable_lba {
-                let avail_sectors = dst_gpt
-                    .last_usable_lba
-                    .saturating_sub(boot_first_lba.saturating_sub(1));
-                let req_sectors = log_last_lba - boot_first_lba + 1;
-                bail!(
-                    "not enough trailing unallocated space on {}: available {:.1} MiB, required {:.1} MiB. Shrink an existing partition or pass --wipe to overwrite the entire disk.",
-                    target_dev.display(),
-                    (avail_sectors * SECTOR_SIZE) as f64 / (1024.0 * 1024.0),
-                    (req_sectors * SECTOR_SIZE) as f64 / (1024.0 * 1024.0),
-                );
-            }
-
-            let mut free_slots = Vec::new();
-            for idx in 0..dst_gpt.num_part_entries {
-                let e = &new_entries[idx * entry_size..(idx + 1) * entry_size];
-                if e[0..16].iter().all(|&b| b == 0) {
-                    free_slots.push(idx);
-                    if free_slots.len() == 2 {
-                        break;
-                    }
-                }
-            }
-            if free_slots.len() < 2 {
-                bail!("target GPT has fewer than 2 free partition slots");
-            }
-            boot_slot = free_slots[0];
-            log_slot = free_slots[1];
-        }
-    }
-
-    // Write BURNBOOT and BURNLOG partition payloads into the target disk.
-    copy_range(
-        &mut src,
-        src_burnboot.byte_offset(),
-        &mut dst,
-        boot_first_lba * SECTOR_SIZE,
-        src_burnboot.byte_len(),
-    )
-    .context("write BURNBOOT partition payload")?;
-    copy_range(
-        &mut src,
-        src_burnlog.byte_offset(),
-        &mut dst,
-        log_first_lba * SECTOR_SIZE,
-        src_burnlog.byte_len(),
-    )
-    .context("write BURNLOG partition payload")?;
-
-    // Populate GPT partition entries for BURNBOOT and BURNLOG.
-    {
-        let e = &mut new_entries[boot_slot * entry_size..(boot_slot + 1) * entry_size];
-        e.fill(0);
-        e[0..16].copy_from_slice(&EFI_SYSTEM_PART_GUID);
-        e[16..32].copy_from_slice(&derive_partition_guid(&dst_gpt.disk_guid, "BURNBOOT"));
-        e[32..40].copy_from_slice(&boot_first_lba.to_le_bytes());
-        e[40..48].copy_from_slice(&boot_last_lba.to_le_bytes());
-        e[56..128].copy_from_slice(&encode_utf16le_name("BURNBOOT"));
-    }
-    {
-        let e = &mut new_entries[log_slot * entry_size..(log_slot + 1) * entry_size];
-        e.fill(0);
-        e[0..16].copy_from_slice(&BASIC_DATA_PART_GUID);
-        e[16..32].copy_from_slice(&derive_partition_guid(&dst_gpt.disk_guid, "BURNLOG"));
-        e[32..40].copy_from_slice(&log_first_lba.to_le_bytes());
-        e[40..48].copy_from_slice(&log_last_lba.to_le_bytes());
-        e[56..128].copy_from_slice(&encode_utf16le_name("BURNLOG"));
-    }
-
-    let entries_crc = crc32fast::hash(&new_entries);
-    let entries_sectors = (new_entries.len() as u64).div_ceil(SECTOR_SIZE);
-
-    // Update primary GPT entries and primary GPT header.
-    let mut primary_hdr = dst_gpt.raw_header;
-    primary_hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes());
-    primary_hdr[16..20].fill(0);
-    let primary_crc = crc32fast::hash(&primary_hdr[..dst_gpt.header_size]);
-    primary_hdr[16..20].copy_from_slice(&primary_crc.to_le_bytes());
-
-    dst.seek(SeekFrom::Start(dst_gpt.part_entries_lba * SECTOR_SIZE))?;
-    dst.write_all(&new_entries)
-        .context("write primary GPT partition entries")?;
-    dst.seek(SeekFrom::Start(dst_gpt.current_lba * SECTOR_SIZE))?;
-    dst.write_all(&primary_hdr)
-        .context("write primary GPT header")?;
-
-    // Update backup GPT entries and backup GPT header.
-    if dst_gpt.backup_lba > entries_sectors {
-        let backup_entries_lba = dst_gpt.backup_lba - entries_sectors;
-        let mut backup_hdr = primary_hdr;
-        backup_hdr[24..32].copy_from_slice(&dst_gpt.backup_lba.to_le_bytes());
-        backup_hdr[32..40].copy_from_slice(&dst_gpt.current_lba.to_le_bytes());
-        backup_hdr[72..80].copy_from_slice(&backup_entries_lba.to_le_bytes());
-        backup_hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes());
-        backup_hdr[16..20].fill(0);
-        let backup_crc = crc32fast::hash(&backup_hdr[..dst_gpt.header_size]);
-        backup_hdr[16..20].copy_from_slice(&backup_crc.to_le_bytes());
-
-        dst.seek(SeekFrom::Start(backup_entries_lba * SECTOR_SIZE))?;
-        dst.write_all(&new_entries)
-            .context("write backup GPT partition entries")?;
-        dst.seek(SeekFrom::Start(dst_gpt.backup_lba * SECTOR_SIZE))?;
-        dst.write_all(&backup_hdr)
-            .context("write backup GPT header")?;
-    }
-
-    dst.flush()?;
-    sync_file_or_device(&dst).context("sync target device")?;
-
-    // Read back and validate both primary and backup GPT headers.
-    let verified = GptTable::read_from(&mut dst).context("verify primary GPT after install")?;
-    if !verified.header_crc_valid || !verified.entries_crc_valid {
-        bail!("primary GPT CRC verification failed after GPT free-space install");
-    }
-    if verified.backup_lba > entries_sectors {
-        let verified_backup = GptTable::read_at_lba(&mut dst, verified.backup_lba)
-            .context("verify backup GPT after install")?;
-        if !verified_backup.header_crc_valid || !verified_backup.entries_crc_valid {
-            bail!("backup GPT CRC verification failed after GPT free-space install");
-        }
-    }
-
-    let burnboot = verified
-        .find_by_name("BURNBOOT")
-        .ok_or_else(|| anyhow!("BURNBOOT missing after install"))?
-        .clone();
-    let burnlog = verified
-        .find_by_name("BURNLOG")
-        .ok_or_else(|| anyhow!("BURNLOG missing after install"))?
-        .clone();
-
-    Ok(GptFreeSpaceInstallReport {
-        preserved_partitions,
-        burnboot,
-        burnlog,
-        updated_in_place,
+    let find = |name: &str| {
+        gpt.find_by_name(name)
+            .cloned()
+            .ok_or_else(|| anyhow!("source image is missing the {name} partition"))
+    };
+    Ok(SourceImage {
+        burnboot: find("BURNBOOT")?,
+        burnlog: find("BURNLOG")?,
+        file,
     })
 }
 
-pub(crate) fn copy_range(
-    src: &mut File,
+/// Read the GPT of a disk that Burnstick is about to change.
+fn read_target_gpt<D: Read + Seek>(dev: &mut D) -> Result<GptTable> {
+    let gpt = GptTable::read_from(dev)
+        .context("target device does not have a valid GPT partition table")?;
+    if !gpt.header_crc_valid || !gpt.entries_crc_valid {
+        bail!("target device GPT CRC validation failed; refusing to modify disk");
+    }
+    Ok(gpt)
+}
+
+fn find_partition(gpt: &GptTable, name: &str) -> Result<GptPartition> {
+    gpt.find_by_name(name)
+        .cloned()
+        .ok_or_else(|| anyhow!("{name} partition not found in GPT"))
+}
+
+/// Append `BURNBOOT` and `BURNLOG` from a staged burnstick image to the free space at the end of a
+/// GPT disk. Existing partitions are never modified. The caller must call [`SectorIo::finish`].
+pub fn append_to_gpt<D: Read + Write + Seek>(
+    source_img: &Path,
+    dev: &mut D,
+) -> Result<GptFreeSpaceInstallReport> {
+    let mut src = open_source_image(source_img)?;
+    let gpt = read_target_gpt(dev)?;
+    if gpt.partitions.iter().any(is_burnstick_partition) {
+        bail!("target disk already holds a BURNBOOT or BURNLOG partition");
+    }
+
+    let slots = free_entry_slots(&gpt);
+    let [boot_slot, log_slot, ..] = slots[..] else {
+        bail!("target GPT has fewer than 2 free partition slots");
+    };
+    let boot_first = first_free_lba(&gpt)
+        .ok_or_else(|| anyhow!("target GPT ends beyond the addressable range"))?;
+    let boot_last = boot_first + src.burnboot.sector_len() - 1;
+    let log_first = align_up(boot_last + 1, 2048);
+    let log_last = log_first + src.burnlog.sector_len() - 1;
+    if log_last > gpt.last_usable_lba {
+        let available = (gpt.last_usable_lba + 1).saturating_sub(boot_first);
+        let required = log_last - boot_first + 1;
+        bail!(
+            "not enough trailing unallocated space: available {:.1} MiB, required {:.1} MiB. Shrink an existing partition or pass --wipe to overwrite the entire disk.",
+            (available * SECTOR_SIZE) as f64 / (1024.0 * 1024.0),
+            (required * SECTOR_SIZE) as f64 / (1024.0 * 1024.0),
+        );
+    }
+
+    copy_range(
+        &mut src.file,
+        src.burnboot.byte_offset(),
+        dev,
+        boot_first * SECTOR_SIZE,
+        src.burnboot.byte_len(),
+    )
+    .context("write BURNBOOT partition payload")?;
+    copy_range(
+        &mut src.file,
+        src.burnlog.byte_offset(),
+        dev,
+        log_first * SECTOR_SIZE,
+        src.burnlog.byte_len(),
+    )
+    .context("write BURNLOG partition payload")?;
+
+    let mut entries = gpt.raw_entries.clone();
+    for (slot, type_guid, first, last, name) in [
+        (
+            boot_slot,
+            EFI_SYSTEM_PART_GUID,
+            boot_first,
+            boot_last,
+            "BURNBOOT",
+        ),
+        (
+            log_slot,
+            BASIC_DATA_PART_GUID,
+            log_first,
+            log_last,
+            "BURNLOG",
+        ),
+    ] {
+        let start = slot * gpt.part_entry_size;
+        write_gpt_entry(
+            &mut entries[start..start + gpt.part_entry_size],
+            &type_guid,
+            &random_guid()?,
+            first,
+            last,
+            name,
+        );
+    }
+    write_updated_gpt(dev, &gpt, &entries)?;
+
+    let verified = read_target_gpt(dev).context("verify primary GPT after install")?;
+    Ok(GptFreeSpaceInstallReport {
+        preserved_partitions: gpt.partitions,
+        burnboot: find_partition(&verified, "BURNBOOT")?,
+        burnlog: find_partition(&verified, "BURNLOG")?,
+    })
+}
+
+/// Store new partition entries in the backup GPT and then in the primary GPT.
+fn write_updated_gpt<D: Read + Write + Seek>(
+    dev: &mut D,
+    gpt: &GptTable,
+    entries: &[u8],
+) -> Result<()> {
+    let entries_crc = crc32fast::hash(entries);
+    let entries_sectors = (entries.len() as u64).div_ceil(SECTOR_SIZE);
+    let header = |current: u64, other: u64, entries_lba: u64| {
+        let mut hdr = gpt.raw_header;
+        hdr[24..32].copy_from_slice(&current.to_le_bytes());
+        hdr[32..40].copy_from_slice(&other.to_le_bytes());
+        hdr[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+        hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        hdr[16..20].fill(0);
+        let crc = crc32fast::hash(&hdr[..gpt.header_size]);
+        hdr[16..20].copy_from_slice(&crc.to_le_bytes());
+        hdr
+    };
+
+    let backup_entries_lba = gpt
+        .backup_lba
+        .checked_sub(entries_sectors)
+        .filter(|lba| *lba > gpt.last_usable_lba)
+        .ok_or_else(|| anyhow!("the backup GPT overlaps the usable disk area"))?;
+    for (offset_lba, bytes, what) in [
+        (backup_entries_lba, entries, "backup GPT partition entries"),
+        (
+            gpt.backup_lba,
+            &header(gpt.backup_lba, 1, backup_entries_lba)[..],
+            "backup GPT header",
+        ),
+        (
+            gpt.part_entries_lba,
+            entries,
+            "primary GPT partition entries",
+        ),
+        (
+            1,
+            &header(1, gpt.backup_lba, gpt.part_entries_lba)[..],
+            "primary GPT header",
+        ),
+    ] {
+        dev.seek(SeekFrom::Start(lba_offset(offset_lba)?))?;
+        dev.write_all(bytes)
+            .with_context(|| format!("write {what}"))?;
+    }
+    dev.flush()?;
+    Ok(())
+}
+
+pub(crate) fn write_gpt_entry(
+    slot: &mut [u8],
+    type_guid: &[u8; 16],
+    part_guid: &[u8; 16],
+    first_lba: u64,
+    last_lba: u64,
+    name: &str,
+) {
+    slot.fill(0);
+    slot[0..16].copy_from_slice(type_guid);
+    slot[16..32].copy_from_slice(part_guid);
+    slot[32..40].copy_from_slice(&first_lba.to_le_bytes());
+    slot[40..48].copy_from_slice(&last_lba.to_le_bytes());
+    slot[56..128].copy_from_slice(&encode_utf16le_name(name));
+}
+
+/// Replace the contents of `BURNBOOT` on an existing burnstick disk. No other partition and no
+/// partition table changes. The caller must call [`SectorIo::finish`].
+pub fn replace_burnboot<D: Read + Write + Seek>(
+    source_img: &Path,
+    dev: &mut D,
+) -> Result<GptFreeSpaceInstallReport> {
+    let mut src = open_source_image(source_img)?;
+    let gpt = read_target_gpt(dev)?;
+    let burnboot = find_partition(&gpt, "BURNBOOT")?;
+    let burnlog = find_partition(&gpt, "BURNLOG")?;
+    if burnboot.sector_len() < src.burnboot.sector_len() {
+        bail!(
+            "existing BURNBOOT partition ({} sectors) is smaller than source ({} sectors)",
+            burnboot.sector_len(),
+            src.burnboot.sector_len()
+        );
+    }
+    copy_range(
+        &mut src.file,
+        src.burnboot.byte_offset(),
+        dev,
+        burnboot.byte_offset(),
+        src.burnboot.byte_len(),
+    )
+    .context("write updated BURNBOOT partition payload")?;
+    dev.flush()?;
+    Ok(GptFreeSpaceInstallReport {
+        preserved_partitions: gpt
+            .partitions
+            .into_iter()
+            .filter(|p| !is_burnstick_partition(p))
+            .collect(),
+        burnboot,
+        burnlog,
+    })
+}
+
+pub(crate) fn copy_range<S: Read + Seek, D: Write + Seek>(
+    src: &mut S,
     src_offset: u64,
-    dst: &mut File,
+    dst: &mut D,
     dst_offset: u64,
     mut remaining: u64,
 ) -> Result<()> {
@@ -586,7 +716,7 @@ fn decode_utf16le_name(bytes: &[u8]) -> String {
         .map(|&c| u16::from_le_bytes(c))
         .take_while(|&u| u != 0)
         .collect();
-    String::from_utf16_lossy(&units)
+    crate::logs::sanitize_terminal(&String::from_utf16_lossy(&units))
 }
 
 /// Bounded read/write/seek window over a partition inside an image file.
@@ -599,6 +729,12 @@ pub struct SliceIo<T> {
 
 impl<T: Seek> SliceIo<T> {
     pub fn new(mut inner: T, start: u64, len: u64) -> Result<Self> {
+        ensure!(
+            start
+                .checked_add(len)
+                .is_some_and(|end| end <= i64::MAX as u64),
+            "partition range is out of bounds"
+        );
         inner.seek(SeekFrom::Start(start))?;
         Ok(Self {
             inner,
@@ -610,7 +746,7 @@ impl<T: Seek> SliceIo<T> {
 }
 
 impl<T: Read + Seek> Read for SliceIo<T> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.pos >= self.len {
             return Ok(0);
         }
@@ -622,7 +758,7 @@ impl<T: Read + Seek> Read for SliceIo<T> {
 }
 
 impl<T: Write + Seek> Write for SliceIo<T> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.pos >= self.len {
             return Ok(0);
         }
@@ -632,239 +768,244 @@ impl<T: Write + Seek> Write for SliceIo<T> {
         Ok(n)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
 }
 
 impl<T: Seek> Seek for SliceIo<T> {
-    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        let new_pos: i64 = match pos {
-            SeekFrom::Start(n) => n as i64,
-            SeekFrom::End(off) => self.len as i64 + off,
-            SeekFrom::Current(off) => self.pos as i64 + off,
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let new_pos = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(off) => self.len.checked_add_signed(off),
+            SeekFrom::Current(off) => self.pos.checked_add_signed(off),
         };
-        if new_pos < 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "seek before start of partition",
-            ));
-        }
-        let clamped = (new_pos as u64).min(self.len);
+        let clamped = new_pos
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "seek outside the partition"))?
+            .min(self.len);
         self.inner.seek(SeekFrom::Start(self.start + clamped))?;
         self.pos = clamped;
         Ok(self.pos)
     }
 }
 
-/// Write `burnstick.conf`, `grub-override.cfg`, and optional `/extras/y-cruncher` into `BURNLOG`.
-pub fn patch_burnlog(
-    image_path: &Path,
-    burnstick_conf: &str,
-    grub_override: Option<&str>,
-    ycruncher_binary: Option<&[u8]>,
-) -> Result<()> {
-    update_burnlog_in_place(
-        image_path,
-        Some(burnstick_conf),
-        grub_override,
-        ycruncher_binary,
-        false,
-    )?;
-    Ok(())
+/// How to combine a new configuration with the one already on `BURNLOG`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigMerge {
+    /// The user chose these values, so they replace the stored ones.
+    Replace,
+    /// These are defaults, so they only fill in missing keys.
+    KeepExisting,
 }
 
-/// Update `BURNLOG` in place without touching existing machine or run history.
-/// Returns `true` if `/extras/y-cruncher` was removed.
-pub fn update_burnlog_in_place(
-    image_path: &Path,
-    burnstick_conf: Option<&str>,
-    grub_override: Option<&str>,
-    ycruncher_binary: Option<&[u8]>,
-    remove_ycruncher: bool,
+/// Changes to apply to `BURNLOG`. Machine and run history is never touched.
+#[derive(Default)]
+pub struct BurnlogUpdate<'a> {
+    pub config: Option<(&'a BurnstickConfig, ConfigMerge)>,
+    pub ycruncher: Option<&'a YCruncherBundle>,
+    pub remove_ycruncher: bool,
+}
+
+/// Apply `update` to `BURNLOG` in place. Returns `true` if y-cruncher was removed.
+/// The caller must call [`SectorIo::finish`].
+pub fn update_burnlog<D: Read + Write + Seek>(
+    dev: &mut D,
+    update: &BurnlogUpdate<'_>,
 ) -> Result<bool> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(image_path)
-        .with_context(|| format!("open image {}", image_path.display()))?;
-
-    let gpt = GptTable::read_from(&mut file)?;
-    let burnlog = gpt
-        .find_by_name("BURNLOG")
-        .ok_or_else(|| anyhow!("BURNLOG partition not found in GPT"))?
-        .clone();
-
+    let burnlog = find_partition(&GptTable::read_from(dev)?, "BURNLOG")?;
+    let slice = SliceIo::new(&mut *dev, burnlog.byte_offset(), burnlog.byte_len())?;
+    let fs = FileSystem::new(slice, fat_options()).context("open BURNLOG FAT filesystem")?;
     let mut removed = false;
-    let slice = SliceIo::new(&mut file, burnlog.byte_offset(), burnlog.byte_len())?;
-    let fs = FileSystem::new(slice, FsOptions::new()).context("open BURNLOG FAT filesystem")?;
     {
         let root = fs.root_dir();
+        if let Some((config, merge)) = update.config {
+            let existing = read_text(&root, "burnstick.conf")?.unwrap_or_default();
+            let wanted = config.to_conf_string();
+            let merged = match merge {
+                ConfigMerge::Replace => merge_keys(&existing, &wanted),
+                ConfigMerge::KeepExisting => fill_missing_keys(&existing, &wanted),
+            };
+            write_fat_file(&root, "burnstick.conf", merged.as_bytes())?;
 
-        if let Some(conf_text) = burnstick_conf {
-            let mut conf_file = root
-                .create_file("burnstick.conf")
-                .context("create /burnstick.conf in BURNLOG")?;
-            conf_file.truncate()?;
-            conf_file.write_all(conf_text.as_bytes())?;
-            conf_file.flush()?;
+            // GRUB must use the values that are really stored.
+            let effective =
+                BurnstickConfig::from_conf_str(&merged).unwrap_or_else(|_| config.clone());
+            let existing = read_text(&root, "grub-override.cfg")?.unwrap_or_default();
+            let merged = merge_keys(&existing, &effective.to_grub_override());
+            write_fat_file(&root, "grub-override.cfg", merged.as_bytes())?;
         }
-
-        if let Some(override_cfg) = grub_override {
-            let mut grub_file = root
-                .create_file("grub-override.cfg")
-                .context("create /grub-override.cfg in BURNLOG")?;
-            grub_file.truncate()?;
-            grub_file.write_all(override_cfg.as_bytes())?;
-            grub_file.flush()?;
-        }
-
-        if remove_ycruncher {
-            if let Ok(extras) = root.open_dir("extras") {
-                if extras.remove("y-cruncher").is_ok() {
-                    removed = true;
-                }
-            }
-        } else if let Some(binary_bytes) = ycruncher_binary {
-            let extras = root
-                .create_dir("extras")
-                .context("ensure /extras directory in BURNLOG")?;
-            let mut bin_file = extras
-                .create_file("y-cruncher")
-                .context("create /extras/y-cruncher in BURNLOG")?;
-            bin_file.truncate()?;
-            bin_file.write_all(binary_bytes)?;
-            bin_file.flush()?;
+        if update.remove_ycruncher {
+            removed = ycruncher::remove(&root)?;
+        } else if let Some(bundle) = update.ycruncher {
+            let needed = bundle.space_needed(u64::from(fs.cluster_size()));
+            ycruncher::remove(&root)?;
+            let stats = fs.stats().context("read free space on BURNLOG")?;
+            let free = u64::from(stats.free_clusters()) * u64::from(stats.cluster_size());
+            ensure!(
+                free >= needed,
+                "BURNLOG has {:.1} MiB free, but y-cruncher needs {:.1} MiB. Delete old runs and try again.",
+                free as f64 / (1024.0 * 1024.0),
+                needed as f64 / (1024.0 * 1024.0)
+            );
+            ycruncher::install(&root, bundle)?;
         }
     }
-
     fs.unmount().context("flush BURNLOG filesystem")?;
-    sync_file_or_device(&file)?;
+    if update.ycruncher.is_some() {
+        let mut slice = SliceIo::new(&mut *dev, burnlog.byte_offset(), burnlog.byte_len())?;
+        repair_dot_entries(&mut slice, b"EXTRAS     ").context("finish /extras on BURNLOG")?;
+    }
+    dev.flush()?;
     Ok(removed)
 }
 
-/// Replace the `BURNBOOT` partition payload in place on an existing burnstick device
-/// without modifying `Ventoy`, `VTOYEFI`, or `BURNLOG`.
-pub fn replace_burnboot_in_place(source_img: &Path, target_dev: &Path) -> Result<()> {
-    let mut src =
-        File::open(source_img).with_context(|| format!("open source {}", source_img.display()))?;
-    let src_gpt = GptTable::read_from(&mut src).context("parse source burnstick GPT")?;
-    if !src_gpt.header_crc_valid || !src_gpt.entries_crc_valid {
-        bail!("source burnstick image has invalid GPT CRCs");
+/// Correct the `.` and `..` entries below one root directory of a FAT32 volume.
+///
+/// `fatfs` 0.3 gives these entries long names, which `fsck.fat` and Windows report as damage.
+/// `short_name` is the 11-byte name of the directory.
+fn repair_dot_entries<T: Read + Write + Seek>(vol: &mut T, short_name: &[u8; 11]) -> Result<()> {
+    const DIR_ENTRY: usize = 32;
+    const LFN_ATTR: u8 = 0x0F;
+    let mut bpb = [0u8; 512];
+    vol.seek(SeekFrom::Start(0))?;
+    vol.read_exact(&mut bpb)?;
+    let u16_at = |b: &[u8], at: usize| u64::from(u16::from_le_bytes([b[at], b[at + 1]]));
+    let u32_at = |b: &[u8], at: usize| u16_at(b, at) | u16_at(b, at + 2) << 16;
+    if u16_at(&bpb, 22) != 0 {
+        return Ok(()); // FAT12 or FAT16
     }
-    let src_burnboot = src_gpt
-        .find_by_name("BURNBOOT")
-        .ok_or_else(|| anyhow!("source image is missing BURNBOOT partition"))?
-        .clone();
+    let sector = u16_at(&bpb, 11);
+    let cluster_len = sector * u64::from(bpb[13]);
+    let fat_offset = u16_at(&bpb, 14) * sector;
+    let data_offset = fat_offset + u64::from(bpb[16]) * u32_at(&bpb, 36) * sector;
+    let root = u32_at(&bpb, 44);
+    ensure!(cluster_len >= 512, "invalid FAT32 cluster size");
+    let entry_cluster = |e: &[u8]| u16_at(e, 20) << 16 | u16_at(e, 26);
 
-    let mut dst = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(target_dev)
-        .with_context(|| format!("open target device {}", target_dev.display()))?;
-    let dst_gpt = GptTable::read_from(&mut dst)
-        .context("target device does not have a valid GPT partition table")?;
-    if !dst_gpt.header_crc_valid || !dst_gpt.entries_crc_valid {
-        bail!("target device GPT CRC validation failed; refusing to modify disk");
+    // Directory clusters still to visit, with the parent of each directory.
+    let mut pending = vec![(root, None)];
+    let mut visited = 0;
+    while let Some((first, parent)) = pending.pop() {
+        let mut cluster = first;
+        let mut at_end = false;
+        while (2..0x0FFF_FFF7).contains(&cluster) && !at_end {
+            visited += 1;
+            ensure!(visited <= 65_536, "the FAT directory tree is damaged");
+            let offset = data_offset + (cluster - 2) * cluster_len;
+            let mut data = vec![0u8; cluster_len as usize];
+            vol.seek(SeekFrom::Start(offset))?;
+            vol.read_exact(&mut data)?;
+
+            // fatfs writes: long ".", short ".", long "..", short "..".
+            let dots = cluster == first && data[11] == LFN_ATTR && data[32..43] == *b".          ";
+            if let (true, Some(parent)) = (dots && data[96..107] == *b"..         ", parent) {
+                data.copy_within(32..64, 0);
+                data.copy_within(96..128, 32);
+                // The root directory is always cluster 0 in a ".." entry.
+                let up: u64 = if parent == root { 0 } else { parent };
+                data[52..54].copy_from_slice(&((up >> 16) as u16).to_le_bytes());
+                data[58..60].copy_from_slice(&(up as u16).to_le_bytes());
+                data[64] = 0xE5;
+                data[96] = 0xE5;
+                vol.seek(SeekFrom::Start(offset))?;
+                vol.write_all(&data[..128])?;
+            }
+
+            for entry in data.as_chunks::<DIR_ENTRY>().0 {
+                if entry[0] == 0 {
+                    at_end = true;
+                    break;
+                }
+                let is_dir = entry[11] & 0x18 == 0x10;
+                let wanted = parent.is_some() || entry[..11] == *short_name;
+                if is_dir && wanted && entry[0] != 0xE5 && entry[0] != b'.' {
+                    pending.push((entry_cluster(entry), Some(first)));
+                }
+            }
+            let mut next = [0u8; 4];
+            vol.seek(SeekFrom::Start(fat_offset + cluster * 4))?;
+            vol.read_exact(&mut next)?;
+            cluster = u64::from(u32::from_le_bytes(next) & 0x0FFF_FFFF);
+        }
     }
-    let dst_burnboot = dst_gpt
-        .find_by_name("BURNBOOT")
-        .ok_or_else(|| anyhow!("target device is missing BURNBOOT partition"))?
-        .clone();
-
-    if dst_burnboot.sector_len() < src_burnboot.sector_len() {
-        bail!(
-            "existing BURNBOOT partition ({} sectors) is smaller than source ({} sectors)",
-            dst_burnboot.sector_len(),
-            src_burnboot.sector_len()
-        );
-    }
-
-    copy_range(
-        &mut src,
-        src_burnboot.byte_offset(),
-        &mut dst,
-        dst_burnboot.byte_offset(),
-        src_burnboot.byte_len(),
-    )
-    .context("write updated BURNBOOT partition payload")?;
-    dst.flush()?;
-    sync_file_or_device(&dst).context("sync target device")?;
+    vol.flush()?;
     Ok(())
+}
+
+pub(crate) fn write_fat_file<T: ReadWriteSeek>(
+    dir: &Dir<'_, T>,
+    name: &str,
+    data: &[u8],
+) -> Result<()> {
+    let write = || -> io::Result<()> {
+        let mut file = dir.create_file(name)?;
+        file.truncate()?;
+        file.write_all(data)?;
+        file.flush()
+    };
+    write().with_context(|| format!("write {name}"))
+}
+
+/// Read a file of at most `max_len` bytes. Returns `None` when it does not exist.
+pub(crate) fn read_fat_file<T: ReadWriteSeek>(
+    dir: &Dir<'_, T>,
+    name: &str,
+    max_len: u64,
+) -> Result<Option<Vec<u8>>> {
+    let file = match dir.open_file(name) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("open {name}")),
+    };
+    let mut bytes = Vec::new();
+    file.take(max_len + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read {name}"))?;
+    ensure!(
+        bytes.len() as u64 <= max_len,
+        "{name} is larger than {max_len} bytes"
+    );
+    Ok(Some(bytes))
+}
+
+fn read_text<T: ReadWriteSeek>(dir: &Dir<'_, T>, name: &str) -> Result<Option<String>> {
+    let bytes = read_fat_file(dir, name, MAX_TEXT_BYTES)?;
+    Ok(bytes.map(|b| String::from_utf8_lossy(&b).into_owned()))
 }
 
 /// Extract the UEFI bootloader binary (`/EFI/burnstick/grubx64.efi`, falling back to
 /// `/EFI/BOOT/BOOTX64.EFI`) from the `BURNBOOT` partition of a burnstick image.
 pub fn extract_burnboot_efi(source_img: &Path) -> Result<Option<Vec<u8>>> {
-    let mut file =
+    let file =
         File::open(source_img).with_context(|| format!("open image {}", source_img.display()))?;
-    let gpt = GptTable::read_from(&mut file)?;
-    let burnboot = gpt
-        .find_by_name("BURNBOOT")
-        .ok_or_else(|| anyhow!("BURNBOOT partition not found in GPT"))?
-        .clone();
-
-    let slice = SliceIo::new(&mut file, burnboot.byte_offset(), burnboot.byte_len())?;
+    let mut dev = SectorIo::from_file(file)?;
+    let burnboot = find_partition(&GptTable::read_from(&mut dev)?, "BURNBOOT")?;
+    let slice = SliceIo::new(&mut dev, burnboot.byte_offset(), burnboot.byte_len())?;
     let fs = FileSystem::new(slice, FsOptions::new()).context("open BURNBOOT FAT filesystem")?;
     let root = fs.root_dir();
-
-    let Ok(efi_dir) = root.open_dir("EFI") else {
-        return Ok(None);
-    };
-
-    if let Ok(bs_dir) = efi_dir.open_dir("burnstick") {
-        if let Ok(mut f) = bs_dir.open_file("grubx64.efi") {
-            let mut bytes = Vec::new();
-            f.read_to_end(&mut bytes)?;
+    for path in ["EFI/burnstick/grubx64.efi", "EFI/BOOT/BOOTX64.EFI"] {
+        if let Some(bytes) = read_fat_file(&root, path, MAX_EFI_BYTES)? {
             return Ok(Some(bytes));
         }
     }
-
-    if let Ok(boot_dir) = efi_dir.open_dir("BOOT") {
-        if let Ok(mut f) = boot_dir.open_file("BOOTX64.EFI") {
-            let mut bytes = Vec::new();
-            f.read_to_end(&mut bytes)?;
-            return Ok(Some(bytes));
-        }
-    }
-
     Ok(None)
 }
 
-/// Inspect the `BURNLOG` partition in an image: return `burnstick.conf` and whether `/extras/y-cruncher` exists.
+/// Inspect the `BURNLOG` partition in an image: return `burnstick.conf` and the size of
+/// `/extras/y-cruncher`.
 pub fn inspect_burnlog(image_path: &Path) -> Result<(Option<String>, Option<u64>)> {
-    let mut file =
+    let file =
         File::open(image_path).with_context(|| format!("open image {}", image_path.display()))?;
-    let gpt = GptTable::read_from(&mut file)?;
-    let burnlog = gpt
-        .find_by_name("BURNLOG")
-        .ok_or_else(|| anyhow!("BURNLOG partition not found in GPT"))?
-        .clone();
-
-    let slice = SliceIo::new(&mut file, burnlog.byte_offset(), burnlog.byte_len())?;
+    let mut dev = SectorIo::from_file(file)?;
+    let burnlog = find_partition(&GptTable::read_from(&mut dev)?, "BURNLOG")?;
+    let slice = SliceIo::new(&mut dev, burnlog.byte_offset(), burnlog.byte_len())?;
     let fs = FileSystem::new(slice, FsOptions::new()).context("open BURNLOG FAT filesystem")?;
     let root = fs.root_dir();
-
-    let conf = match root.open_file("burnstick.conf") {
-        Ok(mut f) => {
-            let mut s = String::new();
-            f.read_to_string(&mut s)?;
-            Some(s)
-        }
+    let conf = read_text(&root, "burnstick.conf")?;
+    let ycruncher_size = match root.open_file("extras/y-cruncher") {
+        Ok(mut f) => Some(f.seek(SeekFrom::End(0))?),
         Err(_) => None,
     };
-
-    let ycruncher_size = match root.open_dir("extras") {
-        Ok(extras) => match extras.open_file("y-cruncher") {
-            Ok(mut f) => {
-                let len = f.seek(SeekFrom::End(0))?;
-                Some(len)
-            }
-            Err(_) => None,
-        },
-        Err(_) => None,
-    };
-
     Ok((conf, ycruncher_size))
 }
 
@@ -872,7 +1013,38 @@ pub fn inspect_burnlog(image_path: &Path) -> Result<(Option<String>, Option<u64>
 pub mod test_helpers {
     use super::*;
     use fatfs::{format_volume, FatType, FormatVolumeOptions};
-    use std::io::Cursor;
+    use std::fs::OpenOptions;
+
+    /// Create files, and their parent directories, in a FAT partition of an image.
+    pub(crate) fn write_partition_files(img: &Path, partition: &str, files: &[(&str, &[u8])]) {
+        let file = OpenOptions::new().read(true).write(true).open(img).unwrap();
+        let mut dev = SectorIo::from_file(file).unwrap();
+        let part = find_partition(&GptTable::read_from(&mut dev).unwrap(), partition).unwrap();
+        let slice = SliceIo::new(&mut dev, part.byte_offset(), part.byte_len()).unwrap();
+        let fs = FileSystem::new(slice, FsOptions::new()).unwrap();
+        for (path, bytes) in files {
+            let mut dir = fs.root_dir();
+            let (parents, name) = path.rsplit_once('/').unwrap_or(("", path));
+            for parent in parents.split('/').filter(|p| !p.is_empty()) {
+                dir = dir.create_dir(parent).unwrap();
+            }
+            write_fat_file(&dir, name, bytes).unwrap();
+        }
+        fs.unmount().unwrap();
+    }
+
+    /// Read one file from a FAT partition.
+    pub(crate) fn read_partition_file<D: Read + Write + Seek>(
+        dev: &mut D,
+        partition: &str,
+        path: &str,
+    ) -> Option<Vec<u8>> {
+        let part = find_partition(&GptTable::read_from(dev).unwrap(), partition).unwrap();
+        let slice = SliceIo::new(dev, part.byte_offset(), part.byte_len()).unwrap();
+        let fs = FileSystem::new(slice, FsOptions::new()).unwrap();
+        let bytes = read_fat_file(&fs.root_dir(), path, u64::MAX - 1).unwrap();
+        bytes
+    }
 
     /// Create a minimal synthetic GPT image with FAT16/32 `BURNBOOT` and `BURNLOG` partitions.
     pub fn create_synthetic_image(path: &Path) -> Result<()> {
@@ -972,9 +1144,6 @@ pub mod test_helpers {
             )?;
         }
 
-        // Verify Cursor unused warning is avoided
-        let _ = Cursor::new([0u8; 0]);
-
         sync_file_or_device(&file)?;
         Ok(())
     }
@@ -982,42 +1151,88 @@ pub mod test_helpers {
 
 #[cfg(test)]
 mod tests {
+    use super::test_helpers::{read_partition_file, write_partition_files};
     use super::*;
-    use crate::config::{BurnstickConfig, Profile};
+    use crate::config::Profile;
+    use crate::sector_io::test_device::StrictDevice;
+    use std::fs::OpenOptions;
     use tempfile::tempdir;
 
+    const MIB: u64 = 1024 * 1024;
+
+    /// Load an image into a device that rejects unaligned I/O, like a Windows `PhysicalDrive`.
+    fn strict(img: &Path) -> SectorIo<StrictDevice> {
+        let data = std::fs::read(img).unwrap();
+        let len = data.len() as u64;
+        let mut device = StrictDevice::new(0);
+        device.data = data;
+        SectorIo::new(device, len)
+    }
+
+    fn partition_bytes(dev: &SectorIo<StrictDevice>, part: &GptPartition) -> Vec<u8> {
+        let start = part.byte_offset() as usize;
+        dev.inner().data[start..start + part.byte_len() as usize].to_vec()
+    }
+
     #[test]
-    fn gpt_parse_and_burnlog_patch_round_trip() {
+    fn burnlog_update_round_trip() {
         let dir = tempdir().unwrap();
         let img = dir.path().join("test.img");
         test_helpers::create_synthetic_image(&img).unwrap();
-
-        let mut f = File::open(&img).unwrap();
-        let gpt = GptTable::read_from(&mut f).unwrap();
-        assert!(gpt.header_crc_valid);
-        assert!(gpt.entries_crc_valid);
-        assert_eq!(gpt.partitions.len(), 2);
-
-        let boot = gpt.find_by_name("BURNBOOT").unwrap();
-        assert!(boot.is_efi_system());
-        let log = gpt.find_by_name("BURNLOG").unwrap();
-        assert!(!log.is_efi_system());
-
+        let bundle = crate::ycruncher::tests::fake_bundle();
         let cfg = BurnstickConfig::for_profile(Profile::Quick);
-        let conf_text = cfg.to_conf_string();
-        let fake_ycruncher = b"\x7fELFfake-ycruncher-binary-payload";
 
-        patch_burnlog(
-            &img,
-            &conf_text,
-            Some("set MEMTEST_PASSES=1\n"),
-            Some(fake_ycruncher),
+        let mut dev = strict(&img);
+        update_burnlog(
+            &mut dev,
+            &BurnlogUpdate {
+                config: Some((&cfg, ConfigMerge::Replace)),
+                ycruncher: Some(&bundle),
+                ..Default::default()
+            },
         )
         .unwrap();
+        dev.finish().unwrap();
+        let mut read = |path: &str| read_partition_file(&mut dev, "BURNLOG", path);
+        assert_eq!(
+            read("burnstick.conf").unwrap(),
+            cfg.to_conf_string().as_bytes()
+        );
+        assert_eq!(read("extras/y-cruncher").unwrap(), b"\x7fELF launcher");
+        assert_eq!(
+            read("extras/Binaries/05-A64 ~ Kasumi").unwrap(),
+            b"\x7fELF kasumi"
+        );
+        assert_eq!(
+            read("extras/Binaries/Digits/Gamma(\u{2153}).txt").unwrap(),
+            b"digits"
+        );
+        // No directory may hold a long name for "." or "..".
+        let long_dot = |unit: u8| [0x41, b'.', 0, unit, 0];
+        for pattern in [long_dot(0), long_dot(b'.')] {
+            let found = dev
+                .inner()
+                .data
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .any(|e| e.starts_with(&pattern) && e[11] == 0x0F);
+            assert!(!found, "a directory has a long name for a dot entry");
+        }
 
-        let (read_conf, yc_size) = inspect_burnlog(&img).unwrap();
-        assert_eq!(read_conf.as_deref(), Some(conf_text.as_str()));
-        assert_eq!(yc_size, Some(fake_ycruncher.len() as u64));
+        let removed = update_burnlog(
+            &mut dev,
+            &BurnlogUpdate {
+                remove_ycruncher: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(removed);
+        assert!(read_partition_file(&mut dev, "BURNLOG", "extras/y-cruncher").is_none());
+        assert!(
+            read_partition_file(&mut dev, "BURNLOG", "extras/Binaries/05-A64 ~ Kasumi").is_none()
+        );
     }
 
     /// Create a synthetic GPT disk mimicking a Ventoy USB with `Ventoy` + `VTOYEFI` partitions
@@ -1105,83 +1320,226 @@ mod tests {
     }
 
     #[test]
-    fn gpt_free_space_install_preserves_existing_partitions_and_updates_in_place() {
+    fn append_preserves_existing_partitions() {
         let dir = tempdir().unwrap();
         let src_img = dir.path().join("burnstick.img");
         let gpt_img = dir.path().join("gpt-existing.img");
-
         test_helpers::create_synthetic_image(&src_img).unwrap();
-        let cfg = BurnstickConfig::for_profile(Profile::Quick);
-        patch_burnlog(&src_img, &cfg.to_conf_string(), None, None).unwrap();
-
         let (ventoy_sentinel, vtoyefi_sentinel) =
             create_synthetic_ventoy_disk(&gpt_img, 48).unwrap();
 
-        // Detection works with a matching threshold and rejects a threshold larger than free space.
-        let detected = detect_gpt_free_space(&gpt_img, 40 * 1024 * 1024).unwrap();
-        assert_eq!(detected.preserved_partitions.len(), 2);
-        assert!(!detected.has_existing_burnstick);
-        assert!(detect_gpt_free_space(&gpt_img, MIN_GPT_FREE_SPACE_BYTES).is_none());
+        let mut dev = strict(&gpt_img);
+        let len = dev.len();
+        let TargetLayout::Usable(info) = inspect_target(&mut dev, len, 40 * MIB).unwrap() else {
+            panic!("free space was not found");
+        };
+        assert_eq!(info.preserved_partitions.len(), 2);
+        assert!(!info.has_existing_burnstick);
 
-        // Dedicated burnstick-only image has no other partitions to preserve.
-        assert!(detect_gpt_free_space(&src_img, 1024).is_none());
-
-        let report = install_into_gpt_free_space(&src_img, &gpt_img).unwrap();
-        assert!(!report.updated_in_place);
-        assert_eq!(report.preserved_partitions.len(), 2);
+        let report = append_to_gpt(&src_img, &mut dev).unwrap();
+        dev.finish().unwrap();
         assert!(report.burnboot.is_efi_system());
         assert!(!report.burnlog.is_efi_system());
 
-        // Verify Ventoy and VTOYEFI data remain byte-for-byte intact.
-        let mut vf = File::open(&gpt_img).unwrap();
-        let gpt = GptTable::read_from(&mut vf).unwrap();
-        assert!(gpt.header_crc_valid);
-        assert!(gpt.entries_crc_valid);
+        let gpt = GptTable::read_from(&mut dev).unwrap();
+        assert!(gpt.header_crc_valid && gpt.entries_crc_valid);
         assert_eq!(gpt.partitions.len(), 4);
+        let backup = GptTable::read_at_lba(&mut dev, gpt.backup_lba).unwrap();
+        assert!(backup.header_crc_valid && backup.entries_crc_valid);
+        assert_eq!(backup.raw_entries, gpt.raw_entries);
 
-        let ventoy_part = gpt.find_by_name("Ventoy").unwrap();
-        let mut buf = vec![0u8; 4096];
-        vf.seek(SeekFrom::Start(ventoy_part.byte_offset())).unwrap();
-        vf.read_exact(&mut buf).unwrap();
-        assert_eq!(buf, ventoy_sentinel);
+        let ventoy = partition_bytes(&dev, gpt.find_by_name("Ventoy").unwrap());
+        assert!(ventoy.starts_with(&ventoy_sentinel));
+        let vtoyefi = partition_bytes(&dev, gpt.find_by_name("VTOYEFI").unwrap());
+        assert!(vtoyefi.starts_with(&vtoyefi_sentinel));
 
-        let vtoyefi_part = gpt.find_by_name("VTOYEFI").unwrap();
-        vf.seek(SeekFrom::Start(vtoyefi_part.byte_offset()))
-            .unwrap();
-        vf.read_exact(&mut buf).unwrap();
-        assert_eq!(buf, vtoyefi_sentinel);
-
-        // Verify BURNLOG on the target image is readable with our patched config.
-        let (read_conf, _) = inspect_burnlog(&gpt_img).unwrap();
-        assert_eq!(read_conf.as_deref(), Some(cfg.to_conf_string().as_str()));
-
-        // Detection now reports an existing burnstick install ready for in-place update.
-        let detected_update = detect_gpt_free_space(&gpt_img, MIN_GPT_FREE_SPACE_BYTES).unwrap();
-        assert!(detected_update.has_existing_burnstick);
-        assert_eq!(detected_update.preserved_partitions.len(), 2);
-
-        // Re-running install_into_gpt_free_space updates in place cleanly.
-        let report2 = install_into_gpt_free_space(&src_img, &gpt_img).unwrap();
-        assert!(report2.updated_in_place);
-        assert_eq!(report2.burnboot.first_lba, report.burnboot.first_lba);
-        assert_eq!(report2.burnlog.first_lba, report.burnlog.first_lba);
+        // A second append must not add another pair.
+        assert!(append_to_gpt(&src_img, &mut dev).is_err());
     }
 
     #[test]
-    fn gpt_free_space_install_rejects_insufficient_trailing_space() {
+    fn update_in_place_keeps_burnlog_history() {
+        let dir = tempdir().unwrap();
+        let old = dir.path().join("stick.img");
+        let new = dir.path().join("new.img");
+        test_helpers::create_synthetic_image(&old).unwrap();
+        test_helpers::create_synthetic_image(&new).unwrap();
+        write_partition_files(&new, "BURNBOOT", &[("EFI/BOOT/BOOTX64.EFI", b"new loader")]);
+        let run = "machines/abc/runs/20261210T010000Z/summary.json";
+        write_partition_files(
+            &old,
+            "BURNLOG",
+            &[
+                (run, b"history"),
+                (
+                    "burnstick.conf",
+                    b"PROFILE=quick\nMEMTEST_PASSES=9\nUI_MODE=tui\nDISPLAY_ROTATION=90\n",
+                ),
+            ],
+        );
+
+        let mut dev = strict(&old);
+        let len = dev.len();
+        assert!(matches!(
+            inspect_target(&mut dev, len, MIN_GPT_FREE_SPACE_BYTES).unwrap(),
+            TargetLayout::Usable(info) if info.has_existing_burnstick
+        ));
+        let defaults = BurnstickConfig::for_profile(Profile::Standard);
+        update_burnlog(
+            &mut dev,
+            &BurnlogUpdate {
+                config: Some((&defaults, ConfigMerge::KeepExisting)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        replace_burnboot(&new, &mut dev).unwrap();
+        dev.finish().unwrap();
+
+        assert_eq!(
+            read_partition_file(&mut dev, "BURNLOG", run).unwrap(),
+            b"history"
+        );
+        assert_eq!(
+            read_partition_file(&mut dev, "BURNBOOT", "EFI/BOOT/BOOTX64.EFI").unwrap(),
+            b"new loader"
+        );
+        let conf = read_partition_file(&mut dev, "BURNLOG", "burnstick.conf").unwrap();
+        let conf = String::from_utf8(conf).unwrap();
+        assert!(
+            conf.starts_with("PROFILE=quick\nMEMTEST_PASSES=9\nUI_MODE=tui\nDISPLAY_ROTATION=90\n")
+        );
+        // GRUB follows the stored value, not the new default.
+        let grub = read_partition_file(&mut dev, "BURNLOG", "grub-override.cfg").unwrap();
+        assert!(String::from_utf8(grub)
+            .unwrap()
+            .contains("MEMTEST_PASSES=9"));
+    }
+
+    #[test]
+    fn disks_with_data_always_need_a_wipe() {
+        let dir = tempdir().unwrap();
+        let img = dir.path().join("disk.img");
+        let reason = |dev: &mut SectorIo<StrictDevice>| {
+            let len = dev.len();
+            match inspect_target(dev, len, 40 * MIB).unwrap() {
+                TargetLayout::NeedsWipe(reason) => reason,
+                other => panic!("expected NeedsWipe, found {other:?}"),
+            }
+        };
+
+        let mut blank = SectorIo::new(StrictDevice::new(64 * MIB), 64 * MIB);
+        assert!(matches!(
+            inspect_target(&mut blank, 64 * MIB, 1).unwrap(),
+            TargetLayout::Blank
+        ));
+
+        // An MBR disk, or a filesystem without a partition table.
+        blank.seek(SeekFrom::Start(510)).unwrap();
+        blank.write_all(&[0x55, 0xAA]).unwrap();
+        assert!(reason(&mut blank).contains("no usable GPT"));
+
+        // Not enough free space.
+        create_synthetic_ventoy_disk(&img, 4).unwrap();
+        let mut dev = strict(&img);
+        assert!(reason(&mut dev).contains("free space"));
+
+        // A damaged partition table.
+        dev.seek(SeekFrom::Start(2 * SECTOR_SIZE + 40)).unwrap();
+        dev.write_all(&[0]).unwrap();
+        assert!(reason(&mut dev).contains("checksums"));
+
+        // Only one of the two Burnstick partitions.
+        test_helpers::create_synthetic_image(&img).unwrap();
+        let mut dev = strict(&img);
+        let gpt = GptTable::read_from(&mut dev).unwrap();
+        let mut entries = gpt.raw_entries.clone();
+        entries[128..256].fill(0);
+        write_updated_gpt(&mut dev, &gpt, &entries).unwrap();
+        assert!(reason(&mut dev).contains("only one"));
+    }
+
+    #[test]
+    fn append_rejects_insufficient_trailing_space() {
         let dir = tempdir().unwrap();
         let src_img = dir.path().join("burnstick.img");
         let gpt_img = dir.path().join("gpt-small.img");
-
         test_helpers::create_synthetic_image(&src_img).unwrap();
         create_synthetic_ventoy_disk(&gpt_img, 4).unwrap();
 
-        let err = install_into_gpt_free_space(&src_img, &gpt_img).unwrap_err();
+        let mut dev = strict(&gpt_img);
+        let before = dev.inner().data.clone();
+        let err = append_to_gpt(&src_img, &mut dev).unwrap_err();
         assert!(
             err.to_string()
                 .contains("not enough trailing unallocated space"),
             "unexpected error: {err}"
         );
+        dev.finish().unwrap();
+        assert!(dev.inner().data == before, "a refused append wrote data");
+    }
+
+    #[test]
+    fn crafted_partition_ranges_are_refused() {
+        let dir = tempdir().unwrap();
+        let img = dir.path().join("test.img");
+        test_helpers::create_synthetic_image(&img).unwrap();
+        let parse_with = |ranges: [(u64, u64); 2]| {
+            let mut dev = strict(&img);
+            let gpt = GptTable::read_from(&mut dev).unwrap();
+            let mut entries = gpt.raw_entries.clone();
+            for (i, (first, last)) in ranges.into_iter().enumerate() {
+                entries[i * 128 + 32..i * 128 + 40].copy_from_slice(&first.to_le_bytes());
+                entries[i * 128 + 40..i * 128 + 48].copy_from_slice(&last.to_le_bytes());
+            }
+            write_updated_gpt(&mut dev, &gpt, &entries).unwrap();
+            GptTable::read_from(&mut dev).map(|_| ())
+        };
+        parse_with([(2048, 10239), (10240, 81886)]).unwrap();
+        for ranges in [
+            [(10239, 2048), (10240, 81886)],
+            [(2048, 10240), (10240, 81886)],
+            [(1, 10239), (10240, 81886)],
+            [(2048, 10239), (10240, u64::MAX)],
+            [(u64::MAX, u64::MAX), (10240, 81886)],
+        ] {
+            assert!(parse_with(ranges).is_err(), "accepted {ranges:?}");
+        }
+        assert!(SliceIo::new(std::io::Cursor::new(vec![0u8; 512]), u64::MAX, 2).is_err());
+    }
+
+    #[test]
+    fn file_reads_have_a_size_limit() {
+        let dir = tempdir().unwrap();
+        let img = dir.path().join("test.img");
+        test_helpers::create_synthetic_image(&img).unwrap();
+        let large = vec![b'x'; MAX_TEXT_BYTES as usize + 1];
+        write_partition_files(&img, "BURNLOG", &[("burnstick.conf", &large)]);
+        let err = inspect_burnlog(&img).unwrap_err();
+        assert!(err.to_string().contains("larger than"));
+    }
+
+    #[test]
+    fn random_guids_are_version_4_and_unique() {
+        let a = random_guid().unwrap();
+        let b = random_guid().unwrap();
+        assert_ne!(a, b);
+        for guid in [a, b] {
+            assert_eq!(guid[7] >> 4, 4);
+            assert_eq!(guid[8] >> 6, 0b10);
+        }
+    }
+
+    #[test]
+    fn converts_unix_time_to_fat_dates() {
+        let parts = |secs| {
+            let (d, t) = utc_from_unix(secs);
+            (d.year, d.month, d.day, t.hour, t.min, t.sec)
+        };
+        assert_eq!(parts(0), (1980, 1, 1, 0, 0, 0));
+        assert_eq!(parts(951_827_696), (2000, 2, 29, 12, 34, 56));
+        assert_eq!(parts(1_798_761_599), (2026, 12, 31, 23, 59, 59));
+        assert_eq!(parts(u64::MAX), (2107, 12, 31, 23, 59, 59));
     }
 
     #[test]
