@@ -522,83 +522,60 @@ fn run_cmd_capture(program: &str, args: &[&str]) -> String {
     }
 }
 
-/// Read highest CPU/system temperature in degrees Celsius from sysfs thermal/hwmon.
-/// Read the highest valid CPU temperature in degrees Celsius.
-///
-/// Prefers real CPU thermal drivers (`coretemp`, `k10temp`, `zenpower`, `x86_pkg_temp`, etc.)
-/// so floating/unconnected motherboard Super I/O thermistor pins (e.g. `nct6775` AUXTIN
-/// reading 121-127 C) never pollute the display. Falls back to other sensors only when no
-/// CPU sensor is present, filtering out disconnected/bogus readings (>= 115 C).
-pub fn read_max_temp_c() -> Option<i32> {
-    let mut cpu_max_c: Option<i32> = None;
-    let mut fallback_max_c: Option<i32> = None;
-
-    let read_millic = |path: &Path| -> Option<i32> {
-        let raw = fs::read_to_string(path).ok()?;
-        let milli = raw.trim().parse::<i32>().ok()?;
-        if milli > 1_000 && milli < 125_000 {
-            Some(milli / 1000)
+/// Highest reading of the CPU thermal zones, plus every other valid zone as a labelled reading.
+fn read_thermal_zones(root: &Path) -> (Option<i32>, Vec<TempSensorReading>) {
+    let mut cpu_max: Option<i32> = None;
+    let mut others = Vec::new();
+    for zone in sorted_dirs(root, "thermal_zone") {
+        let ztype = read_trimmed(&zone.join("type")).unwrap_or_default();
+        let lower = ztype.to_ascii_lowercase();
+        let is_cpu_zone =
+            lower.contains("x86_pkg_temp") || lower.contains("cpu") || lower.contains("coretemp");
+        let Some(c) = read_temp_c(&zone.join("temp"), is_cpu_zone) else {
+            continue;
+        };
+        if is_cpu_zone {
+            cpu_max = cpu_max.max(Some(c));
         } else {
-            None
+            others.push(TempSensorReading {
+                device: "thermal".to_string(),
+                label: if ztype.is_empty() {
+                    "zone".to_string()
+                } else {
+                    ztype
+                },
+                temp_c: c,
+            });
         }
+    }
+    (cpu_max, others)
+}
+
+fn read_trimmed(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let text = raw.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Read a millidegree file. Unconnected Super I/O pins report 1 C or less, or 115 C and more
+/// (e.g. `nct6775` AUXTIN at 121-127 C), so those values are valid only for CPU sensors.
+fn read_temp_c(path: &Path, is_cpu: bool) -> Option<i32> {
+    let c = read_trimmed(path)?.parse::<i32>().ok()? / 1000;
+    let limit = if is_cpu { 125 } else { 115 };
+    (c > 1 && c < limit).then_some(c)
+}
+
+fn sorted_dirs(root: &Path, prefix: &str) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
     };
-
-    if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
-        for entry in entries.flatten() {
-            let hwmon_dir = entry.path();
-            let chip_name = fs::read_to_string(hwmon_dir.join("name"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            let is_cpu_chip = matches!(
-                chip_name.as_str(),
-                "coretemp" | "k10temp" | "zenpower" | "cpu_thermal" | "soc_thermal" | "acpitz"
-            ) && chip_name != "acpitz";
-
-            if let Ok(files) = fs::read_dir(&hwmon_dir) {
-                for f in files.flatten() {
-                    let fname = f.file_name().to_string_lossy().into_owned();
-                    if fname.starts_with("temp") && fname.ends_with("_input") {
-                        if let Some(c) = read_millic(&f.path()) {
-                            if is_cpu_chip {
-                                cpu_max_c = Some(cpu_max_c.map_or(c, |prev| prev.max(c)));
-                            } else if c < 115 {
-                                fallback_max_c = Some(fallback_max_c.map_or(c, |prev| prev.max(c)));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if let Ok(entries) = fs::read_dir("/sys/class/thermal") {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if !name.to_string_lossy().starts_with("thermal_zone") {
-                continue;
-            }
-            let zdir = entry.path();
-            let ztype = fs::read_to_string(zdir.join("type"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            let is_cpu_zone = ztype.contains("x86_pkg_temp")
-                || ztype.contains("cpu")
-                || ztype == "tcpu"
-                || ztype.contains("coretemp");
-
-            if let Some(c) = read_millic(&zdir.join("temp")) {
-                if is_cpu_zone {
-                    cpu_max_c = Some(cpu_max_c.map_or(c, |prev| prev.max(c)));
-                } else if c < 115 {
-                    fallback_max_c = Some(fallback_max_c.map_or(c, |prev| prev.max(c)));
-                }
-            }
-        }
-    }
-
-    cpu_max_c.or(fallback_max_c)
+    let mut dirs: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+    dirs
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -627,7 +604,11 @@ pub struct SystemTelemetry {
     pub cpu_usage_pct: Option<u8>,
     pub cpu_freq_mhz: Option<u32>,
     pub cpu_power_w: Option<u32>,
+    /// Highest reading of a real CPU sensor. Never a fallback from another device.
     pub cpu_temp_c: Option<i32>,
+    /// Hottest other sensor, set only when the machine has no CPU sensor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_temp: Option<TempSensorReading>,
     pub ram_used_mb: u64,
     pub ram_total_mb: u64,
     pub ram_usage_pct: u8,
@@ -638,10 +619,42 @@ pub struct SystemTelemetry {
     pub disks: Vec<DiskIoReading>,
 }
 
+impl TempSensorReading {
+    /// Short name of the measured part, for labels that must not suggest a CPU reading.
+    pub fn part_name(&self) -> &str {
+        match self.device.as_str() {
+            "nvme" => "NVMe",
+            "drivetemp" => "Disk",
+            "jc42" | "spd5118" => "RAM",
+            "amdgpu" | "nouveau" | "radeon" | "i915" | "xe" => "GPU",
+            "thermal" => &self.label,
+            other => other,
+        }
+    }
+}
+
+/// Energy counter of one CPU package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RaplCounter {
+    energy_uj: u64,
+    /// The counter returns to 0 after this value.
+    max_uj: Option<u64>,
+}
+
+type RaplCounters = std::collections::BTreeMap<String, RaplCounter>;
+
+/// A fan input: hwmon directory name and `fanN` stem.
+type FanKey = (String, String);
+
+/// Fans that turned at least once since boot. Every run starts a new sampler, so this set is
+/// shared: a fan that stalls between two runs must stay visible.
+static SEEN_FANS: std::sync::Mutex<std::collections::BTreeSet<FanKey>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 /// Stateful sampler that computes CPU%, RAPL power (W), and disk throughput (KB/s) deltas.
 pub struct TelemetrySampler {
     prev_cpu: Option<(u64, u64)>,
-    prev_rapl: Option<(u64, std::time::Instant)>,
+    prev_rapl: (RaplCounters, std::time::Instant),
     prev_disks: std::collections::HashMap<String, (u64, u64)>,
     prev_disk_time: Option<std::time::Instant>,
 }
@@ -650,7 +663,10 @@ impl TelemetrySampler {
     pub fn new() -> Self {
         Self {
             prev_cpu: read_cpu_stat_totals(),
-            prev_rapl: read_rapl_energy_uj().map(|e| (e, std::time::Instant::now())),
+            prev_rapl: (
+                read_rapl_counters(Path::new(POWERCAP_ROOT)),
+                std::time::Instant::now(),
+            ),
             prev_disks: read_disk_sectors(),
             prev_disk_time: Some(std::time::Instant::now()),
         }
@@ -670,24 +686,22 @@ impl TelemetrySampler {
             Some(((busy * 100) / d_total).min(100) as u8)
         });
 
-        let cpu_power_w = read_rapl_energy_uj().and_then(|uj| {
-            let (prev_uj, prev_t) = self.prev_rapl.replace((uj, now))?;
-            let dt = now.duration_since(prev_t).as_secs_f64();
-            if dt <= 0.05 || uj < prev_uj {
-                return None;
-            }
-            let watts = ((uj - prev_uj) as f64 / 1_000_000.0) / dt;
-            if watts > 0.0 && watts < 2000.0 {
-                Some(watts.round() as u32)
-            } else {
-                None
-            }
-        });
+        let rapl = read_rapl_counters(Path::new(POWERCAP_ROOT));
+        let (prev_rapl, prev_t) = std::mem::replace(&mut self.prev_rapl, (rapl, now));
+        let cpu_power_w = rapl_power_w(
+            &prev_rapl,
+            &self.prev_rapl.0,
+            now.duration_since(prev_t).as_secs_f64(),
+        );
 
         let cpu_freq_mhz = read_cpu_avg_freq_mhz();
         let (ram_used_mb, ram_total_mb, ram_usage_pct) = read_mem_usage_mb();
         let (edac_ce, edac_ue) = read_edac_counters();
-        let (cpu_temp_c, temps, fans) = read_all_hwmon_sensors();
+        let sensors = read_sensors(
+            Path::new("/sys/class/hwmon"),
+            Path::new("/sys/class/thermal"),
+            &mut SEEN_FANS.lock().unwrap_or_else(|e| e.into_inner()),
+        );
 
         let cur_disks = read_disk_sectors();
         let mut disks = Vec::new();
@@ -719,14 +733,15 @@ impl TelemetrySampler {
             cpu_usage_pct,
             cpu_freq_mhz,
             cpu_power_w,
-            cpu_temp_c,
+            cpu_temp_c: sensors.cpu_temp_c,
+            fallback_temp: sensors.fallback_temp,
             ram_used_mb,
             ram_total_mb,
             ram_usage_pct,
             edac_ce,
             edac_ue,
-            temps,
-            fans,
+            temps: sensors.temps,
+            fans: sensors.fans,
             disks,
         }
     }
@@ -792,9 +807,53 @@ fn read_cpu_avg_freq_mhz() -> Option<u32> {
     None
 }
 
-fn read_rapl_energy_uj() -> Option<u64> {
-    let raw = fs::read_to_string("/sys/class/powercap/intel-rapl:0/energy_uj").ok()?;
-    raw.trim().parse::<u64>().ok()
+const POWERCAP_ROOT: &str = "/sys/class/powercap";
+
+/// Read the energy counter of every CPU package.
+///
+/// Only top-level `intel-rapl:N` zones named `package-*` count. Subzones (`intel-rapl:N:M`) and
+/// the platform-wide `psys` zone overlap the packages, and `intel-rapl-mmio` repeats them.
+fn read_rapl_counters(root: &Path) -> RaplCounters {
+    let mut counters = RaplCounters::new();
+    for zone in sorted_dirs(root, "intel-rapl:") {
+        let id = zone
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let is_package = id.matches(':').count() == 1
+            && read_trimmed(&zone.join("name")).is_some_and(|name| name.starts_with("package"));
+        if !is_package {
+            continue;
+        }
+        let read_uj = |file: &str| read_trimmed(&zone.join(file))?.parse::<u64>().ok();
+        if let Some(energy_uj) = read_uj("energy_uj") {
+            let max_uj = read_uj("max_energy_range_uj");
+            counters.insert(id, RaplCounter { energy_uj, max_uj });
+        }
+    }
+    counters
+}
+
+/// Total power of all packages. A package without a usable delta gives no total, because a
+/// partial sum would look like a real, lower reading.
+fn rapl_power_w(prev: &RaplCounters, cur: &RaplCounters, dt_secs: f64) -> Option<u32> {
+    if cur.is_empty() || dt_secs <= 0.05 {
+        return None;
+    }
+    let mut total_uj = 0u64;
+    for (id, now) in cur {
+        let before = prev.get(id)?;
+        let delta = match now.energy_uj.checked_sub(before.energy_uj) {
+            Some(delta) => delta,
+            None => now.max_uj?.checked_sub(before.energy_uj)? + now.energy_uj,
+        };
+        if delta as f64 / 1_000_000.0 / dt_secs >= 2000.0 {
+            return None;
+        }
+        total_uj += delta;
+    }
+    let watts = total_uj as f64 / 1_000_000.0 / dt_secs;
+    (watts > 0.0).then(|| watts.round() as u32)
 }
 
 fn read_mem_usage_mb() -> (u64, u64, u8) {
@@ -850,96 +909,95 @@ fn read_disk_sectors() -> std::collections::HashMap<String, (u64, u64)> {
     map
 }
 
-fn read_all_hwmon_sensors() -> (Option<i32>, Vec<TempSensorReading>, Vec<FanReading>) {
-    let mut cpu_max: Option<i32> = None;
-    let mut fallback_max: Option<i32> = None;
-    let mut temps = Vec::new();
-    let mut fans = Vec::new();
+#[derive(Debug, Default)]
+struct SensorReadings {
+    cpu_temp_c: Option<i32>,
+    fallback_temp: Option<TempSensorReading>,
+    temps: Vec<TempSensorReading>,
+    fans: Vec<FanReading>,
+}
 
-    if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
-        let mut dirs: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        dirs.sort();
-        for hwmon_dir in dirs {
-            let chip = fs::read_to_string(hwmon_dir.join("name"))
-                .unwrap_or_else(|_| "hwmon".to_string())
-                .trim()
-                .to_string();
-            let chip_lower = chip.to_ascii_lowercase();
-            let is_cpu_chip = matches!(
-                chip_lower.as_str(),
-                "coretemp" | "k10temp" | "zenpower" | "cpu_thermal" | "soc_thermal"
-            );
+/// Read all temperature and fan sensors. `seen_fans` holds the fans that turned before: a fan in
+/// this set stays in the result at 0 RPM. Other 0 RPM inputs are headers with no fan.
+fn read_sensors(
+    hwmon_root: &Path,
+    thermal_root: &Path,
+    seen_fans: &mut std::collections::BTreeSet<FanKey>,
+) -> SensorReadings {
+    let mut out = SensorReadings::default();
+    let mut other_temps = Vec::new();
 
-            let Ok(files) = fs::read_dir(&hwmon_dir) else {
-                continue;
+    for hwmon_dir in sorted_dirs(hwmon_root, "hwmon") {
+        let dir_name = hwmon_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let chip = read_trimmed(&hwmon_dir.join("name")).unwrap_or_else(|| "hwmon".to_string());
+        let is_cpu_chip = matches!(
+            chip.to_ascii_lowercase().as_str(),
+            "coretemp" | "k10temp" | "zenpower" | "cpu_thermal" | "soc_thermal"
+        );
+
+        let Ok(files) = fs::read_dir(&hwmon_dir) else {
+            continue;
+        };
+        let mut stems: Vec<String> = files
+            .flatten()
+            .filter_map(|f| {
+                let name = f.file_name().to_string_lossy().into_owned();
+                name.strip_suffix("_input").map(str::to_string)
+            })
+            .collect();
+        stems.sort();
+
+        for stem in stems {
+            let input = hwmon_dir.join(format!("{stem}_input"));
+            let label = || {
+                read_trimmed(&hwmon_dir.join(format!("{stem}_label")))
+                    .unwrap_or_else(|| stem.clone())
             };
-            let mut fnames: Vec<String> = files
-                .flatten()
-                .map(|f| f.file_name().to_string_lossy().into_owned())
-                .collect();
-            fnames.sort();
-
-            for fname in fnames {
-                if let Some(stem) = fname.strip_suffix("_input") {
-                    if stem.starts_with("temp") {
-                        if let Ok(raw) = fs::read_to_string(hwmon_dir.join(&fname)) {
-                            if let Ok(milli) = raw.trim().parse::<i32>() {
-                                let c = milli / 1000;
-                                // Skip invalid/unconnected sensors (<= 1 C or >= 115 C on non-CPU).
-                                let valid = if is_cpu_chip {
-                                    c > 1 && c < 125
-                                } else {
-                                    c > 1 && c < 115
-                                };
-                                if valid {
-                                    if is_cpu_chip {
-                                        cpu_max = Some(cpu_max.map_or(c, |p| p.max(c)));
-                                    } else {
-                                        fallback_max = Some(fallback_max.map_or(c, |p| p.max(c)));
-                                    }
-                                    let label =
-                                        fs::read_to_string(hwmon_dir.join(format!("{stem}_label")))
-                                            .ok()
-                                            .map(|s| s.trim().to_string())
-                                            .filter(|s| !s.is_empty())
-                                            .unwrap_or_else(|| stem.to_string());
-                                    temps.push(TempSensorReading {
-                                        device: chip.clone(),
-                                        label,
-                                        temp_c: c,
-                                    });
-                                }
-                            }
-                        }
-                    } else if stem.starts_with("fan") {
-                        if let Ok(raw) = fs::read_to_string(hwmon_dir.join(&fname)) {
-                            if let Ok(rpm) = raw.trim().parse::<u32>() {
-                                if rpm > 0 && rpm < 25_000 {
-                                    let label =
-                                        fs::read_to_string(hwmon_dir.join(format!("{stem}_label")))
-                                            .ok()
-                                            .map(|s| s.trim().to_string())
-                                            .filter(|s| !s.is_empty())
-                                            .unwrap_or_else(|| stem.to_string());
-                                    fans.push(FanReading {
-                                        device: chip.clone(),
-                                        label,
-                                        rpm,
-                                    });
-                                }
-                            }
-                        }
-                    }
+            if stem.starts_with("temp") {
+                let Some(temp_c) = read_temp_c(&input, is_cpu_chip) else {
+                    continue;
+                };
+                let reading = TempSensorReading {
+                    device: chip.clone(),
+                    label: label(),
+                    temp_c,
+                };
+                if is_cpu_chip {
+                    out.cpu_temp_c = out.cpu_temp_c.max(Some(temp_c));
+                } else {
+                    other_temps.push(reading.clone());
                 }
+                out.temps.push(reading);
+            } else if stem.starts_with("fan") {
+                let Some(rpm) = read_trimmed(&input).and_then(|raw| raw.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let key = (dir_name.clone(), stem.clone());
+                if rpm >= 25_000 || (rpm == 0 && !seen_fans.contains(&key)) {
+                    continue;
+                }
+                seen_fans.insert(key);
+                out.fans.push(FanReading {
+                    device: chip.clone(),
+                    label: label(),
+                    rpm,
+                });
             }
         }
     }
 
-    if cpu_max.is_none() {
-        cpu_max = read_max_temp_c();
+    if out.cpu_temp_c.is_none() {
+        let (cpu_zone, zones) = read_thermal_zones(thermal_root);
+        out.cpu_temp_c = cpu_zone;
+        other_temps.extend(zones);
     }
-
-    (cpu_max.or(fallback_max), temps, fans)
+    if out.cpu_temp_c.is_none() {
+        out.fallback_temp = other_temps.into_iter().max_by_key(|t| t.temp_c);
+    }
+    out
 }
 
 /// Read total EDAC correctable (`ce_count`) and uncorrectable (`ue_count`) counters.
@@ -1190,5 +1248,103 @@ Processor Information
         let mut diff_part = base;
         diff_part.components.dimms[0].part_number = "F5-6000J3038F16G".to_string();
         assert_ne!(hash_base, diff_part.compute_hash());
+    }
+
+    /// Fake sysfs tree. Each entry is a relative file path and its content.
+    fn fake_sysfs(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("burnstick-hw-{name}-{nanos}"));
+        for (path, content) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn stalled_fan_stays_visible_and_ssd_is_not_reported_as_cpu() {
+        let root = fake_sysfs(
+            "sensors",
+            &[
+                ("hwmon/hwmon0/name", "nvme\n"),
+                ("hwmon/hwmon0/temp1_input", "48850\n"),
+                ("hwmon/hwmon0/temp1_label", "Composite\n"),
+                ("hwmon/hwmon1/name", "nct6775\n"),
+                ("hwmon/hwmon1/fan1_input", "1200\n"),
+                ("hwmon/hwmon1/fan2_input", "0\n"),
+                // Unconnected thermistor pin.
+                ("hwmon/hwmon1/temp1_input", "127000\n"),
+            ],
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        let mut read = || read_sensors(&root.join("hwmon"), &root.join("thermal"), &mut seen);
+
+        let first = read();
+        assert_eq!(first.cpu_temp_c, None);
+        let fallback = first
+            .fallback_temp
+            .as_ref()
+            .expect("the NVMe sensor is the fallback");
+        assert_eq!((fallback.part_name(), fallback.temp_c), ("NVMe", 48));
+        assert_eq!(first.temps.len(), 1);
+        // fan2 never turned, so it is an empty header.
+        let fans = |r: &SensorReadings| -> Vec<(String, u32)> {
+            r.fans.iter().map(|f| (f.label.clone(), f.rpm)).collect()
+        };
+        assert_eq!(fans(&first), [("fan1".to_string(), 1200)]);
+
+        fs::write(root.join("hwmon/hwmon1/fan1_input"), "0\n").unwrap();
+        assert_eq!(fans(&read()), [("fan1".to_string(), 0)]);
+
+        // A real CPU sensor replaces the fallback.
+        fs::create_dir_all(root.join("thermal/thermal_zone0")).unwrap();
+        fs::write(root.join("thermal/thermal_zone0/type"), "x86_pkg_temp\n").unwrap();
+        fs::write(root.join("thermal/thermal_zone0/temp"), "61000\n").unwrap();
+        let with_cpu = read();
+        assert_eq!(with_cpu.cpu_temp_c, Some(61));
+        assert_eq!(with_cpu.fallback_temp, None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rapl_power_sums_every_cpu_package_once() {
+        let root = fake_sysfs(
+            "rapl",
+            &[
+                ("intel-rapl:0/name", "package-0\n"),
+                ("intel-rapl:0/energy_uj", "1000000\n"),
+                ("intel-rapl:0/max_energy_range_uj", "500000000\n"),
+                ("intel-rapl:0:0/name", "core\n"),
+                ("intel-rapl:0:0/energy_uj", "7\n"),
+                ("intel-rapl:1/name", "package-1\n"),
+                ("intel-rapl:1/energy_uj", "499000000\n"),
+                ("intel-rapl:1/max_energy_range_uj", "500000000\n"),
+                ("intel-rapl:2/name", "psys\n"),
+                ("intel-rapl:2/energy_uj", "7\n"),
+                ("intel-rapl-mmio:0/name", "package-0\n"),
+                ("intel-rapl-mmio:0/energy_uj", "7\n"),
+            ],
+        );
+        let before = read_rapl_counters(&root);
+        assert_eq!(
+            before.keys().collect::<Vec<_>>(),
+            ["intel-rapl:0", "intel-rapl:1"]
+        );
+
+        // Package 0 uses 200 J. Package 1 uses 100 J and its counter wraps.
+        fs::write(root.join("intel-rapl:0/energy_uj"), "201000000\n").unwrap();
+        fs::write(root.join("intel-rapl:1/energy_uj"), "99000000\n").unwrap();
+        let after = read_rapl_counters(&root);
+        assert_eq!(rapl_power_w(&before, &after, 2.0), Some(150));
+
+        // A package with no earlier sample gives no total instead of a low one.
+        let mut partial = before;
+        partial.remove("intel-rapl:1");
+        assert_eq!(rapl_power_w(&partial, &after, 2.0), None);
+        fs::remove_dir_all(root).unwrap();
     }
 }

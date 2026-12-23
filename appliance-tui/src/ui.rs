@@ -192,11 +192,10 @@ fn draw_boot_isos_tui(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHi
     let inner_y = area.y.saturating_add(1);
     let inner_w = area.width.saturating_sub(2);
     let inner_h = area.height.saturating_sub(2);
-    for idx in 0..app.iso_entries.len() {
-        let row_y = inner_y.saturating_add(idx as u16);
-        if row_y >= inner_y.saturating_add(inner_h) {
-            break;
-        }
+    // The list scrolls to keep the selection visible, so row 0 shows the item at the offset.
+    let visible = (state.offset()..app.iso_entries.len()).take(usize::from(inner_h));
+    for (row, idx) in visible.enumerate() {
+        let row_y = inner_y.saturating_add(row as u16);
         hits.push(
             Rect::new(inner_x, row_y, inner_w, 1),
             AppAction::SelectIso(idx),
@@ -274,16 +273,19 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMap) 
 
     frame.render_stateful_widget(list, area, &mut state);
 
+    // A tap on another stage during an edit would save the value to that stage.
+    if app.mode == AppMode::EditingValue {
+        return;
+    }
+
     // Record clickable row hitboxes inside the sidebar border.
     let inner_x = area.x.saturating_add(1);
     let inner_y = area.y.saturating_add(1);
     let inner_w = area.width.saturating_sub(2);
     let inner_h = area.height.saturating_sub(2);
-    for idx in 0..app.items.len() {
-        let row_y = inner_y.saturating_add(idx as u16);
-        if row_y >= inner_y.saturating_add(inner_h) {
-            break;
-        }
+    let visible = (state.offset()..app.items.len()).take(usize::from(inner_h));
+    for (row, idx) in visible.enumerate() {
+        let row_y = inner_y.saturating_add(row as u16);
         hits.push(
             Rect::new(inner_x, row_y, inner_w, 1),
             AppAction::SelectStage(idx),
@@ -610,9 +612,11 @@ fn draw_run_or_report_detail(frame: &mut Frame, app: &App, area: Rect, hits: &mu
         .constraints([Constraint::Length(5), Constraint::Min(5)])
         .split(area);
 
-    let temp_str = app
-        .max_temp_c
-        .map_or_else(|| "N/A".to_string(), |c| format!("{c}C"));
+    let temp_str = match (app.max_temp_c, &app.telemetry.fallback_temp) {
+        (Some(c), _) => format!("{c}C"),
+        (None, Some(t)) => format!("{}C ({}, not CPU)", t.temp_c, t.part_name()),
+        (None, None) => "N/A".to_string(),
+    };
     let timer_str = if let Some(started) = app.stage_started_at {
         let elapsed = started.elapsed().as_secs();
         let rem = app.stage_target_secs.saturating_sub(elapsed);
@@ -701,10 +705,16 @@ fn draw_run_or_report_detail(frame: &mut Frame, app: &App, area: Rect, hits: &mu
     };
 
     let visible_height = chunks[1].height.saturating_sub(2) as usize;
-    let total_lines = item.logs.len();
-    let max_scroll = total_lines.saturating_sub(visible_height);
+    let text_width = chunks[1].width.saturating_sub(2) as usize;
+    // Scroll by wrapped rows: a long line fills several rows and must not push out newer ones.
+    let rows: Vec<&str> = item
+        .logs
+        .iter()
+        .flat_map(|line| wrap_log_line(line, text_width))
+        .collect();
+    let max_scroll = rows.len().saturating_sub(visible_height);
     let scroll_from_bottom = (item.scroll_offset as usize).min(max_scroll);
-    let start_line = max_scroll.saturating_sub(scroll_from_bottom);
+    let start_row = max_scroll.saturating_sub(scroll_from_bottom);
 
     let log_lines: Vec<Line> = if item.logs.is_empty() {
         vec![Line::from(Span::styled(
@@ -712,16 +722,55 @@ fn draw_run_or_report_detail(frame: &mut Frame, app: &App, area: Rect, hits: &mu
             Style::default().fg(Color::DarkGray),
         ))]
     } else {
-        item.logs[start_line..]
+        rows[start_row..]
             .iter()
-            .map(|l| Line::from(l.as_str()))
+            .take(visible_height)
+            .map(|row| Line::from(*row))
             .collect()
     };
 
-    let logs_widget = Paragraph::new(log_lines)
-        .block(Block::default().title(title).borders(Borders::ALL))
-        .wrap(Wrap { trim: false });
+    let logs_widget =
+        Paragraph::new(log_lines).block(Block::default().title(title).borders(Borders::ALL));
     frame.render_widget(logs_widget, chunks[1]);
+}
+
+/// Split a log line into rows of at most `width` columns, at spaces where possible.
+fn wrap_log_line(line: &str, width: usize) -> Vec<&str> {
+    let mut rows = Vec::new();
+    let mut rest = line;
+    while let Some(end) = overflow_index(rest, width) {
+        let (row, next) = if rest[end..].starts_with(' ') {
+            (&rest[..end], &rest[end + 1..])
+        } else {
+            match rest[..end].rfind(' ') {
+                Some(space) if !rest[..space].trim().is_empty() => {
+                    (&rest[..space], &rest[space + 1..])
+                }
+                _ => rest.split_at(end),
+            }
+        };
+        rows.push(row);
+        rest = next;
+    }
+    rows.push(rest);
+    rows
+}
+
+/// Byte index of the first character that does not fit in `width` columns. Never 0, so that
+/// wrapping always advances.
+fn overflow_index(text: &str, width: usize) -> Option<usize> {
+    let mut used = 0;
+    for (idx, ch) in text.char_indices() {
+        used += if ch.is_ascii() {
+            1
+        } else {
+            Span::raw(&text[idx..idx + ch.len_utf8()]).width()
+        };
+        if used > width && idx > 0 {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 fn draw_bottom_bar(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMap) {
@@ -938,5 +987,133 @@ fn draw_power_menu_popup(frame: &mut Frame, area: Rect, hits: &mut TuiHitMap) {
         if y < popup.y.saturating_add(popup.height.saturating_sub(1)) {
             hits.push(Rect::new(inner_x, y, inner_w, 1), act);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::BurnstickConfig;
+    use crate::hardware::{HardwareInfo, TempSensorReading};
+    use crate::iso_boot::BootImageEntry;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn app_in(mode: AppMode) -> App {
+        let dir = std::env::temp_dir();
+        let cfg = BurnstickConfig::default();
+        let mut app = App::new(HardwareInfo::default(), &cfg, dir.clone(), dir);
+        app.mode = mode;
+        app
+    }
+
+    /// Draw at 80x25 and return the hit map and the screen rows.
+    fn draw_screen(app: &App) -> (TuiHitMap, Vec<String>) {
+        let mut terminal = Terminal::new(TestBackend::new(80, 25)).unwrap();
+        let mut hits = TuiHitMap::default();
+        terminal.draw(|frame| hits = draw(frame, app)).unwrap();
+        let rows = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(80)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        (hits, rows)
+    }
+
+    #[test]
+    fn tapping_a_scrolled_iso_list_selects_the_iso_on_that_row() {
+        let mut app = app_in(AppMode::BootIsos);
+        app.iso_entries = (0..30)
+            .map(|i| BootImageEntry {
+                name: format!("image-{i:02}.iso"),
+                rel_path: format!("/image-{i:02}.iso"),
+                size_bytes: 1 << 30,
+            })
+            .collect();
+        app.selected_iso = 29;
+        let (hits, rows) = draw_screen(&app);
+
+        let mut checked = 0;
+        for (y, text) in rows.iter().enumerate() {
+            let Some(pos) = text.find("/image-") else {
+                continue;
+            };
+            let idx: usize = text[pos + 7..pos + 9].parse().unwrap();
+            assert_eq!(
+                hits.hit_test(10, y as u16),
+                Some(AppAction::SelectIso(idx)),
+                "row {y}: {text}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 5 && checked < 30);
+        assert!(!rows.iter().any(|r| r.contains("/image-00.iso")));
+    }
+
+    #[test]
+    fn stage_rows_ignore_taps_during_an_edit() {
+        let is_stage = |t: &TuiHitTarget| {
+            matches!(
+                t.action,
+                AppAction::SelectStage(_) | AppAction::ToggleStage(_)
+            )
+        };
+        let (setup, _) = draw_screen(&app_in(AppMode::Setup));
+        assert!(setup.targets.iter().any(is_stage));
+        let (editing, _) = draw_screen(&app_in(AppMode::EditingValue));
+        assert!(!editing.targets.iter().any(is_stage));
+    }
+
+    #[test]
+    fn newest_wrapped_log_line_stays_visible() {
+        let mut app = app_in(AppMode::Running);
+        for i in 0..50 {
+            let unbroken = i % 2 == 0;
+            let filler = if unbroken {
+                "x".repeat(190)
+            } else {
+                "word ".repeat(38)
+            };
+            app.items[0].push_log(format!("{filler} END-{i:02}"));
+        }
+        let (_, rows) = draw_screen(&app);
+        assert!(rows.iter().any(|r| r.contains("END-49")), "{rows:#?}");
+
+        // Scrolling to the top shows the start of the oldest line.
+        app.items[0].logs[0].insert_str(0, "OLDEST ");
+        app.items[0].scroll_offset = u16::MAX;
+        let (_, rows) = draw_screen(&app);
+        assert!(rows.iter().any(|r| r.contains("OLDEST")));
+    }
+
+    #[test]
+    fn log_lines_wrap_at_spaces_and_keep_all_text() {
+        assert_eq!(wrap_log_line("", 10), [""]);
+        assert_eq!(wrap_log_line("short", 10), ["short"]);
+        assert_eq!(
+            wrap_log_line("alpha beta gamma", 10),
+            ["alpha beta", "gamma"]
+        );
+        assert_eq!(wrap_log_line("alpha betagamma", 10), ["alpha", "betagamma"]);
+        assert_eq!(wrap_log_line("abcdefghijkl", 5), ["abcde", "fghij", "kl"]);
+        assert_eq!(wrap_log_line("  indented-text", 8), ["  indent", "ed-text"]);
+        // Wide characters use two columns.
+        assert_eq!(wrap_log_line("日本語", 4), ["日本", "語"]);
+        assert_eq!(wrap_log_line("日本", 1), ["日", "本"]);
+        assert_eq!(wrap_log_line("ab", 0), ["a", "b"]);
+    }
+
+    #[test]
+    fn fallback_temperature_is_not_shown_as_cpu() {
+        let mut app = app_in(AppMode::Running);
+        app.telemetry.fallback_temp = Some(TempSensorReading {
+            device: "nvme".to_string(),
+            label: "Composite".to_string(),
+            temp_c: 48,
+        });
+        let (_, rows) = draw_screen(&app);
+        assert!(rows.iter().any(|r| r.contains("48C (NVMe, not CPU)")));
     }
 }

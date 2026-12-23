@@ -4,6 +4,7 @@ use crate::evdev_input::{EvdevReader, InputEvent};
 use crate::fb::Framebuffer;
 use crate::runner::{run_linux_suite, RunnerEvent};
 use crate::uefi::PowerAction;
+use crossterm::event::KeyCode;
 use fontdue::{Font, FontSettings, Metrics};
 use std::collections::HashMap;
 use std::fs::File;
@@ -87,6 +88,52 @@ struct HitTarget {
     action: AppAction,
 }
 
+/// Vertical finger travel, at scale 1.0, that turns a press on a list row into a drag.
+const LIST_DRAG_THRESHOLD: f32 = 20.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListKind {
+    Isos,
+    Sensors,
+}
+
+/// The scrollable list on screen, as drawn in the last frame.
+#[derive(Clone, Copy, Debug)]
+struct ListArea {
+    kind: ListKind,
+    rect: RectF,
+    row_h: f32,
+    visible: usize,
+    total: usize,
+}
+
+#[derive(Default)]
+struct ListScroll {
+    first: usize,
+    /// Selection that was last scrolled into view.
+    followed: Option<usize>,
+}
+
+impl ListScroll {
+    /// Range of rows to draw. A changed selection scrolls into view. An unchanged one does not,
+    /// so the user can drag away from it.
+    fn layout(
+        &mut self,
+        total: usize,
+        visible: usize,
+        selected: Option<usize>,
+    ) -> std::ops::Range<usize> {
+        if self.followed != selected {
+            self.followed = selected;
+            if let Some(sel) = selected {
+                self.first = self.first.clamp((sel + 1).saturating_sub(visible), sel);
+            }
+        }
+        self.first = self.first.min(total.saturating_sub(visible));
+        self.first..(self.first + visible).min(total)
+    }
+}
+
 pub struct GuiRenderer {
     sans_reg: Font,
     sans_bold: Font,
@@ -95,6 +142,9 @@ pub struct GuiRenderer {
     pixmap: Pixmap,
     hit_targets: Vec<HitTarget>,
     log_area: Option<RectF>,
+    list_area: Option<ListArea>,
+    iso_scroll: ListScroll,
+    sensor_scroll: ListScroll,
     modal_backdrop_action: Option<AppAction>,
     pressed_id: Option<u32>,
     next_id: u32,
@@ -117,6 +167,9 @@ impl GuiRenderer {
             pixmap,
             hit_targets: Vec::new(),
             log_area: None,
+            list_area: None,
+            iso_scroll: ListScroll::default(),
+            sensor_scroll: ListScroll::default(),
             modal_backdrop_action: None,
             pressed_id: None,
             next_id: 1,
@@ -129,6 +182,11 @@ impl GuiRenderer {
 
     pub fn height(&self) -> u32 {
         self.pixmap.height()
+    }
+
+    fn scale(&self) -> f32 {
+        let (w, h) = (self.width() as f32, self.height() as f32);
+        (w / 1180.0).min(h / 720.0).clamp(0.72, 1.85)
     }
 
     pub fn data(&self) -> &[u8] {
@@ -473,12 +531,17 @@ impl GuiRenderer {
     pub fn render(&mut self, app: &App, mouse_cursor: Option<(f32, f32)>) {
         self.hit_targets.clear();
         self.log_area = None;
+        self.list_area = None;
+        if app.mode != AppMode::BootIsos {
+            // Show the selected image again when the list opens next time.
+            self.iso_scroll = ListScroll::default();
+        }
         self.modal_backdrop_action = None;
         self.next_id = 1;
 
         let w = self.pixmap.width() as f32;
         let h = self.pixmap.height() as f32;
-        let s = (w / 1180.0).min(h / 720.0).clamp(0.72, 1.85);
+        let s = self.scale();
 
         self.pixmap
             .fill(Color::from_rgba8(BG_APP.0, BG_APP.1, BG_APP.2, 255));
@@ -695,18 +758,18 @@ impl GuiRenderer {
             );
         } else {
             let row_h = 64.0 * s;
-            let max_visible = (list_h / row_h).floor().max(1.0) as usize;
-            let scroll_start = if app.selected_iso >= max_visible {
-                app.selected_iso + 1 - max_visible
-            } else {
-                0
-            };
-            let end = (scroll_start + max_visible).min(app.iso_entries.len());
+            let visible = (list_h / row_h).floor().max(1.0) as usize;
+            let total = app.iso_entries.len();
+            let rows = self
+                .iso_scroll
+                .layout(total, visible, Some(app.selected_iso));
+            let list_rect = RectF::new(inner_x, list_top + 1.0, inner_w, visible as f32 * row_h);
+            let row_w = self.show_list(ListKind::Isos, list_rect, row_h, visible, total, s);
 
-            for (vis_idx, idx) in (scroll_start..end).enumerate() {
+            for (vis_idx, idx) in rows.enumerate() {
                 let entry = &app.iso_entries[idx];
                 let ry = list_top + 1.0 + vis_idx as f32 * row_h;
-                let row_rect = RectF::new(inner_x, ry, inner_w, row_h);
+                let row_rect = RectF::new(inner_x, ry, row_w, row_h);
                 let selected = idx == app.selected_iso;
                 let row_id = self.alloc_id();
                 let pressed = self.pressed_id == Some(row_id);
@@ -1173,18 +1236,7 @@ impl GuiRenderer {
 
         // Flat hairline-separated telemetry strip (CPU, RAM, Errors, Timer/Verdict)
         let tile_w = area.w / 4.0;
-        let cpu_val = match (app.telemetry.cpu_usage_pct, app.max_temp_c) {
-            (Some(pct), Some(c)) => format!("{pct}% · {c} C"),
-            (Some(pct), None) => format!("{pct}%"),
-            (None, Some(c)) => format!("{c} C"),
-            (None, None) => "N/A".to_string(),
-        };
-        let cpu_lbl = match (app.telemetry.cpu_freq_mhz, app.telemetry.cpu_power_w) {
-            (Some(mhz), Some(w)) => format!("CPU ({mhz} MHz · {w}W)"),
-            (Some(mhz), None) => format!("CPU ({mhz} MHz)"),
-            (None, Some(w)) => format!("CPU ({w}W)"),
-            (None, None) => "CPU USAGE / TEMP".to_string(),
-        };
+        let (cpu_lbl, cpu_val) = cpu_tile(app);
         let ram_val = if app.telemetry.ram_total_mb > 0 {
             format!(
                 "{:.1}/{:.1}G ({}%)",
@@ -1309,7 +1361,7 @@ impl GuiRenderer {
         cursor_x -= btn_w;
         self.draw_button(
             RectF::new(cursor_x, btn_y, btn_w, btn_h),
-            "Live",
+            if app.show_sensors { "Top" } else { "Live" },
             12.0 * s,
             BG_SURFACE_ALT,
             BG_SURFACE_PRESS,
@@ -1348,7 +1400,7 @@ impl GuiRenderer {
         );
 
         // Horizontal scroll buttons when Word Wrap is OFF
-        if !app.log_wrap {
+        if !app.log_wrap && !app.show_sensors {
             cursor_x -= lr_w + 6.0 * s;
             self.draw_button(
                 RectF::new(cursor_x, btn_y, lr_w, btn_h),
@@ -1541,66 +1593,10 @@ impl GuiRenderer {
     }
 
     fn draw_sensors_well(&mut self, app: &App, well: RectF, s: f32) {
-        let t = &app.telemetry;
-        let mut rows: Vec<(String, String, (u8, u8, u8))> = Vec::new();
-
-        if let Some(pct) = t.cpu_usage_pct {
-            let mut detail = format!("{pct}%");
-            if let Some(mhz) = t.cpu_freq_mhz {
-                detail.push_str(&format!(" · {mhz} MHz"));
-            }
-            if let Some(w) = t.cpu_power_w {
-                detail.push_str(&format!(" · {w} W"));
-            }
-            rows.push(("CPU Load & Power".into(), detail, ACCENT));
-        }
-        if t.ram_total_mb > 0 {
-            rows.push((
-                "Memory Usage".into(),
-                format!(
-                    "{:.2} / {:.2} GiB ({}%)",
-                    t.ram_used_mb as f64 / 1024.0,
-                    t.ram_total_mb as f64 / 1024.0,
-                    t.ram_usage_pct
-                ),
-                ACCENT,
-            ));
-        }
-
-        for sens in &t.temps {
-            let col = if sens.temp_c >= 90 {
-                DANGER
-            } else if sens.temp_c >= 75 {
-                WARN
-            } else {
-                SUCCESS
-            };
-            rows.push((
-                format!("Temp · {} / {}", sens.device, sens.label),
-                format!("{} C", sens.temp_c),
-                col,
-            ));
-        }
-
-        for fan in &t.fans {
-            rows.push((
-                format!("Fan · {} / {}", fan.device, fan.label),
-                format!("{} RPM", fan.rpm),
-                TEXT_PRIMARY,
-            ));
-        }
-
-        for disk in &t.disks {
-            rows.push((
-                format!("Disk I/O · {}", disk.device),
-                format!("R {} KB/s · W {} KB/s", disk.read_kbps, disk.write_kbps),
-                TEXT_SECONDARY,
-            ));
-        }
-
+        let rows = sensor_rows(app);
         let font_sz = 13.5 * s;
         let row_h = 26.0 * s;
-        let max_rows = ((well.h - 20.0 * s) / row_h).floor().max(1.0) as usize;
+        let visible = ((well.h - 20.0 * s) / row_h).floor().max(1.0) as usize;
 
         if rows.is_empty() {
             self.draw_text(
@@ -1615,13 +1611,15 @@ impl GuiRenderer {
             return;
         }
 
+        let shown = self.sensor_scroll.layout(rows.len(), visible, None);
+        let row_w = self.show_list(ListKind::Sensors, well, row_h, visible, rows.len(), s);
         let val_w = 230.0 * s;
-        let lbl_w = (well.w - val_w - 44.0 * s).max(120.0);
-        for (i, (label, value, col)) in rows.into_iter().take(max_rows).enumerate() {
+        let lbl_w = (row_w - val_w - 44.0 * s).max(120.0);
+        for (i, (label, value, col)) in rows[shown].iter().enumerate() {
             let y = well.y + 10.0 * s + i as f32 * row_h;
             self.draw_text(
                 FontKind::MonoReg,
-                &label,
+                label,
                 well.x + 18.0 * s,
                 y,
                 font_sz,
@@ -1630,23 +1628,87 @@ impl GuiRenderer {
             );
             self.draw_text(
                 FontKind::SansBold,
-                &value,
-                well.x + well.w - val_w - 18.0 * s,
+                value,
+                well.x + row_w - val_w - 18.0 * s,
                 y,
                 font_sz,
-                col,
+                *col,
                 val_w,
             );
             self.fill_rect(
                 RectF::new(
                     well.x + 14.0 * s,
                     y + row_h - 4.0 * s,
-                    well.w - 28.0 * s,
+                    row_w - 28.0 * s,
                     1.0,
                 ),
                 DIVIDER,
             );
         }
+    }
+
+    /// Register the list on screen for scrolling and draw its scrollbar when rows are hidden.
+    /// Returns the width that is left for the rows.
+    fn show_list(
+        &mut self,
+        kind: ListKind,
+        rect: RectF,
+        row_h: f32,
+        visible: usize,
+        total: usize,
+        s: f32,
+    ) -> f32 {
+        self.list_area = Some(ListArea {
+            kind,
+            rect,
+            row_h,
+            visible,
+            total,
+        });
+        if total <= visible {
+            return rect.w;
+        }
+        let first = self.list_scroll(kind).first;
+        let bar_w = 6.0 * s;
+        let bar_x = rect.x + rect.w - bar_w - 2.0 * s;
+        let thumb_h = (rect.h * visible as f32 / total as f32).max(24.0 * s);
+        let progress = first as f32 / (total - visible) as f32;
+        let thumb_y = rect.y + (rect.h - thumb_h) * progress;
+        self.fill_rounded_rect(
+            RectF::new(bar_x, rect.y, bar_w, rect.h),
+            bar_w * 0.5,
+            (226, 232, 240, 16),
+        );
+        self.fill_rounded_rect(
+            RectF::new(bar_x, thumb_y, bar_w, thumb_h),
+            bar_w * 0.5,
+            (ACCENT.0, ACCENT.1, ACCENT.2, 170),
+        );
+        rect.w - bar_w - 8.0 * s
+    }
+
+    fn list_scroll(&mut self, kind: ListKind) -> &mut ListScroll {
+        match kind {
+            ListKind::Isos => &mut self.iso_scroll,
+            ListKind::Sensors => &mut self.sensor_scroll,
+        }
+    }
+
+    /// Scroll the list on screen. Positive `rows` move towards the start, like `ScrollLogs`.
+    /// Returns false when no list is on screen.
+    fn scroll_list(&mut self, rows: i32) -> bool {
+        let Some(area) = self.list_area else {
+            return false;
+        };
+        let max_first = area.total.saturating_sub(area.visible);
+        let scroll = self.list_scroll(area.kind);
+        let distance = rows.unsigned_abs() as usize;
+        scroll.first = if rows >= 0 {
+            scroll.first.saturating_sub(distance)
+        } else {
+            scroll.first.saturating_add(distance).min(max_first)
+        };
+        true
     }
 
     fn draw_footer(&mut self, app: &App, rect: RectF, s: f32) {
@@ -2126,7 +2188,7 @@ impl GuiRenderer {
         self.render(app, None);
         let w = self.pixmap.width() as f32;
         let h = self.pixmap.height() as f32;
-        let s = (w / 1180.0).min(h / 720.0).clamp(0.72, 1.85);
+        let s = self.scale();
         self.fill_rect(RectF::new(0.0, 0.0, w, h), (8, 10, 14, 200));
         let bw = (520.0 * s).min(w - 48.0);
         let bh = 104.0 * s;
@@ -2219,6 +2281,88 @@ fn log_line_color(line: &str) -> (u8, u8, u8) {
     }
 }
 
+/// Label and value of the CPU tile. A temperature from another part is named in the label.
+fn cpu_tile(app: &App) -> (String, String) {
+    let t = &app.telemetry;
+    let fallback = t
+        .fallback_temp
+        .as_ref()
+        .filter(|_| app.max_temp_c.is_none());
+    let temp_c = app.max_temp_c.or(fallback.map(|f| f.temp_c));
+    let value = match (t.cpu_usage_pct, temp_c) {
+        (Some(pct), Some(c)) => format!("{pct}% · {c} C"),
+        (Some(pct), None) => format!("{pct}%"),
+        (None, Some(c)) => format!("{c} C"),
+        (None, None) => "N/A".to_string(),
+    };
+    let label = match (fallback, t.cpu_freq_mhz, t.cpu_power_w) {
+        (Some(f), _, _) => format!("CPU LOAD · {} TEMP", f.part_name()),
+        (None, Some(mhz), Some(w)) => format!("CPU ({mhz} MHz · {w}W)"),
+        (None, Some(mhz), None) => format!("CPU ({mhz} MHz)"),
+        (None, None, Some(w)) => format!("CPU ({w}W)"),
+        (None, None, None) => "CPU USAGE / TEMP".to_string(),
+    };
+    (label, value)
+}
+
+/// Rows of the sensors view: label, value and value colour.
+fn sensor_rows(app: &App) -> Vec<(String, String, (u8, u8, u8))> {
+    let t = &app.telemetry;
+    let mut rows = Vec::new();
+    if let Some(pct) = t.cpu_usage_pct {
+        let mut detail = format!("{pct}%");
+        if let Some(mhz) = t.cpu_freq_mhz {
+            detail.push_str(&format!(" · {mhz} MHz"));
+        }
+        if let Some(w) = t.cpu_power_w {
+            detail.push_str(&format!(" · {w} W"));
+        }
+        rows.push(("CPU Load & Power".to_string(), detail, ACCENT));
+    }
+    if t.ram_total_mb > 0 {
+        rows.push((
+            "Memory Usage".to_string(),
+            format!(
+                "{:.2} / {:.2} GiB ({}%)",
+                t.ram_used_mb as f64 / 1024.0,
+                t.ram_total_mb as f64 / 1024.0,
+                t.ram_usage_pct
+            ),
+            ACCENT,
+        ));
+    }
+    for sens in &t.temps {
+        let col = if sens.temp_c >= 90 {
+            DANGER
+        } else if sens.temp_c >= 75 {
+            WARN
+        } else {
+            SUCCESS
+        };
+        rows.push((
+            format!("Temp · {} / {}", sens.device, sens.label),
+            format!("{} C", sens.temp_c),
+            col,
+        ));
+    }
+    for fan in &t.fans {
+        let (value, col) = if fan.rpm == 0 {
+            ("0 RPM (stopped)".to_string(), WARN)
+        } else {
+            (format!("{} RPM", fan.rpm), TEXT_PRIMARY)
+        };
+        rows.push((format!("Fan · {} / {}", fan.device, fan.label), value, col));
+    }
+    for disk in &t.disks {
+        rows.push((
+            format!("Disk I/O · {}", disk.device),
+            format!("R {} KB/s · W {} KB/s", disk.read_kbps, disk.write_kbps),
+            TEXT_SECONDARY,
+        ));
+    }
+    rows
+}
+
 fn format_stage_value(tool: TestTool, value: u64) -> String {
     match tool {
         TestTool::MemTest86Plus => {
@@ -2237,6 +2381,243 @@ fn format_stage_value(tool: TestTool, value: u64) -> String {
                 format!("{value}s")
             }
         }
+    }
+}
+
+/// Redraw rate for streaming log lines and telemetry. Rendering takes CPU time from the tests.
+const STREAM_REDRAW_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Decides when a frame is due: at once for input and stage changes, rate-limited for streams.
+struct RedrawGate {
+    urgent: bool,
+    streaming: bool,
+    last_draw: Option<Instant>,
+}
+
+impl RedrawGate {
+    fn new() -> Self {
+        Self {
+            urgent: true,
+            streaming: false,
+            last_draw: None,
+        }
+    }
+
+    fn note_runner_event(&mut self, ev: &RunnerEvent) {
+        if matches!(ev, RunnerEvent::LogLine { .. } | RunnerEvent::Telemetry(_)) {
+            self.streaming = true;
+        } else {
+            self.urgent = true;
+        }
+    }
+
+    /// Returns true when a frame is due, and then starts the next interval.
+    fn take_due(&mut self, now: Instant) -> bool {
+        let interval_over = self
+            .last_draw
+            .is_none_or(|last| now.duration_since(last) >= STREAM_REDRAW_INTERVAL);
+        let due = self.urgent || (self.streaming && interval_over);
+        if due {
+            self.urgent = false;
+            self.streaming = false;
+            self.last_draw = Some(now);
+        }
+        due
+    }
+}
+
+struct Press {
+    id: u32,
+    x: f32,
+    y: f32,
+    action: AppAction,
+    /// The press started on a list that can scroll, so vertical movement becomes a drag.
+    on_scroll_list: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Drag {
+    None,
+    Logs,
+    List,
+}
+
+/// Turns pointer, wheel and key events into app actions and list scrolling.
+struct GuiInput {
+    press: Option<Press>,
+    drag: Drag,
+    last_x: f32,
+    last_y: f32,
+    accum_x: f32,
+    accum_y: f32,
+}
+
+impl GuiInput {
+    fn new() -> Self {
+        Self {
+            press: None,
+            drag: Drag::None,
+            last_x: 0.0,
+            last_y: 0.0,
+            accum_x: 0.0,
+            accum_y: 0.0,
+        }
+    }
+
+    fn start_drag(&mut self, drag: Drag, x: f32, y: f32) {
+        self.press = None;
+        self.drag = drag;
+        self.last_x = x;
+        self.last_y = y;
+        self.accum_x = 0.0;
+        self.accum_y = 0.0;
+    }
+
+    /// Handle one event. Returns the app command and whether the screen changed.
+    fn handle(
+        &mut self,
+        ev: InputEvent,
+        renderer: &mut GuiRenderer,
+        app: &mut App,
+    ) -> (AppCommand, bool) {
+        let to_px = |x: f32, y: f32| (x * renderer.width() as f32, y * renderer.height() as f32);
+        match ev {
+            InputEvent::Key(key) => {
+                let page = renderer
+                    .list_area
+                    .map_or(1, |l| l.visible.max(2) as i32 - 1);
+                let scrolled = match key.code {
+                    KeyCode::PageUp => renderer.scroll_list(page),
+                    KeyCode::PageDown => renderer.scroll_list(-page),
+                    _ => false,
+                };
+                if scrolled {
+                    (AppCommand::None, true)
+                } else {
+                    (app.handle_key(key), true)
+                }
+            }
+            InputEvent::ScrollWheel(delta) => {
+                if renderer.scroll_list(delta * 2) {
+                    (AppCommand::None, true)
+                } else {
+                    let action = AppAction::ScrollLogs((delta * 4) as i16);
+                    (app.handle_action(action), true)
+                }
+            }
+            InputEvent::PointerDown { x, y, .. } => {
+                let (px, py) = to_px(x, y);
+                let list = renderer.list_area.filter(|l| l.rect.contains(px, py));
+                self.drag = Drag::None;
+                if let Some((id, action)) = renderer.hit_test(px, py) {
+                    renderer.pressed_id = Some(id);
+                    self.press = Some(Press {
+                        id,
+                        x: px,
+                        y: py,
+                        action,
+                        on_scroll_list: list.is_some_and(|l| l.total > l.visible),
+                    });
+                    (AppCommand::None, true)
+                } else if renderer.log_area.is_some_and(|r| r.contains(px, py)) {
+                    self.start_drag(Drag::Logs, px, py);
+                    (AppCommand::None, false)
+                } else if list.is_some() {
+                    self.start_drag(Drag::List, px, py);
+                    (AppCommand::None, false)
+                } else if let Some(backdrop_act) = renderer.modal_backdrop_action.clone() {
+                    self.press = None;
+                    app.handle_action(backdrop_act);
+                    (AppCommand::None, true)
+                } else {
+                    self.press = None;
+                    (AppCommand::None, false)
+                }
+            }
+            InputEvent::PointerMove { x, y, is_mouse } => {
+                let (px, py) = to_px(x, y);
+                let drag_origin = self.press.as_ref().and_then(|p| {
+                    let far = (py - p.y).abs() >= renderer.scale() * LIST_DRAG_THRESHOLD;
+                    (p.on_scroll_list && far).then_some((p.x, p.y))
+                });
+                let mut changed = is_mouse;
+                if let Some((ox, oy)) = drag_origin {
+                    renderer.pressed_id = None;
+                    self.start_drag(Drag::List, ox, oy);
+                    changed = true;
+                }
+                if self.drag != Drag::None {
+                    self.accum_x += px - self.last_x;
+                    self.accum_y += py - self.last_y;
+                    self.last_x = px;
+                    self.last_y = py;
+                    changed |= self.apply_drag(renderer, app);
+                }
+                (AppCommand::None, changed)
+            }
+            InputEvent::PointerUp { x, y, .. } => {
+                let (px, py) = to_px(x, y);
+                renderer.pressed_id = None;
+                self.drag = Drag::None;
+                let Some(press) = self.press.take() else {
+                    return (AppCommand::None, true);
+                };
+                let moved = ((px - press.x).powi(2) + (py - press.y).powi(2)).sqrt();
+                let same_target = renderer
+                    .hit_test(px, py)
+                    .is_some_and(|(up_id, _)| up_id == press.id);
+                // Fire if still on target OR if touch lift jitter stayed within 48px.
+                if same_target || moved <= 48.0 {
+                    (dispatch_action(press.action, renderer, app), true)
+                } else {
+                    (AppCommand::None, true)
+                }
+            }
+        }
+    }
+
+    fn apply_drag(&mut self, renderer: &mut GuiRenderer, app: &mut App) -> bool {
+        let mut changed = false;
+        if self.drag == Drag::List {
+            let step = renderer.list_area.map_or(18.0, |l| l.row_h.max(1.0));
+            let rows = (self.accum_y / step) as i32;
+            if rows != 0 {
+                self.accum_y -= rows as f32 * step;
+                changed = renderer.scroll_list(rows);
+            }
+            return changed;
+        }
+
+        let step_y = 18.0;
+        let step_x = 12.0;
+        if self.accum_y.abs() >= step_y {
+            let lines = (self.accum_y / step_y) as i16;
+            self.accum_y -= lines as f32 * step_y;
+            app.handle_action(AppAction::ScrollLogs(lines));
+            changed = true;
+        }
+        if !app.log_wrap && self.accum_x.abs() >= step_x {
+            // Dragging finger left (dx < 0) scrolls right into the line.
+            let cols = (-self.accum_x / step_x) as i16 * 2;
+            self.accum_x += (cols as f32 / 2.0) * step_x;
+            app.handle_action(AppAction::ScrollLogsX(cols));
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// Run a button action. While a list is on screen, the log scroll buttons scroll that list.
+fn dispatch_action(action: AppAction, renderer: &mut GuiRenderer, app: &mut App) -> AppCommand {
+    let scrolled = match action {
+        AppAction::ScrollLogs(rows) => renderer.scroll_list(i32::from(rows)),
+        AppAction::ScrollLogsToBottom => renderer.scroll_list(i32::MAX),
+        _ => false,
+    };
+    if scrolled {
+        AppCommand::None
+    } else {
+        app.handle_action(action)
     }
 }
 
@@ -2259,31 +2640,25 @@ pub fn run_framebuffer_gui(
         });
     }
 
-    let mut dirty = true;
+    let mut redraw = RedrawGate::new();
     let mut last_tick = Instant::now();
-    let mut dragging_logs = false;
-    let mut drag_last_x = 0.0f32;
-    let mut drag_last_y = 0.0f32;
-    let mut drag_accum_x = 0.0f32;
-    let mut drag_accum_y = 0.0f32;
-    let mut pressed_down: Option<(u32, f32, f32, AppAction)> = None;
+    let mut input = GuiInput::new();
     let mut pending_power: Option<PowerAction> = None;
 
     loop {
         while let Ok(ev) = rx.try_recv() {
+            redraw.note_runner_event(&ev);
             app.apply_runner_event(ev);
-            dirty = true;
         }
 
         if app.mode == AppMode::Running && last_tick.elapsed() >= Duration::from_secs(1) {
-            dirty = true;
+            redraw.urgent = true;
             last_tick = Instant::now();
         }
 
-        if dirty {
+        if redraw.take_due(Instant::now()) {
             renderer.render(app, evdev.mouse_cursor());
             fb.present_rgba(renderer.data());
-            dirty = false;
         }
 
         let events = evdev.poll();
@@ -2294,92 +2669,8 @@ pub fn run_framebuffer_gui(
 
         let mut exit_loop = false;
         for ev in events {
-            let cmd = match ev {
-                InputEvent::Key(key) => {
-                    dirty = true;
-                    app.handle_key(key)
-                }
-                InputEvent::ScrollWheel(delta) => {
-                    dirty = true;
-                    app.handle_action(AppAction::ScrollLogs((delta * 4) as i16))
-                }
-                InputEvent::PointerDown { x, y, .. } => {
-                    let px = x * renderer.width() as f32;
-                    let py = y * renderer.height() as f32;
-                    if let Some((id, action)) = renderer.hit_test(px, py) {
-                        renderer.pressed_id = Some(id);
-                        pressed_down = Some((id, px, py, action));
-                        dragging_logs = false;
-                        dirty = true;
-                    } else if renderer.log_area.is_some_and(|r| r.contains(px, py)) {
-                        pressed_down = None;
-                        dragging_logs = true;
-                        drag_last_x = px;
-                        drag_last_y = py;
-                        drag_accum_x = 0.0;
-                        drag_accum_y = 0.0;
-                    } else if let Some(backdrop_act) = renderer.modal_backdrop_action.clone() {
-                        pressed_down = None;
-                        dirty = true;
-                        app.handle_action(backdrop_act);
-                    }
-                    AppCommand::None
-                }
-                InputEvent::PointerMove { x, y, is_mouse } => {
-                    let px = x * renderer.width() as f32;
-                    let py = y * renderer.height() as f32;
-                    if is_mouse {
-                        dirty = true;
-                    }
-                    if dragging_logs {
-                        let dx = px - drag_last_x;
-                        let dy = py - drag_last_y;
-                        drag_last_x = px;
-                        drag_last_y = py;
-                        drag_accum_x += dx;
-                        drag_accum_y += dy;
-                        let step_y = 18.0;
-                        let step_x = 12.0;
-                        if drag_accum_y.abs() >= step_y {
-                            let lines = (drag_accum_y / step_y) as i16;
-                            drag_accum_y -= lines as f32 * step_y;
-                            dirty = true;
-                            app.handle_action(AppAction::ScrollLogs(lines));
-                        }
-                        if !app.log_wrap && drag_accum_x.abs() >= step_x {
-                            // Dragging finger left (dx < 0) scrolls right into the line.
-                            let cols = (-drag_accum_x / step_x) as i16 * 2;
-                            drag_accum_x += (cols as f32 / 2.0) * step_x;
-                            dirty = true;
-                            app.handle_action(AppAction::ScrollLogsX(cols));
-                        }
-                        AppCommand::None
-                    } else {
-                        AppCommand::None
-                    }
-                }
-                InputEvent::PointerUp { x, y, .. } => {
-                    let px = x * renderer.width() as f32;
-                    let py = y * renderer.height() as f32;
-                    renderer.pressed_id = None;
-                    dragging_logs = false;
-                    dirty = true;
-                    if let Some((down_id, down_x, down_y, down_action)) = pressed_down.take() {
-                        let moved = ((px - down_x).powi(2) + (py - down_y).powi(2)).sqrt();
-                        let same_target = renderer
-                            .hit_test(px, py)
-                            .is_some_and(|(up_id, _)| up_id == down_id);
-                        // Fire if still on target OR if touch lift jitter stayed within 48px.
-                        if same_target || moved <= 48.0 {
-                            app.handle_action(down_action)
-                        } else {
-                            AppCommand::None
-                        }
-                    } else {
-                        AppCommand::None
-                    }
-                }
-            };
+            let (cmd, changed) = input.handle(ev, &mut renderer, app);
+            redraw.urgent |= changed;
 
             match cmd {
                 AppCommand::None => {}
@@ -2391,7 +2682,7 @@ pub fn run_framebuffer_gui(
                     thread::spawn(move || {
                         run_linux_suite(req, Some(tx_clone));
                     });
-                    dirty = true;
+                    redraw.urgent = true;
                 }
                 AppCommand::ExecutePower(action) => {
                     let msg = match action {
@@ -2425,7 +2716,8 @@ pub fn run_framebuffer_gui(
 /// Render sample PNG screenshots of every GUI state for offline visual verification.
 pub fn render_demo_screenshots(out_dir: &Path, width: u32, height: u32) -> io::Result<()> {
     use crate::config::BurnstickConfig;
-    use crate::hardware::{ComponentInventory, HardwareInfo};
+    use crate::hardware::{ComponentInventory, FanReading, HardwareInfo, TempSensorReading};
+    use crate::iso_boot::BootImageEntry;
     use crate::runner::RunSummary;
 
     std::fs::create_dir_all(out_dir)?;
@@ -2504,5 +2796,245 @@ pub fn render_demo_screenshots(out_dir: &Path, width: u32, height: u32) -> io::R
     renderer.render(&app, None);
     renderer.save_png(&out_dir.join("05-final-report.png"))?;
 
+    app.telemetry.cpu_usage_pct = Some(99);
+    app.telemetry.fans = vec![FanReading {
+        device: "nct6775".to_string(),
+        label: "fan1".to_string(),
+        rpm: 0,
+    }];
+    app.telemetry.temps = (1..=30)
+        .map(|i| TempSensorReading {
+            device: "nvme".to_string(),
+            label: format!("Sensor {i}"),
+            temp_c: 40 + i,
+        })
+        .collect();
+    app.telemetry.fallback_temp = app.telemetry.temps.last().cloned();
+    app.max_temp_c = None;
+    app.show_sensors = true;
+    renderer.render(&app, None);
+    renderer.scroll_list(-30);
+    renderer.render(&app, None);
+    renderer.save_png(&out_dir.join("06-sensors.png"))?;
+
+    app.mode = AppMode::BootIsos;
+    app.iso_entries = (1..=30)
+        .map(|i| BootImageEntry {
+            name: format!("image-{i:02}.iso"),
+            rel_path: format!("/isos/image-{i:02}.iso"),
+            size_bytes: 3 << 30,
+        })
+        .collect();
+    app.selected_iso = 12;
+    app.status_message = "Found 30 bootable image(s).".to_string();
+    renderer.render(&app, None);
+    renderer.save_png(&out_dir.join("07-boot-isos.png"))?;
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::BurnstickConfig;
+    use crate::hardware::{FanReading, HardwareInfo, TempSensorReading};
+    use crate::iso_boot::BootImageEntry;
+
+    fn app_in(mode: AppMode) -> App {
+        let dir = std::env::temp_dir();
+        let cfg = BurnstickConfig::default();
+        let mut app = App::new(HardwareInfo::default(), &cfg, dir.clone(), dir);
+        app.mode = mode;
+        app
+    }
+
+    fn app_with_isos(count: usize) -> App {
+        let mut app = app_in(AppMode::BootIsos);
+        app.iso_entries = (0..count)
+            .map(|i| BootImageEntry {
+                name: format!("image-{i:02}.iso"),
+                rel_path: format!("/image-{i:02}.iso"),
+                size_bytes: 1 << 30,
+            })
+            .collect();
+        app
+    }
+
+    fn temp(device: &str, temp_c: i32) -> TempSensorReading {
+        TempSensorReading {
+            device: device.to_string(),
+            label: "temp1".to_string(),
+            temp_c,
+        }
+    }
+
+    /// Rows of the ISO list on screen: ISO index and centre point.
+    fn visible_isos(r: &GuiRenderer) -> Vec<(usize, f32, f32)> {
+        r.hit_targets
+            .iter()
+            .filter_map(|t| match t.action {
+                AppAction::SelectIso(idx) => {
+                    Some((idx, t.rect.x + t.rect.w * 0.5, t.rect.y + t.rect.h * 0.5))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Press at the first point, move through the others and release at the last one.
+    fn touch(r: &mut GuiRenderer, app: &mut App, points: &[(f32, f32)]) {
+        let mut input = GuiInput::new();
+        let norm = |p: (f32, f32)| (p.0 / r.width() as f32, p.1 / r.height() as f32);
+        let points: Vec<(f32, f32)> = points.iter().map(|&p| norm(p)).collect();
+        let is_mouse = false;
+        let (x, y) = points[0];
+        input.handle(InputEvent::PointerDown { x, y, is_mouse }, r, app);
+        for &(x, y) in &points[1..] {
+            input.handle(InputEvent::PointerMove { x, y, is_mouse }, r, app);
+        }
+        let (x, y) = points[points.len() - 1];
+        input.handle(InputEvent::PointerUp { x, y, is_mouse }, r, app);
+        r.render(app, None);
+    }
+
+    #[test]
+    fn dragging_reaches_every_iso_and_does_not_select() {
+        let mut app = app_with_isos(30);
+        let mut r = GuiRenderer::new(640, 400);
+        r.render(&app, None);
+        let rows = visible_isos(&r);
+        assert!(rows.len() < 30);
+        let (top, bottom) = (rows[0], rows[rows.len() - 1]);
+
+        for _ in 0..10 {
+            let mid = (bottom.1, (top.2 + bottom.2) * 0.5);
+            touch(
+                &mut r,
+                &mut app,
+                &[(bottom.1, bottom.2), mid, (top.1, top.2)],
+            );
+        }
+        assert_eq!(app.selected_iso, 0, "a drag must not select a row");
+        let last = *visible_isos(&r).last().unwrap();
+        assert_eq!(last.0, 29);
+
+        touch(&mut r, &mut app, &[(last.1, last.2)]);
+        assert_eq!(app.selected_iso, 29);
+    }
+
+    #[test]
+    fn tapping_the_first_visible_iso_selects_it_and_keeps_the_scroll() {
+        let mut app = app_with_isos(30);
+        app.selected_iso = 29;
+        let mut r = GuiRenderer::new(640, 400);
+        r.render(&app, None);
+        let first = visible_isos(&r)[0];
+        assert!(first.0 > 0);
+        // Finger jitter below the drag threshold is still a tap.
+        touch(
+            &mut r,
+            &mut app,
+            &[(first.1, first.2), (first.1, first.2 + 6.0)],
+        );
+        assert_eq!(app.selected_iso, first.0);
+        assert_eq!(visible_isos(&r)[0].0, first.0);
+    }
+
+    #[test]
+    fn selection_scrolls_into_view_only_when_it_changes() {
+        let mut scroll = ListScroll::default();
+        assert_eq!(scroll.layout(30, 8, Some(0)), 0..8);
+        assert_eq!(scroll.layout(30, 8, Some(8)), 1..9);
+        scroll.first = 20;
+        assert_eq!(scroll.layout(30, 8, Some(8)), 20..28);
+        assert_eq!(scroll.layout(30, 8, Some(7)), 7..15);
+        assert_eq!(scroll.layout(3, 8, Some(2)), 0..3);
+        assert_eq!(scroll.layout(0, 8, None), 0..0);
+    }
+
+    #[test]
+    fn long_sensor_list_scrolls_by_drag_button_and_key() {
+        let mut app = app_in(AppMode::Running);
+        app.show_sensors = true;
+        app.telemetry.temps = (0..60).map(|i| temp("jc42", 30 + i % 20)).collect();
+        let mut r = GuiRenderer::new(640, 400);
+        r.render(&app, None);
+        let area = r.list_area.expect("the sensor list is scrollable");
+        assert!(area.total == 60 && area.visible < 60);
+
+        let x = area.rect.x + 40.0;
+        let y = area.rect.y + area.rect.h - 10.0;
+        touch(&mut r, &mut app, &[(x, y), (x, y - area.row_h * 3.0 - 1.0)]);
+        assert_eq!(r.sensor_scroll.first, 3);
+
+        dispatch_action(AppAction::ScrollLogs(-8), &mut r, &mut app);
+        assert_eq!(r.sensor_scroll.first, 11);
+        assert_eq!(app.items[app.selected_index].scroll_offset, 0);
+
+        for _ in 0..20 {
+            let key = InputEvent::Key(KeyCode::PageDown.into());
+            GuiInput::new().handle(key, &mut r, &mut app);
+        }
+        assert_eq!(r.sensor_scroll.first, 60 - area.visible);
+        dispatch_action(AppAction::ScrollLogsToBottom, &mut r, &mut app);
+        assert_eq!(r.sensor_scroll.first, 0);
+
+        // Back in the log view, the same actions scroll the log.
+        app.show_sensors = false;
+        r.render(&app, None);
+        dispatch_action(AppAction::ScrollLogs(5), &mut r, &mut app);
+        assert_eq!(app.items[app.selected_index].scroll_offset, 5);
+    }
+
+    #[test]
+    fn fallback_temperature_and_stopped_fan_are_labelled() {
+        let mut app = app_in(AppMode::Running);
+        app.telemetry.cpu_usage_pct = Some(99);
+        app.telemetry.cpu_freq_mhz = Some(4500);
+        app.telemetry.fallback_temp = Some(temp("nvme", 48));
+        let (label, value) = cpu_tile(&app);
+        assert_eq!(label, "CPU LOAD · NVMe TEMP");
+        assert_eq!(value, "99% · 48 C");
+
+        app.max_temp_c = Some(70);
+        app.telemetry.fallback_temp = None;
+        let (label, value) = cpu_tile(&app);
+        assert_eq!(label, "CPU (4500 MHz)");
+        assert_eq!(value, "99% · 70 C");
+
+        app.telemetry.fans = vec![FanReading {
+            device: "nct6775".to_string(),
+            label: "fan1".to_string(),
+            rpm: 0,
+        }];
+        let fan = sensor_rows(&app).pop().unwrap();
+        assert_eq!(fan.1, "0 RPM (stopped)");
+        assert_eq!(fan.2, WARN);
+    }
+
+    #[test]
+    fn streaming_logs_redraw_five_times_a_second_and_input_at_once() {
+        let line = RunnerEvent::LogLine {
+            tool: TestTool::MemTest86Plus,
+            line: "Stats: ok".to_string(),
+        };
+        let start = Instant::now();
+        let mut gate = RedrawGate::new();
+        assert!(gate.take_due(start));
+        // 100 log lines in one second.
+        let frames = (1..=100)
+            .filter(|i| {
+                gate.note_runner_event(&line);
+                gate.take_due(start + Duration::from_millis(i * 10))
+            })
+            .count();
+        assert_eq!(frames, 5);
+
+        let now = start + Duration::from_millis(1001);
+        gate.note_runner_event(&line);
+        assert!(!gate.take_due(now));
+        gate.urgent = true;
+        assert!(gate.take_due(now));
+        assert!(!gate.take_due(now + Duration::from_secs(5)));
+    }
 }
