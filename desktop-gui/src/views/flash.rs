@@ -1,11 +1,17 @@
-use crate::state::{AppState, SelectedDrive};
+use crate::state::{AppState, DriveOp, FlashAction, FlashPlan, SelectedDrive};
 use crate::theme::{
-    accent, bg_selected, bg_surface_alt, danger, danger_bg, h_divider, kv_item, labeled_input,
-    mono, part_burnboot, part_burnlog, part_ventoy, part_vtoyefi, pill, primary_button, sans,
-    sans_semi, secondary_button, section_title, success, success_bg, text_muted, text_primary,
-    text_secondary, toggle_row, v_divider, warn, warn_bg, wrapped_banner, wrapped_text,
+    accent, bg_selected, bg_surface, bg_surface_alt, border_strong, danger, danger_bg,
+    danger_button, h_divider, kv_item, labeled_input, mono, part_burnboot, part_burnlog,
+    part_ventoy, part_vtoyefi, pill, primary_button, sans, sans_semi, secondary_button,
+    section_title, success, success_bg, text_muted, text_primary, text_secondary, toggle_row,
+    v_divider, warn, warn_bg, wrapped_banner, wrapped_text,
 };
 use rune::{col, el, row, text, Color, El, ScrollSpec};
+
+/// The Ventoy partition is exFAT, so it holds ISO files larger than the 4 GiB FAT32 limit.
+const VENTOY_SEGMENT: &str = "Ventoy exFAT";
+const VENTOY_NAME: &str = "1. Ventoy (exFAT)";
+const VENTOY_DESCRIPTION: &str = "Copy ISO files here, including files over 4 GiB";
 
 /// Flash USB view operating exclusively on `drive` (no duplicate drive picker).
 pub fn view(s: &AppState, drive: &SelectedDrive) -> El {
@@ -25,7 +31,7 @@ pub fn view(s: &AppState, drive: &SelectedDrive) -> El {
         .clip_x()
         .padding(24.0)
         .gap(18.0)
-        .child(options_section(s))
+        .child(options_section(s, drive))
         .child(h_divider())
         .child(flash_action_section(s, drive));
 
@@ -124,7 +130,7 @@ fn partition_preview_section(s: &AppState, drive: &SelectedDrive) -> El {
 
     if s.install_ventoy {
         bar = bar
-            .child(partition_segment("Ventoy exFAT", part_ventoy(), 3.2))
+            .child(partition_segment(VENTOY_SEGMENT, part_ventoy(), 3.2))
             .child(partition_segment("VTOYEFI", part_vtoyefi(), 0.9))
             .child(partition_segment("BURNBOOT", part_burnboot(), 1.15))
             .child(partition_segment("BURNLOG", part_burnlog(), 1.15));
@@ -139,9 +145,9 @@ fn partition_preview_section(s: &AppState, drive: &SelectedDrive) -> El {
         rows = rows
             .child(partition_row(
                 part_ventoy(),
-                "1. Ventoy (exFAT)",
+                VENTOY_NAME,
                 ventoy_size_label,
-                "Bootable Windows, Linux, and rescue ISOs",
+                VENTOY_DESCRIPTION,
             ))
             .child(h_divider())
             .child(partition_row(
@@ -242,7 +248,7 @@ fn partition_row(color: Color, name: &str, size: String, desc: &str) -> El {
         .child(text(size).font(mono(11.5)).color(text_muted()))
 }
 
-fn options_section(s: &AppState) -> El {
+fn options_section(s: &AppState, drive: &SelectedDrive) -> El {
     let mut c = col()
         .w_full()
         .min_w(0.0)
@@ -305,10 +311,124 @@ fn options_section(s: &AppState) -> El {
             |s: &mut AppState| &mut s.image_override,
         ));
 
+    if !drive.removable {
+        c = c
+            .child(h_divider())
+            .child(allow_non_removable_row("toggle-allow-non-removable", s));
+    }
+
     c
 }
 
+/// Explicit override for a target that is not a listed removable USB drive.
+pub fn allow_non_removable_row(key: &'static str, s: &AppState) -> El {
+    toggle_row(
+        key,
+        "Allow non-removable target",
+        "This path is not a listed removable USB drive. It can be a system disk. Turn this on only for a disk image or a drive that you have checked.",
+        s.allow_non_removable,
+        |s: &mut AppState| s.allow_non_removable = !s.allow_non_removable,
+    )
+}
+
+/// Modal that names the drive and the exact effect before anything is written.
+pub fn confirm_dialog(plan: &FlashPlan) -> El {
+    let drive = &plan.drive;
+    let action = plan.action;
+    let capacity = drive
+        .human_size()
+        .unwrap_or_else(|| "Unknown capacity".to_string());
+    let (fg, bg) = if action.erases_disk() || action == FlashAction::LayoutUnreadable {
+        (danger(), danger_bg())
+    } else {
+        (warn(), warn_bg())
+    };
+    let confirm = if action.erases_disk() {
+        "Erase and Flash"
+    } else {
+        "Flash Drive"
+    };
+
+    let mut dialog = col()
+        .key("flash-confirm-dialog")
+        .role("alertdialog")
+        .label("Confirm flash")
+        .modal(false, |s: &mut AppState| s.cancel_flash())
+        .w(520.0)
+        .min_w(0.0)
+        .clip_x()
+        .padding(22.0)
+        .gap(14.0)
+        .radius(12.0)
+        .fill(bg_surface())
+        .border(1.0, border_strong())
+        .child(section_title("Flash this drive?", None))
+        .child(confirm_fact("MODEL", &drive.model))
+        .child(confirm_fact("SIZE", &capacity))
+        .child(confirm_fact("PATH", &drive.path))
+        .child(wrapped_banner(
+            Some("flash-confirm-action"),
+            format!("{}. {}", action.title(), action.detail()),
+            fg,
+            bg,
+            0.35,
+        ));
+    if !drive.removable {
+        dialog = dialog.child(wrapped_banner(
+            Some("flash-confirm-non-removable"),
+            "This target is not a listed removable USB drive. Check that it is not a system disk."
+                .into(),
+            danger(),
+            danger_bg(),
+            0.35,
+        ));
+    }
+    let dialog = dialog.child(
+        row()
+            .w_full()
+            .justify_end()
+            .center_y()
+            .gap(10.0)
+            .child(secondary_button(
+                "flash-confirm-cancel",
+                "Cancel",
+                false,
+                |s: &mut AppState| s.cancel_flash(),
+            ))
+            .child(danger_button(
+                "flash-confirm-accept",
+                confirm,
+                |s: &mut AppState| s.confirm_flash(),
+            )),
+    );
+
+    el().key("flash-confirm-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(0.6))
+        .center()
+        .child(dialog)
+}
+
+/// One labelled value. It wraps, because the user must see the full path.
+fn confirm_fact(label: &'static str, value: &str) -> El {
+    col()
+        .w_full()
+        .min_w(0.0)
+        .clip_x()
+        .gap(2.0)
+        .child(
+            text(label)
+                .font(sans_semi(10.5))
+                .color(text_muted())
+                .truncate(),
+        )
+        .child(wrapped_text(value, mono(13.0), text_primary()))
+}
+
 fn flash_action_section(s: &AppState, drive: &SelectedDrive) -> El {
+    let job = s.job(drive);
+    let flashing = job.is_running(DriveOp::Flash);
+    let ejecting = job.is_running(DriveOp::Eject);
     let mut c = col().w_full().min_w(0.0).clip_x().gap(12.0).child(
         row()
             .w_full()
@@ -334,7 +454,7 @@ fn flash_action_section(s: &AppState, drive: &SelectedDrive) -> El {
                         if s.wipe_disk {
                             "Whole disk will be erased and rewritten."
                         } else {
-                            "Keeps existing GPT partitions if >= 520 MiB free space exists."
+                            "Keeps existing GPT partitions if they leave room. You confirm the action first."
                         },
                         sans(11.5),
                         if s.wipe_disk {
@@ -346,17 +466,17 @@ fn flash_action_section(s: &AppState, drive: &SelectedDrive) -> El {
             )
             .child(primary_button(
                 "flash-start-button",
-                if s.flash_busy {
-                    "Flashing..."
-                } else {
-                    "Flash USB Drive"
+                match job.active {
+                    Some(DriveOp::Flash) => "Flashing...",
+                    Some(_) => "Drive busy...",
+                    None => "Flash USB Drive",
                 },
-                s.flash_busy,
-                |s: &mut AppState| s.start_flash(),
+                job.active.is_some(),
+                |s: &mut AppState| s.request_flash(),
             )),
     );
 
-    if let Some(err) = &s.flash_error {
+    if let Some(err) = &job.flash_error {
         c = c.child(wrapped_banner(
             Some("flash-error-banner"),
             format!("Flash failed: {err}"),
@@ -372,8 +492,8 @@ fn flash_action_section(s: &AppState, drive: &SelectedDrive) -> El {
                 |s: &mut AppState| s.open_macos_privacy_settings(),
             )));
         }
-    } else if let Some(status) = &s.flash_status {
-        let (fg, bg) = if s.flash_busy {
+    } else if let Some(status) = &job.flash_status {
+        let (fg, bg) = if flashing {
             (warn(), warn_bg())
         } else {
             (success(), success_bg())
@@ -387,8 +507,8 @@ fn flash_action_section(s: &AppState, drive: &SelectedDrive) -> El {
         ));
     }
 
-    if s.flash_completed && !s.flash_busy && s.flash_error.is_none() {
-        let ejected = s
+    if job.flash_completed && !flashing && job.flash_error.is_none() {
+        let ejected = job
             .eject_status
             .as_deref()
             .is_some_and(|m| m.starts_with("Safe to unplug"));
@@ -417,20 +537,20 @@ fn flash_action_section(s: &AppState, drive: &SelectedDrive) -> El {
                 )
                 .child(secondary_button(
                     "flash-eject-button",
-                    if s.eject_busy {
+                    if ejecting {
                         "Ejecting..."
                     } else if ejected {
                         "Ejected"
                     } else {
                         "Eject Drive Now"
                     },
-                    s.eject_busy || ejected,
+                    job.active.is_some() || ejected,
                     |s: &mut AppState| s.start_eject(),
                 )),
         );
     }
 
-    if let Some(err) = &s.eject_error {
+    if let Some(err) = &job.eject_error {
         c = c.child(wrapped_banner(
             Some("flash-eject-error-banner"),
             format!("Eject failed: {err}"),
@@ -438,8 +558,8 @@ fn flash_action_section(s: &AppState, drive: &SelectedDrive) -> El {
             danger_bg(),
             0.35,
         ));
-    } else if let Some(msg) = &s.eject_status {
-        let (fg, bg) = if s.eject_busy {
+    } else if let Some(msg) = &job.eject_status {
+        let (fg, bg) = if ejecting {
             (warn(), warn_bg())
         } else {
             (success(), success_bg())
@@ -453,7 +573,7 @@ fn flash_action_section(s: &AppState, drive: &SelectedDrive) -> El {
         ));
     }
 
-    if s.flash_status.is_none() && s.flash_error.is_none() {
+    if job.flash_status.is_none() && job.flash_error.is_none() {
         c = c.child(wrapped_text(
             "Flashing runs in the background and verifies the GPT header after sync.",
             sans(11.5),
@@ -462,4 +582,16 @@ fn flash_action_section(s: &AppState, drive: &SelectedDrive) -> El {
     }
 
     c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ventoy_labels_name_exfat_and_iso_storage() {
+        assert!(VENTOY_SEGMENT.contains("exFAT"));
+        assert!(VENTOY_NAME.contains("Ventoy") && VENTOY_NAME.contains("exFAT"));
+        assert!(VENTOY_DESCRIPTION.contains("ISO") && VENTOY_DESCRIPTION.contains("4 GiB"));
+    }
 }

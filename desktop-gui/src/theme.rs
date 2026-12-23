@@ -306,6 +306,25 @@ pub fn primary_button<S: 'static>(
     }
 }
 
+/// Button for an action that destroys data.
+pub fn danger_button<S: 'static>(
+    key: &'static str,
+    label: impl Into<String>,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .focusable(true)
+        .px(16.0)
+        .h(34.0)
+        .radius(7.0)
+        .center()
+        .fill(danger())
+        .on_press(on_press)
+        .child(text(label.into()).font(sans_semi(12.5)).color(bg_app()))
+}
+
 pub fn secondary_button<S: 'static>(
     key: &'static str,
     label: impl Into<String>,

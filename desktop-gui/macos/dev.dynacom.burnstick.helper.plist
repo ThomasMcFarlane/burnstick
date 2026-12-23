@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Not bundled yet. See README.md in this directory. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.dynacom.burnstick.helper</string>
+  <key>BundleProgram</key>
+  <string>Contents/MacOS/burnstick-helper</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>dev.dynacom.burnstick</string>
+  </array>
+  <key>MachServices</key>
+  <dict>
+    <key>dev.dynacom.burnstick.helper</key>
+    <true/>
+  </dict>
+</dict>
+</plist>

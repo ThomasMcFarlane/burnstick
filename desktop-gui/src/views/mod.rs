@@ -7,8 +7,9 @@ pub mod updates;
 use crate::state::{AppState, SelectedDrive, Tab};
 use crate::theme::{
     accent, accent_solid, bg_app, bg_header, bg_selected, bg_surface, bg_surface_alt,
-    border_strong, border_subtle, h_divider, mono, sans_med, sans_semi, text_muted, text_primary,
-    text_secondary,
+    border_strong, border_subtle, danger, danger_bg, h_divider, mono, sans_med, sans_semi,
+    secondary_button, success, success_bg, text_muted, text_primary, text_secondary,
+    wrapped_banner,
 };
 use rune::{col, el, row, text, Cx, El, SurfaceFit};
 
@@ -33,21 +34,64 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         }
     };
 
-    col()
+    let mut root = col()
         .w_full()
         .h_full()
         .fill(bg_app())
         .child(header(s, left_pad, right_pad))
-        .child(h_divider())
+        .child(h_divider());
+    if let Some(notice) = &s.background_notice {
+        root = root.child(background_notice(notice));
+    }
+    root = root.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .min_w(0.0)
+            .clip_x()
+            .child(body),
+    );
+    if let Some(plan) = &s.flash_confirm {
+        root = root.child(flash::confirm_dialog(plan));
+    }
+    root
+}
+
+/// Result of an operation on a drive that the user no longer has selected.
+fn background_notice(notice: &Result<String, String>) -> El {
+    let (message, fg, bg) = match notice {
+        Ok(message) => (message, success(), success_bg()),
+        Err(message) => (message, danger(), danger_bg()),
+    };
+    row()
+        .w_full()
+        .min_w(0.0)
+        .clip_x()
+        .px(24.0)
+        .py(10.0)
+        .gap(12.0)
+        .center_y()
         .child(
             col()
-                .w_full()
                 .grow(1.0)
-                .min_h(0.0)
+                .shrink()
                 .min_w(0.0)
                 .clip_x()
-                .child(body),
+                .child(wrapped_banner(
+                    Some("background-notice"),
+                    message.clone(),
+                    fg,
+                    bg,
+                    0.35,
+                )),
         )
+        .child(secondary_button(
+            "background-notice-dismiss",
+            "Dismiss",
+            false,
+            |s: &mut AppState| s.background_notice = None,
+        ))
 }
 
 fn header(s: &AppState, left_pad: f32, right_pad: f32) -> El {

@@ -2,6 +2,7 @@ use burnstick::config::{BurnstickConfig, Profile};
 use burnstick::devices::{list_removable_devices, BlockDevice};
 use burnstick::doctor::inspect_doctor_report;
 use burnstick::flash::{reconfigure_stick, run_flash, FlashOptions, ReconfigureOptions};
+use burnstick::gpt_fat::{detect_gpt_free_space, MIN_GPT_FREE_SPACE_BYTES};
 use burnstick::logs::{
     load_machine_reports, BoardInfo, ComponentInventory, CpuInfo, DimmInfo, HeartbeatSample,
     MachineInfo, MachineReport, MemtestResult, RunReport, RunSummary, StageResult,
@@ -11,6 +12,7 @@ use burnstick::updater::{
     ReleaseChannel, TargetKind, UpdateInfo,
 };
 use rune::{Image, ImageCache, TextEdit, Waker};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -43,14 +45,33 @@ pub enum YcruncherAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectedDrive {
     pub path: String,
+    /// Identity of the drive for job tracking. Aliases of one drive share a key.
+    pub key: String,
     pub model: String,
     pub size_bytes: Option<u64>,
     pub removable: bool,
 }
 
+/// Map aliases of one drive (`/dev/rdisk4`, `/dev/disk/by-id/...`) to a single key.
+fn drive_key(path: &str) -> String {
+    let path = match path.strip_prefix("/dev/rdisk") {
+        Some(rest) => format!("/dev/disk{rest}"),
+        None => path.to_string(),
+    };
+    let resolved = std::fs::canonicalize(&path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or(path);
+    if cfg!(windows) {
+        resolved.to_ascii_lowercase()
+    } else {
+        resolved
+    }
+}
+
 impl SelectedDrive {
     pub fn from_device(dev: BlockDevice) -> Self {
         Self {
+            key: drive_key(&dev.path),
             path: dev.path,
             model: dev.model,
             size_bytes: Some(dev.size_bytes),
@@ -70,6 +91,7 @@ impl SelectedDrive {
             .map(|n| n.to_string())
             .unwrap_or_else(|| path.clone());
         Self {
+            key: drive_key(&path),
             path,
             model: label,
             size_bytes: meta_size,
@@ -89,13 +111,198 @@ impl SelectedDrive {
     }
 }
 
+/// An operation that needs exclusive use of a drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveOp {
+    Flash,
+    Reconfigure,
+    Eject,
+    Doctor,
+}
+
+impl DriveOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            DriveOp::Flash => "Flash",
+            DriveOp::Reconfigure => "Reconfigure",
+            DriveOp::Eject => "Eject",
+            DriveOp::Doctor => "Doctor check",
+        }
+    }
+}
+
+/// Progress and results of the operations on one drive.
+#[derive(Debug, Default)]
+pub struct DriveJob {
+    /// The operation that holds this drive. Only one can run at a time.
+    pub active: Option<DriveOp>,
+    pub flash_completed: bool,
+    pub flash_status: Option<String>,
+    pub flash_error: Option<String>,
+    pub eject_status: Option<String>,
+    pub eject_error: Option<String>,
+    pub reconf_status: Option<String>,
+    pub reconf_error: Option<String>,
+    pub doctor_report: Option<String>,
+    pub doctor_error: Option<String>,
+}
+
+static IDLE_JOB: DriveJob = DriveJob {
+    active: None,
+    flash_completed: false,
+    flash_status: None,
+    flash_error: None,
+    eject_status: None,
+    eject_error: None,
+    reconf_status: None,
+    reconf_error: None,
+    doctor_report: None,
+    doctor_error: None,
+};
+
+impl DriveJob {
+    pub fn is_running(&self, op: DriveOp) -> bool {
+        self.active == Some(op)
+    }
+
+    fn begin(&mut self, op: DriveOp, status: String) {
+        self.active = Some(op);
+        if op == DriveOp::Flash {
+            self.flash_completed = false;
+            self.eject_status = None;
+            self.eject_error = None;
+        }
+        self.set_result(op, Ok(status));
+    }
+
+    fn finish(&mut self, op: DriveOp, result: Result<String, String>) {
+        self.active = None;
+        if op == DriveOp::Flash {
+            self.flash_completed = result.is_ok();
+        }
+        self.set_result(op, result);
+    }
+
+    fn set_result(&mut self, op: DriveOp, result: Result<String, String>) {
+        let (status, error) = match op {
+            DriveOp::Flash => (&mut self.flash_status, &mut self.flash_error),
+            DriveOp::Reconfigure => (&mut self.reconf_status, &mut self.reconf_error),
+            DriveOp::Eject => (&mut self.eject_status, &mut self.eject_error),
+            DriveOp::Doctor => (&mut self.doctor_report, &mut self.doctor_error),
+        };
+        (*status, *error) = match result {
+            Ok(message) => (Some(message), None),
+            Err(message) => (None, Some(message)),
+        };
+    }
+}
+
+/// What a flash will do to the partitions that are on the target now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashAction {
+    /// The user turned on "Wipe whole disk".
+    EraseRequested,
+    /// The disk has no layout that Burnstick can keep.
+    EraseRequired,
+    /// Replace the existing BURNBOOT and BURNLOG partitions.
+    UpdateInPlace { preserved: usize },
+    /// Add BURNBOOT and BURNLOG to free space.
+    AppendPartitions { preserved: usize },
+    /// The layout cannot be read without administrator rights.
+    LayoutUnreadable,
+}
+
+impl FlashAction {
+    pub fn erases_disk(self) -> bool {
+        matches!(
+            self,
+            FlashAction::EraseRequested | FlashAction::EraseRequired
+        )
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            FlashAction::EraseRequested | FlashAction::EraseRequired => "Erase the whole disk",
+            FlashAction::UpdateInPlace { .. } => "Update Burnstick in place",
+            FlashAction::AppendPartitions { .. } => "Add Burnstick to free space",
+            FlashAction::LayoutUnreadable => "Disk layout unknown: all data is at risk",
+        }
+    }
+
+    pub fn detail(self) -> String {
+        match self {
+            FlashAction::EraseRequested => {
+                "Every partition and file on this drive will be permanently erased.".into()
+            }
+            FlashAction::EraseRequired => {
+                "This drive has no GPT layout with room for Burnstick, so it cannot be updated in place. Every partition and file on it will be permanently erased.".into()
+            }
+            FlashAction::UpdateInPlace { preserved } => format!(
+                "BURNBOOT and BURNLOG will be updated. {preserved} other partition(s) will be kept."
+            ),
+            FlashAction::AppendPartitions { preserved } => format!(
+                "BURNBOOT and BURNLOG will be added to free space. {preserved} existing partition(s) will be kept."
+            ),
+            FlashAction::LayoutUnreadable => {
+                "Burnstick cannot read this drive without administrator rights. Existing partitions are kept only if the drive has a valid GPT layout with enough room. Continue only if you can lose everything on it.".into()
+            }
+        }
+    }
+}
+
+/// Work out what a flash will do to `path`, without writing to it.
+fn inspect_flash_action(path: &Path, wipe: bool) -> Result<FlashAction, String> {
+    match std::fs::File::open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("{} does not exist.", path.display()));
+        }
+        _ if wipe => return Ok(FlashAction::EraseRequested),
+        Err(_) => return Ok(FlashAction::LayoutUnreadable),
+        Ok(_) => {}
+    }
+    Ok(
+        match detect_gpt_free_space(path, MIN_GPT_FREE_SPACE_BYTES) {
+            Some(info) if info.has_existing_burnstick => FlashAction::UpdateInPlace {
+                preserved: info.preserved_partitions.len(),
+            },
+            Some(info) => FlashAction::AppendPartitions {
+                preserved: info.preserved_partitions.len(),
+            },
+            None => FlashAction::EraseRequired,
+        },
+    )
+}
+
+/// A flash that waits for the user to confirm it. It holds the exact options that will run.
+pub struct FlashPlan {
+    pub drive: SelectedDrive,
+    pub action: FlashAction,
+    opts: FlashOptions,
+}
+
+impl FlashPlan {
+    /// Flash the drive, unless its layout changed after the user saw the action.
+    fn run(self) -> Result<String, String> {
+        let wipe_requested = self.action == FlashAction::EraseRequested;
+        let current = inspect_flash_action(&self.opts.device, wipe_requested)?;
+        if current != self.action {
+            return Err(format!(
+                "The layout of {} changed after you confirmed. Nothing was written. Start again and review the new action.",
+                self.drive.path
+            ));
+        }
+        run_flash_with_platform_auth(self.opts, &self.drive.path)
+    }
+}
+
 #[derive(Debug)]
 pub enum WorkerEvent {
     DevicesLoaded(Result<Vec<BlockDevice>, String>),
-    FlashFinished(Result<String, String>),
-    EjectFinished(Result<String, String>),
-    ReconfigureFinished(Result<String, String>),
-    DoctorFinished(Result<String, String>),
+    DriveJobFinished {
+        drive: SelectedDrive,
+        op: DriveOp,
+        result: Result<String, String>,
+    },
     ReportsLoaded {
         drive_path: String,
         result: Result<Vec<MachineReport>, String>,
@@ -120,6 +327,12 @@ pub struct AppState {
     pub devices_error: Option<String>,
     pub selected_drive: Option<SelectedDrive>,
     pub manual_device_path: TextEdit,
+    /// Explicit permission to write to a target that is not a listed removable drive.
+    pub allow_non_removable: bool,
+    /// Drive operations, keyed by [`SelectedDrive::key`].
+    pub jobs: HashMap<String, DriveJob>,
+    /// Result of an operation on a drive that is no longer selected.
+    pub background_notice: Option<Result<String, String>>,
 
     // Flash tab (scoped to selected_drive)
     pub install_ventoy: bool,
@@ -128,25 +341,13 @@ pub struct AppState {
     pub ycruncher_path: TextEdit,
     pub wipe_disk: bool,
     pub image_override: TextEdit,
-    pub flash_busy: bool,
-    pub flash_completed: bool,
-    pub flash_status: Option<String>,
-    pub flash_error: Option<String>,
-    pub eject_busy: bool,
-    pub eject_status: Option<String>,
-    pub eject_error: Option<String>,
+    pub flash_confirm: Option<FlashPlan>,
 
     // Reconfigure tab (scoped to selected_drive)
     pub reconf_image_path: TextEdit,
     pub reconf_profile: Profile,
     pub reconf_ycruncher_action: YcruncherAction,
     pub reconf_ycruncher_path: TextEdit,
-    pub reconf_busy: bool,
-    pub reconf_status: Option<String>,
-    pub reconf_error: Option<String>,
-    pub doctor_busy: bool,
-    pub doctor_report: Option<String>,
-    pub doctor_error: Option<String>,
 
     // Reports tab (scoped exclusively to selected_drive)
     pub reports_loaded_for: Option<String>,
@@ -192,29 +393,20 @@ impl Default for AppState {
             devices_error: None,
             selected_drive: None,
             manual_device_path: TextEdit::new(""),
+            allow_non_removable: false,
+            jobs: HashMap::new(),
+            background_notice: None,
             install_ventoy: true,
             ventoy_path: TextEdit::new(""),
             inject_ycruncher: true,
             ycruncher_path: TextEdit::new(""),
             wipe_disk: false,
             image_override: TextEdit::new(""),
-            flash_busy: false,
-            flash_completed: false,
-            flash_status: None,
-            flash_error: None,
-            eject_busy: false,
-            eject_status: None,
-            eject_error: None,
+            flash_confirm: None,
             reconf_image_path: TextEdit::new(""),
             reconf_profile: Profile::Standard,
             reconf_ycruncher_action: YcruncherAction::Keep,
             reconf_ycruncher_path: TextEdit::new(""),
-            reconf_busy: false,
-            reconf_status: None,
-            reconf_error: None,
-            doctor_busy: false,
-            doctor_report: None,
-            doctor_error: None,
             reports_loaded_for: None,
             reports_loading: false,
             reports_notice: None,
@@ -253,61 +445,8 @@ impl AppState {
                         }
                     }
                 }
-                WorkerEvent::FlashFinished(res) => {
-                    self.flash_busy = false;
-                    match res {
-                        Ok(msg) => {
-                            self.flash_completed = true;
-                            self.flash_status = Some(msg);
-                            self.flash_error = None;
-                            self.eject_status = None;
-                            self.eject_error = None;
-                        }
-                        Err(e) => {
-                            self.flash_completed = false;
-                            self.flash_status = None;
-                            self.flash_error = Some(e);
-                        }
-                    }
-                }
-                WorkerEvent::EjectFinished(res) => {
-                    self.eject_busy = false;
-                    match res {
-                        Ok(msg) => {
-                            self.eject_status = Some(msg);
-                            self.eject_error = None;
-                            self.refresh_devices();
-                        }
-                        Err(e) => {
-                            self.eject_status = None;
-                            self.eject_error = Some(e);
-                        }
-                    }
-                }
-                WorkerEvent::ReconfigureFinished(res) => {
-                    self.reconf_busy = false;
-                    match res {
-                        Ok(msg) => {
-                            self.reconf_status = Some(msg);
-                            self.reconf_error = None;
-                        }
-                        Err(e) => {
-                            self.reconf_status = None;
-                            self.reconf_error = Some(e);
-                        }
-                    }
-                }
-                WorkerEvent::DoctorFinished(res) => {
-                    self.doctor_busy = false;
-                    match res {
-                        Ok(rep) => {
-                            self.doctor_report = Some(rep);
-                            self.doctor_error = None;
-                        }
-                        Err(e) => {
-                            self.doctor_error = Some(e);
-                        }
-                    }
+                WorkerEvent::DriveJobFinished { drive, op, result } => {
+                    self.finish_drive_job(drive, op, result);
                 }
                 WorkerEvent::ReportsLoaded { drive_path, result } => {
                     if self.selected_drive.as_ref().map(|d| d.path.as_str())
@@ -402,29 +541,113 @@ impl AppState {
         if raw.is_empty() {
             return;
         }
-        self.set_selected_drive(SelectedDrive::from_manual_path(raw));
+        let manual = SelectedDrive::from_manual_path(raw);
+        // A typed path to a listed USB drive is that drive, not an unknown target.
+        let listed = self
+            .devices
+            .iter()
+            .cloned()
+            .map(SelectedDrive::from_device)
+            .find(|d| d.key == manual.key);
+        self.set_selected_drive(listed.unwrap_or(manual));
+    }
+
+    /// Forget choices and finished results that belong to the previous selection.
+    /// Running operations stay tracked until their worker reports back.
+    fn reset_drive_choices(&mut self) {
+        self.flash_confirm = None;
+        self.allow_non_removable = false;
+        self.jobs.retain(|_, job| job.active.is_some());
+    }
+
+    /// State of the operations on `drive`.
+    pub fn job(&self, drive: &SelectedDrive) -> &DriveJob {
+        self.jobs.get(&drive.key).unwrap_or(&IDLE_JOB)
+    }
+
+    /// Lock `drive` for `op`. Returns `false` if another operation holds the drive.
+    fn begin_drive_job(&mut self, drive: &SelectedDrive, op: DriveOp, status: String) -> bool {
+        let job = self.jobs.entry(drive.key.clone()).or_default();
+        if job.active.is_some() {
+            return false;
+        }
+        job.begin(op, status);
+        true
+    }
+
+    /// Show why `op` did not start. The drive stays unlocked.
+    fn refuse_drive_job(&mut self, drive: &SelectedDrive, op: DriveOp, error: String) {
+        let job = self.jobs.entry(drive.key.clone()).or_default();
+        job.set_result(op, Err(error));
+    }
+
+    fn finish_drive_job(
+        &mut self,
+        drive: SelectedDrive,
+        op: DriveOp,
+        result: Result<String, String>,
+    ) {
+        if op == DriveOp::Eject && result.is_ok() {
+            self.refresh_devices();
+        }
+        if self.selected_drive.as_ref().map(|d| &d.key) == Some(&drive.key) {
+            self.jobs.entry(drive.key).or_default().finish(op, result);
+            return;
+        }
+        // The user moved to another drive. Name the drive that this result belongs to.
+        self.jobs.remove(&drive.key);
+        let subject = format!("{} on {} ({})", op.label(), drive.path, drive.model);
+        self.background_notice = Some(match result {
+            Ok(_) => Ok(format!("{subject} finished.")),
+            Err(e) => Err(format!("{subject} failed: {e}")),
+        });
+    }
+
+    fn spawn_drive_job(
+        &self,
+        drive: SelectedDrive,
+        op: DriveOp,
+        work: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        thread::spawn(move || {
+            let result = work();
+            let _ = tx.send(WorkerEvent::DriveJobFinished { drive, op, result });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Whether the user permits a write to a target that is not a listed removable drive.
+    /// Removable drives return `false`, so the core still checks them.
+    fn non_removable_permission(&self, drive: &SelectedDrive) -> Result<bool, String> {
+        if drive.removable {
+            Ok(false)
+        } else if self.allow_non_removable {
+            Ok(true)
+        } else {
+            Err(format!(
+                "{} is not a listed removable USB drive. Turn on \"Allow non-removable target\" to write to it.",
+                drive.path
+            ))
+        }
     }
 
     pub fn set_selected_drive(&mut self, drive: SelectedDrive) {
         self.selected_drive = Some(drive);
         self.showing_updates = false;
         self.tab = Tab::Flash;
-        self.flash_completed = false;
-        self.flash_status = None;
-        self.flash_error = None;
-        self.eject_busy = false;
-        self.eject_status = None;
-        self.eject_error = None;
-        self.reconf_status = None;
-        self.reconf_error = None;
-        self.doctor_report = None;
-        self.doctor_error = None;
+        self.reset_drive_choices();
         self.reports.clear();
         self.reports_notice = None;
         self.reports_loaded_for = None;
         self.selected_machine = 0;
         self.selected_run = 0;
         self.log_selection = LogSelection::ReportTxt;
+        // A load for the previous drive must not block this one. Its result is ignored.
+        self.reports_loading = false;
         self.start_load_reports_for_selected_drive();
     }
 
@@ -432,16 +655,7 @@ impl AppState {
         self.selected_drive = None;
         self.showing_updates = false;
         self.tab = Tab::Flash;
-        self.flash_completed = false;
-        self.flash_status = None;
-        self.flash_error = None;
-        self.eject_busy = false;
-        self.eject_status = None;
-        self.eject_error = None;
-        self.reconf_status = None;
-        self.reconf_error = None;
-        self.doctor_report = None;
-        self.doctor_error = None;
+        self.reset_drive_choices();
         self.reports.clear();
         self.reports_notice = None;
         self.reports_loaded_for = None;
@@ -475,98 +689,86 @@ impl AppState {
         });
     }
 
-    pub fn start_flash(&mut self) {
-        if self.flash_busy {
-            return;
-        }
+    /// Work out what a flash would do and ask the user to confirm it. Writes nothing.
+    pub fn request_flash(&mut self) {
         let Some(drive) = self.selected_drive.clone() else {
             return;
         };
+        if self.job(&drive).active.is_some() {
+            return;
+        }
+        let device = PathBuf::from(&drive.path);
+        let checked = self.non_removable_permission(&drive).and_then(|allow| {
+            inspect_flash_action(&device, self.wipe_disk).map(|action| (allow, action))
+        });
+        let (allow_non_removable, action) = match checked {
+            Ok(checked) => checked,
+            Err(e) => return self.refuse_drive_job(&drive, DriveOp::Flash, e),
+        };
 
-        let dev_path = drive.path.clone();
-        let allow_non_removable = !drive.removable;
-        let image = non_empty(&self.image_override.text);
-        let ventoy_path = non_empty(&self.ventoy_path.text).map(PathBuf::from);
         let ycruncher_path = non_empty(&self.ycruncher_path.text).map(PathBuf::from);
         let opts = FlashOptions {
-            device: PathBuf::from(&dev_path),
-            image,
+            device,
+            image: non_empty(&self.image_override.text),
             with_ycruncher: self.inject_ycruncher && ycruncher_path.is_none(),
-            ycruncher_path: if self.inject_ycruncher {
-                ycruncher_path
-            } else {
-                None
-            },
-            wipe: self.wipe_disk,
+            ycruncher_path: ycruncher_path.filter(|_| self.inject_ycruncher),
+            wipe: action.erases_disk(),
             allow_non_removable,
             yes: true,
             smoke: false,
             no_ventoy: !self.install_ventoy,
-            ventoy_path: if self.install_ventoy {
-                ventoy_path
-            } else {
-                None
-            },
+            ventoy_path: non_empty(&self.ventoy_path.text)
+                .map(PathBuf::from)
+                .filter(|_| self.install_ventoy),
         };
-
-        self.flash_busy = true;
-        self.flash_completed = false;
-        self.flash_error = None;
-        self.eject_busy = false;
-        self.eject_status = None;
-        self.eject_error = None;
-        self.flash_status = Some(format!(
-            "Flashing {dev_path}{}...",
-            if self.install_ventoy {
-                " with unified Ventoy + Burnstick layout"
-            } else {
-                " with 2-partition Burnstick layout"
-            }
-        ));
-
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
-        thread::spawn(move || {
-            let res = run_flash_with_platform_auth(opts, &dev_path);
-            let _ = tx.send(WorkerEvent::FlashFinished(res));
-            if let Some(w) = waker {
-                w();
-            }
+        self.flash_confirm = Some(FlashPlan {
+            drive,
+            action,
+            opts,
         });
     }
 
-    pub fn start_eject(&mut self) {
-        if self.eject_busy || self.flash_busy {
+    pub fn cancel_flash(&mut self) {
+        self.flash_confirm = None;
+    }
+
+    /// Run the flash that the user confirmed.
+    pub fn confirm_flash(&mut self) {
+        let Some(plan) = self.flash_confirm.take() else {
             return;
+        };
+        let drive = plan.drive.clone();
+        let status = format!("Flashing {}: {}...", drive.path, plan.action.title());
+        if self.begin_drive_job(&drive, DriveOp::Flash, status) {
+            self.spawn_drive_job(drive, DriveOp::Flash, move || plan.run());
         }
+    }
+
+    pub fn start_eject(&mut self) {
         let Some(drive) = self.selected_drive.clone() else {
             return;
         };
-        let dev_path = drive.path;
-        self.eject_busy = true;
-        self.eject_error = None;
-        self.eject_status = Some(format!("Ejecting {dev_path}..."));
-
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
-        thread::spawn(move || {
-            let res = burnstick::devices::eject_device(Path::new(&dev_path))
-                .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(WorkerEvent::EjectFinished(res));
-            if let Some(w) = waker {
-                w();
-            }
+        let status = format!("Ejecting {}...", drive.path);
+        if !self.begin_drive_job(&drive, DriveOp::Eject, status) {
+            return;
+        }
+        let path = PathBuf::from(&drive.path);
+        self.spawn_drive_job(drive, DriveOp::Eject, move || {
+            burnstick::devices::eject_device(&path).map_err(|e| format!("{e:#}"))
         });
     }
 
     pub fn start_reconfigure(&mut self) {
-        if self.reconf_busy {
-            return;
-        }
         let Some(drive) = self.selected_drive.clone() else {
             return;
         };
-        let dev = drive.path;
+        if self.job(&drive).active.is_some() {
+            return;
+        }
+        let allow_non_removable = match self.non_removable_permission(&drive) {
+            Ok(allow) => allow,
+            Err(e) => return self.refuse_drive_job(&drive, DriveOp::Reconfigure, e),
+        };
 
         let image = non_empty(&self.reconf_image_path.text);
         let yc_local = non_empty(&self.reconf_ycruncher_path.text).map(PathBuf::from);
@@ -582,53 +784,36 @@ impl AppState {
             Profile::Thorough => "thorough",
             Profile::Smoke => "smoke",
         };
-        let cfg = BurnstickConfig::for_profile(self.reconf_profile);
-
         let opts = ReconfigureOptions {
             image,
-            config: Some(cfg),
+            config: Some(BurnstickConfig::for_profile(self.reconf_profile)),
             with_ycruncher,
             ycruncher_path,
             remove_ycruncher,
-            allow_non_removable: true,
+            allow_non_removable,
             yes: true,
         };
 
-        self.reconf_busy = true;
-        self.reconf_error = None;
-        self.reconf_status = Some(format!("Updating {dev} in place..."));
-
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
-        thread::spawn(move || {
-            let res = run_reconfigure_with_platform_auth(&dev, profile_name, opts);
-            let _ = tx.send(WorkerEvent::ReconfigureFinished(res));
-            if let Some(w) = waker {
-                w();
-            }
-        });
+        let path = drive.path.clone();
+        let status = format!("Updating {path} in place...");
+        if self.begin_drive_job(&drive, DriveOp::Reconfigure, status) {
+            self.spawn_drive_job(drive, DriveOp::Reconfigure, move || {
+                run_reconfigure_with_platform_auth(&path, profile_name, opts)
+            });
+        }
     }
 
     pub fn start_doctor(&mut self) {
-        if self.doctor_busy {
-            return;
-        }
         let Some(drive) = self.selected_drive.clone() else {
             return;
         };
-        let dev = drive.path;
-
-        self.doctor_busy = true;
-        self.doctor_error = None;
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
-        thread::spawn(move || {
-            let res = run_doctor_with_platform_auth(&dev);
-            let _ = tx.send(WorkerEvent::DoctorFinished(res));
-            if let Some(w) = waker {
-                w();
-            }
-        });
+        let path = drive.path.clone();
+        let status = format!("Checking {path}...");
+        if self.begin_drive_job(&drive, DriveOp::Doctor, status) {
+            self.spawn_drive_job(drive, DriveOp::Doctor, move || {
+                run_doctor_with_platform_auth(&path)
+            });
+        }
     }
 
     pub fn start_load_reports_for_selected_drive(&mut self) {
@@ -731,34 +916,9 @@ impl AppState {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         thread::spawn(move || {
-            let stage_dir =
-                std::env::temp_dir().join(format!("burnstick-gui-update-{}", std::process::id()));
             let mut verified_sha256 = None;
-            let result = match download_and_verify_update(&info, &stage_dir) {
-                Ok(downloaded) => {
-                    if info.checksums_url.is_some() {
-                        verified_sha256 = compute_file_sha256(&downloaded).ok();
-                    }
-                    let apply_res = apply_update(&info, &downloaded, TargetKind::Gui)
-                        .map_err(|e| format!("{e:#}"));
-                    let _ = std::fs::remove_dir_all(&stage_dir);
-                    #[cfg(target_os = "macos")]
-                    if let Ok(ref msg) = apply_res {
-                        if msg.contains("/Applications/Burnstick.app") {
-                            let _ = std::process::Command::new("sh")
-                                .arg("-c")
-                                .arg("sleep 1 && open -n /Applications/Burnstick.app")
-                                .spawn();
-                            std::process::exit(0);
-                        }
-                    }
-                    apply_res
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_dir_all(&stage_dir);
-                    Err(format!("{e:#}"))
-                }
-            };
+            let result = create_update_stage_dir()
+                .and_then(|stage_dir| install_update(&info, stage_dir, &mut verified_sha256));
             let _ = tx.send(WorkerEvent::UpdateInstallFinished {
                 verified_sha256,
                 result,
@@ -768,6 +928,44 @@ impl AppState {
             }
         });
     }
+}
+
+/// Create a staging directory with an unpredictable name that only this user can open.
+fn create_update_stage_dir() -> Result<tempfile::TempDir, String> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("burnstick-gui-update-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .tempdir()
+        .map_err(|e| format!("create update staging directory: {e}"))
+}
+
+fn install_update(
+    info: &UpdateInfo,
+    stage_dir: tempfile::TempDir,
+    verified_sha256: &mut Option<String>,
+) -> Result<String, String> {
+    let downloaded =
+        download_and_verify_update(info, stage_dir.path()).map_err(|e| format!("{e:#}"))?;
+    if info.checksums_url.is_some() {
+        *verified_sha256 = compute_file_sha256(&downloaded).ok();
+    }
+    let message = apply_update(info, &downloaded, TargetKind::Gui).map_err(|e| format!("{e:#}"))?;
+    // Remove the directory now, because `process::exit` below skips destructors.
+    drop(stage_dir);
+    #[cfg(target_os = "macos")]
+    if message.contains("/Applications/Burnstick.app") {
+        let _ = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 1 && open -n /Applications/Burnstick.app")
+            .spawn();
+        std::process::exit(0);
+    }
+    Ok(message)
 }
 
 /// Resolve the BURNLOG mount point belonging exclusively to `drive_path` when mounted,
@@ -913,15 +1111,37 @@ pub fn scene_flash(s: &mut AppState) {
     let chosen = SelectedDrive::from_device(devs[0].clone());
     s.devices = devs;
     s.selected_drive = Some(chosen.clone());
-    s.reports_loaded_for = Some(chosen.path);
+    s.reports_loaded_for = Some(chosen.path.clone());
     s.tab = Tab::Flash;
     s.install_ventoy = true;
     s.inject_ycruncher = true;
     s.wipe_disk = false;
-    s.flash_status = Some(
+    s.jobs.entry(chosen.key).or_default().flash_status = Some(
         "Ready to create a unified 4-partition Ventoy + Burnstick UEFI stick on /dev/disk4.".into(),
     );
-    s.flash_error = None;
+}
+
+/// Show the confirmation dialog for a whole-disk erase.
+pub fn scene_flash_confirm(s: &mut AppState) {
+    scene_flash(s);
+    s.wipe_disk = true;
+    let drive = SelectedDrive::from_device(demo_devices()[0].clone());
+    s.flash_confirm = Some(FlashPlan {
+        opts: FlashOptions {
+            device: PathBuf::from(&drive.path),
+            image: None,
+            with_ycruncher: true,
+            ycruncher_path: None,
+            wipe: true,
+            allow_non_removable: false,
+            yes: true,
+            smoke: false,
+            no_ventoy: false,
+            ventoy_path: None,
+        },
+        drive,
+        action: FlashAction::EraseRequested,
+    });
 }
 
 /// Populate a selected USB drive and realistic doctor output for the `reconfigure` scene.
@@ -930,9 +1150,9 @@ pub fn scene_reconfigure(s: &mut AppState) {
     let chosen = SelectedDrive::from_device(devs[0].clone());
     s.devices = devs;
     s.selected_drive = Some(chosen.clone());
-    s.reports_loaded_for = Some(chosen.path);
+    s.reports_loaded_for = Some(chosen.path.clone());
     s.tab = Tab::Reconfigure;
-    s.doctor_report = Some(
+    s.jobs.entry(chosen.key).or_default().doctor_report = Some(
         "Image: /dev/disk4 (61056.0 MiB)\n\
          GPT: header CRC OK, entries CRC OK, 4 partition(s)\n\
          BURNBOOT: FAT OK, EFI/BOOT/BOOTX64.EFI present, EFI/burnstick/grubx64.efi present\n\
@@ -1570,7 +1790,7 @@ fn run_doctor_with_platform_auth(dev_path: &str) -> Result<String, String> {
                     "doctor".to_string(),
                     dev_path.to_string(),
                 ];
-                return burnstick::macos_auth::execute_privileged(&cli_bin, &args)
+                return crate::privileged::run_verified_helper(&cli_bin, &args)
                     .map_err(|err| format_macos_auth_error(dev_path, &format!("{err:#}")));
             }
         }
@@ -1628,7 +1848,7 @@ fn run_macos_privileged_flash(
         args.push(vp.to_string_lossy().to_string());
     }
 
-    match burnstick::macos_auth::execute_privileged(cli_bin, &args) {
+    match crate::privileged::run_verified_helper(cli_bin, &args) {
         Ok(_) => Ok(format!(
             "Flash completed and GPT header verified on {dev_path}."
         )),
@@ -1650,9 +1870,11 @@ fn run_macos_privileged_reconfigure(
         dev_path.to_string(),
         "--profile".to_string(),
         profile_name.to_string(),
-        "--allow-non-removable".to_string(),
         "--yes".to_string(),
     ];
+    if opts.allow_non_removable {
+        args.push("--allow-non-removable".to_string());
+    }
     if let Some(img) = &opts.image {
         args.push("--image".to_string());
         args.push(img.clone());
@@ -1668,10 +1890,214 @@ fn run_macos_privileged_reconfigure(
         args.push("--remove-ycruncher".to_string());
     }
 
-    match burnstick::macos_auth::execute_privileged(cli_bin, &args) {
+    match crate::privileged::run_verified_helper(cli_bin, &args) {
         Ok(_) => Ok(format!(
             "Updated {dev_path}. Ventoy ISOs and BURNLOG history preserved."
         )),
         Err(err) => Err(format_macos_auth_error(dev_path, &format!("{err:#}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usb(n: usize) -> SelectedDrive {
+        SelectedDrive::from_device(demo_devices()[n].clone())
+    }
+
+    fn select(s: &mut AppState, drive: &SelectedDrive) {
+        s.set_selected_drive(drive.clone());
+    }
+
+    fn deliver(s: &mut AppState, drive: &SelectedDrive, op: DriveOp, result: Result<&str, &str>) {
+        s.tx.send(WorkerEvent::DriveJobFinished {
+            drive: drive.clone(),
+            op,
+            result: result.map(String::from).map_err(String::from),
+        })
+        .unwrap();
+        assert!(s.drain_worker_events());
+    }
+
+    /// A state with an image file selected through the manual path field.
+    fn state_with_image(path: &Path) -> AppState {
+        let mut s = AppState {
+            devices: Vec::new(),
+            ..AppState::default()
+        };
+        select(
+            &mut s,
+            &SelectedDrive::from_manual_path(path.to_string_lossy().into_owned()),
+        );
+        s
+    }
+
+    #[test]
+    fn result_for_another_drive_never_lands_on_the_selected_drive() {
+        let (a, b) = (usb(0), usb(1));
+        let mut s = AppState::default();
+        select(&mut s, &a);
+        assert!(s.begin_drive_job(&a, DriveOp::Flash, "Flashing".into()));
+        select(&mut s, &b);
+        deliver(&mut s, &a, DriveOp::Flash, Ok("done"));
+
+        assert!(!s.job(&b).flash_completed);
+        assert!(s.job(&b).flash_status.is_none());
+        assert!(s.job(&a).active.is_none());
+        let notice = s.background_notice.clone().unwrap().unwrap();
+        assert!(notice.contains(&a.path) && !notice.contains(&b.path));
+    }
+
+    #[test]
+    fn returning_to_a_drive_shows_its_running_flash_and_result() {
+        let (a, b) = (usb(0), usb(1));
+        let mut s = AppState::default();
+        select(&mut s, &a);
+        assert!(s.begin_drive_job(&a, DriveOp::Flash, "Flashing".into()));
+        select(&mut s, &b);
+        s.clear_selected_drive();
+        select(&mut s, &a);
+        assert!(s.job(&a).is_running(DriveOp::Flash));
+        deliver(&mut s, &a, DriveOp::Flash, Ok("done"));
+        assert!(s.job(&a).flash_completed);
+        assert!(s.background_notice.is_none());
+    }
+
+    #[test]
+    fn one_drive_runs_one_operation_at_a_time() {
+        let (a, b) = (usb(0), usb(1));
+        let mut s = AppState::default();
+        select(&mut s, &a);
+        assert!(s.begin_drive_job(&a, DriveOp::Flash, "Flashing".into()));
+
+        // Every other entry point must leave the running flash alone.
+        s.start_reconfigure();
+        s.start_eject();
+        s.start_doctor();
+        s.request_flash();
+        assert!(s.flash_confirm.is_none());
+        assert!(s.job(&a).is_running(DriveOp::Flash));
+        assert!(s.job(&a).reconf_status.is_none() && s.job(&a).reconf_error.is_none());
+        assert!(s.job(&a).eject_status.is_none());
+
+        // Another drive is independent, and a failure releases the lock.
+        assert!(s.begin_drive_job(&b, DriveOp::Reconfigure, "Updating".into()));
+        deliver(&mut s, &a, DriveOp::Flash, Err("boom"));
+        assert_eq!(s.job(&a).flash_error.as_deref(), Some("boom"));
+        assert!(s.begin_drive_job(&a, DriveOp::Reconfigure, "Updating".into()));
+    }
+
+    #[test]
+    fn raw_and_buffered_macos_paths_share_one_lock() {
+        assert_eq!(drive_key("/dev/rdisk4"), drive_key("/dev/disk4"));
+        assert_ne!(drive_key("/dev/disk4"), drive_key("/dev/disk5"));
+    }
+
+    #[test]
+    fn typed_path_needs_the_explicit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("target.img");
+        std::fs::write(&img, vec![0u8; 4096]).unwrap();
+        let mut s = state_with_image(&img);
+        let drive = s.selected_drive.clone().unwrap();
+
+        s.request_flash();
+        assert!(s.flash_confirm.is_none());
+        let error = s.job(&drive).flash_error.clone().unwrap();
+        assert!(error.contains("Allow non-removable target"), "{error}");
+        s.start_reconfigure();
+        assert!(s.job(&drive).active.is_none());
+        assert!(s.job(&drive).reconf_error.is_some());
+
+        s.allow_non_removable = true;
+        s.request_flash();
+        assert!(s.flash_confirm.as_ref().unwrap().opts.allow_non_removable);
+
+        // The override belongs to one selection.
+        select(&mut s, &usb(0));
+        assert!(!s.allow_non_removable && s.flash_confirm.is_none());
+        assert_eq!(s.non_removable_permission(&usb(0)), Ok(false));
+    }
+
+    #[test]
+    fn typed_path_to_a_listed_drive_keeps_its_details() {
+        let mut s = AppState {
+            devices: demo_devices(),
+            ..AppState::default()
+        };
+        s.manual_device_path = TextEdit::new("/dev/rdisk4");
+        s.select_manual_path();
+        assert_eq!(s.selected_drive, Some(usb(0)));
+    }
+
+    #[test]
+    fn request_and_cancel_write_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("target.img");
+        let before = vec![0x5au8; 8192];
+        std::fs::write(&img, &before).unwrap();
+        let mut s = state_with_image(&img);
+        s.allow_non_removable = true;
+
+        // Wipe is off, but this disk cannot be updated in place. The dialog must say so.
+        s.request_flash();
+        let plan = s.flash_confirm.as_ref().unwrap();
+        assert_eq!(plan.action, FlashAction::EraseRequired);
+        assert!(plan.action.detail().contains("permanently erased"));
+        assert!(plan.opts.wipe);
+
+        s.cancel_flash();
+        s.confirm_flash();
+        assert!(s.job(s.selected_drive.as_ref().unwrap()).active.is_none());
+        assert_eq!(std::fs::read(&img).unwrap(), before);
+    }
+
+    #[test]
+    fn missing_path_is_refused_before_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        for wipe in [false, true] {
+            let mut s = state_with_image(&dir.path().join("missing.img"));
+            s.allow_non_removable = true;
+            s.wipe_disk = wipe;
+            s.request_flash();
+            assert!(s.flash_confirm.is_none());
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn changed_layout_stops_a_confirmed_flash() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("target.img");
+        std::fs::write(&img, vec![0u8; 4096]).unwrap();
+        let mut s = state_with_image(&img);
+        s.allow_non_removable = true;
+        s.request_flash();
+        let mut plan = s.flash_confirm.take().unwrap();
+        plan.action = FlashAction::UpdateInPlace { preserved: 1 };
+        assert!(plan.run().unwrap_err().contains("Nothing was written"));
+        assert_eq!(std::fs::read(&img).unwrap(), vec![0u8; 4096]);
+    }
+
+    #[test]
+    fn update_staging_directory_is_private_and_unpredictable() {
+        let first = create_update_stage_dir().unwrap();
+        let second = create_update_stage_dir().unwrap();
+        assert_ne!(first.path(), second.path());
+        let old_name = format!("burnstick-gui-update-{}", std::process::id());
+        assert_ne!(first.path().file_name().unwrap(), old_name.as_str());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(first.path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        let path = first.path().to_path_buf();
+        drop(first);
+        assert!(!path.exists());
     }
 }

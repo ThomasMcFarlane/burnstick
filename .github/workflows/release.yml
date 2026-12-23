@@ -6,11 +6,49 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  preflight:
+    name: Check tag and dependency advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require the tag commit to be on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq .status)"
+          case "${status}" in
+            identical | behind) echo "Tag commit is on main (${status})." ;;
+            *)
+              echo "::error::Tag commit ${GITHUB_SHA} is not on main (${status})."
+              exit 1
+              ;;
+          esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        env:
+          VERSION: "0.23.0"
+          SHA256: b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59
+        run: |
+          curl -sSfL --proto '=https' -o "${RUNNER_TEMP}/cargo-audit.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${VERSION}/cargo-audit-x86_64-unknown-linux-gnu-v${VERSION}.tgz"
+          echo "${SHA256}  ${RUNNER_TEMP}/cargo-audit.tgz" | sha256sum --check
+          mkdir -p "${RUNNER_TEMP}/bin"
+          tar -xzf "${RUNNER_TEMP}/cargo-audit.tgz" -C "${RUNNER_TEMP}/bin" --strip-components=1
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+      - name: Audit locked dependencies
+        run: |
+          cargo-audit audit --deny unsound --deny yanked --file Cargo.lock
+          cargo-audit audit --deny unsound --deny yanked --file desktop-gui/Cargo.lock
+          cargo-audit audit --file appliance-tui/Cargo.lock
+
   build-cli:
     name: Build CLI (${{ matrix.target }})
+    needs: preflight
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -31,9 +69,12 @@ jobs:
             asset: burnstick-windows-x86_64.exe
             ext: ".exe"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
           targets: ${{ matrix.target }}
       - name: Install Linux aarch64 cross-compiler
         if: matrix.cross_arm64
@@ -44,21 +85,59 @@ jobs:
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Stage release artifact
         shell: bash
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/burnstick${{ matrix.ext }}" "dist/${{ matrix.asset }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-${{ matrix.target }}
           path: dist/${{ matrix.asset }}
+          if-no-files-found: error
 
+  # Compiles third-party code, so this job must never see a secret.
   build-macos:
-    name: Build and sign macOS CLI + App (${{ matrix.target }})
+    name: Build unsigned macOS binaries (${{ matrix.target }})
+    needs: preflight
     runs-on: macos-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: Build CLI and desktop GUI release binaries
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }}
+          cargo build --locked --release --manifest-path desktop-gui/Cargo.toml --target ${{ matrix.target }}
+      - name: Stage unsigned binaries
+        run: |
+          mkdir -p unsigned
+          cp "target/${{ matrix.target }}/release/burnstick" unsigned/burnstick
+          cp "desktop-gui/target/${{ matrix.target }}/release/burnstick-gui" unsigned/burnstick-gui
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-macos-${{ matrix.target }}
+          path: unsigned/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Holds the Apple signing secrets. It must not compile or run third-party code.
+  sign-macos:
+    name: Sign and notarise macOS CLI + App (${{ matrix.target }})
+    needs: build-macos
+    runs-on: macos-latest
+    timeout-minutes: 60
+    environment: release
     strategy:
       fail-fast: false
       matrix:
@@ -70,14 +149,23 @@ jobs:
             cli_asset: burnstick-macos-x86_64
             dmg_asset: Burnstick-macos-x86_64.dmg
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          targets: ${{ matrix.target }}
-      - name: Build CLI and desktop GUI release binaries
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-macos-${{ matrix.target }}
+          path: unsigned
+      - name: Assemble the CLI and app bundle
         run: |
-          cargo build --release --target ${{ matrix.target }}
-          cargo build --release --manifest-path desktop-gui/Cargo.toml --target ${{ matrix.target }}
+          mkdir -p dist
+          chmod 755 unsigned/burnstick unsigned/burnstick-gui
+          cp unsigned/burnstick "dist/${{ matrix.cli_asset }}"
+          bash scripts/package-macos-app.sh \
+            unsigned/burnstick-gui \
+            unsigned/burnstick \
+            dist/Burnstick.app \
+            "${GITHUB_REF_NAME#v}"
       - name: Sign and notarise macOS CLI binary and .app/.dmg bundle
         env:
           DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64 }}
@@ -86,26 +174,24 @@ jobs:
           DYNACOM_APPLE_ASC_KEY_ID: ${{ secrets.DYNACOM_APPLE_ASC_KEY_ID }}
           DYNACOM_APPLE_ASC_ISSUER_ID: ${{ secrets.DYNACOM_APPLE_ASC_ISSUER_ID }}
         run: |
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/burnstick" "dist/${{ matrix.cli_asset }}"
           python3 scripts/sign-macos.py binary "dist/${{ matrix.cli_asset }}"
-
-          VERSION="${GITHUB_REF_NAME#v}"
-          bash scripts/package-macos-app.sh \
-            "desktop-gui/target/${{ matrix.target }}/release/burnstick-gui" \
-            "target/${{ matrix.target }}/release/burnstick" \
-            "dist/Burnstick.app" \
-            "${VERSION}"
-          python3 scripts/sign-macos.py app "dist/Burnstick.app" "dist/${{ matrix.dmg_asset }}"
-      - uses: actions/upload-artifact@v4
+          python3 scripts/sign-macos.py app dist/Burnstick.app "dist/${{ matrix.dmg_asset }}"
+      - name: Check that the app accepts its own signed helper
+        run: |
+          codesign --verify --strict \
+            -R "=$(cat desktop-gui/macos/helper.requirement)" \
+            dist/Burnstick.app/Contents/MacOS/burnstick
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-${{ matrix.target }}
           path: |
             dist/${{ matrix.cli_asset }}
             dist/${{ matrix.dmg_asset }}
+          if-no-files-found: error
 
   build-gui:
     name: Build Desktop GUI (${{ matrix.target }})
+    needs: preflight
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -121,30 +207,38 @@ jobs:
             asset: burnstick-gui-windows-x86_64.exe
             ext: ".exe"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
           targets: ${{ matrix.target }}
       - name: Build desktop GUI release binary
-        run: cargo build --release --manifest-path desktop-gui/Cargo.toml --target ${{ matrix.target }}
+        run: cargo build --locked --release --manifest-path desktop-gui/Cargo.toml --target ${{ matrix.target }}
       - name: Stage Linux or Windows GUI binary
         shell: bash
         run: |
           mkdir -p dist
           cp "desktop-gui/target/${{ matrix.target }}/release/burnstick-gui${{ matrix.ext }}" "dist/${{ matrix.asset }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gui-${{ matrix.target }}
           path: dist/${{ matrix.asset }}
+          if-no-files-found: error
 
   build-image:
     name: Build USB appliance image
+    needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
           targets: x86_64-unknown-linux-musl
       - name: Install image build dependencies
         run: |
@@ -162,35 +256,96 @@ jobs:
             musl-tools \
             zstd
       - name: Build static appliance TUI
-        run: cargo build --release --manifest-path appliance-tui/Cargo.toml --target x86_64-unknown-linux-musl
+        run: cargo build --locked --release --manifest-path appliance-tui/Cargo.toml --target x86_64-unknown-linux-musl
       - name: Build and compress burnstick-x86_64.img.zst
         run: sudo BURNSTICK_TUI_BIN="$PWD/appliance-tui/target/x86_64-unknown-linux-musl/release/burnstick-tui" COMPRESS=1 bash image/build-image.sh burnstick-x86_64.img
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: appliance-image
           path: burnstick-x86_64.img.zst
+          if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
-    needs: [build-cli, build-macos, build-gui, build-image]
+    needs: [build-cli, sign-macos, build-gui, build-image]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      # One download for each artifact, so no job can replace the file of another job.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: release-files
-          merge-multiple: true
+          name: cli-x86_64-unknown-linux-gnu
+          path: incoming/cli-x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cli-aarch64-unknown-linux-gnu
+          path: incoming/cli-aarch64-unknown-linux-gnu
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cli-x86_64-pc-windows-msvc
+          path: incoming/cli-x86_64-pc-windows-msvc
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-aarch64-apple-darwin
+          path: incoming/macos-aarch64-apple-darwin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-x86_64-apple-darwin
+          path: incoming/macos-x86_64-apple-darwin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gui-x86_64-unknown-linux-gnu
+          path: incoming/gui-x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gui-x86_64-pc-windows-msvc
+          path: incoming/gui-x86_64-pc-windows-msvc
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: appliance-image
+          path: incoming/appliance-image
+      - name: Check the exact asset list
+        run: |
+          set -euo pipefail
+          LC_ALL=C sort > expected.txt <<'ASSETS'
+          f appliance-image/burnstick-x86_64.img.zst
+          f cli-aarch64-unknown-linux-gnu/burnstick-linux-aarch64
+          f cli-x86_64-pc-windows-msvc/burnstick-windows-x86_64.exe
+          f cli-x86_64-unknown-linux-gnu/burnstick-linux-x86_64
+          f gui-x86_64-pc-windows-msvc/burnstick-gui-windows-x86_64.exe
+          f gui-x86_64-unknown-linux-gnu/burnstick-gui-linux-x86_64
+          f macos-aarch64-apple-darwin/Burnstick-macos-aarch64.dmg
+          f macos-aarch64-apple-darwin/burnstick-macos-aarch64
+          f macos-x86_64-apple-darwin/Burnstick-macos-x86_64.dmg
+          f macos-x86_64-apple-darwin/burnstick-macos-x86_64
+          ASSETS
+          find incoming -mindepth 1 ! -type d -printf '%y %P\n' | LC_ALL=C sort > actual.txt
+          diff -u expected.txt actual.txt
+          mkdir release-files
+          while read -r _ asset; do
+            mv --no-clobber "incoming/${asset}" release-files/
+          done < expected.txt
+          test "$(find release-files -type f | wc -l)" -eq "$(wc -l < expected.txt)"
       - name: Generate SHA256SUMS.txt
         working-directory: release-files
-        run: sha256sum * > SHA256SUMS.txt
+        run: sha256sum -- * > SHA256SUMS.txt
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-files/*
       - name: Create GitHub Release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           RELEASE_ARGS=(
             --repo "${GITHUB_REPOSITORY}"
             --title "burnstick ${GITHUB_REF_NAME}"
             --generate-notes
+            --verify-tag
           )
           if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
             RELEASE_ARGS+=(--prerelease)
