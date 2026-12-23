@@ -1,4 +1,4 @@
-use crate::config::write_grubenv_next_boot;
+use crate::config::write_grubenv_linux;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -30,7 +30,7 @@ pub struct MemtestResult {
 impl MemtestResult {
     pub fn missing_nvram() -> Self {
         Self {
-            status: "FAIL".to_string(),
+            status: "INCONCLUSIVE".to_string(),
             passes_completed: 0,
             error_count: 0,
             elapsed_secs: 0,
@@ -43,6 +43,11 @@ impl MemtestResult {
 
     pub fn passed(&self) -> bool {
         self.status.eq_ignore_ascii_case("PASS") && self.error_count == 0
+    }
+
+    /// No result reached Linux, so MemTest86+ says nothing about the RAM.
+    pub fn inconclusive(&self) -> bool {
+        self.status.eq_ignore_ascii_case("INCONCLUSIVE") && self.error_count == 0
     }
 }
 
@@ -110,10 +115,15 @@ fn clear_immutable_flag(path: &Path) {
     }
 }
 
-pub fn clear_memtest_nvram_var(efivars_dir: &Path) {
+pub fn clear_memtest_nvram_var(efivars_dir: &Path) -> Result<(), String> {
     let path = efivars_dir.join(MEMTEST_RESULT_VAR_NAME);
     clear_immutable_flag(&path);
-    let _ = fs::remove_file(path);
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("could not clear the old MemTest86+ result: {e}"))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn set_bootnext_to_current(efivars_dir: &Path) -> Result<u16, String> {
@@ -187,35 +197,44 @@ pub fn ensure_efivarfs_mounted(efivars_dir: &Path) {
     }
 }
 
-pub fn execute_power_action(action: PowerAction, burnlog_dir: &Path, efivars_dir: &Path) {
+/// Set the firmware and GRUB state that `action` needs, before BURNLOG is unmounted.
+fn prepare_power_action(
+    action: PowerAction,
+    burnlog_dir: &Path,
+    efivars_dir: &Path,
+) -> Result<(), String> {
     match action {
-        PowerAction::ShutDown => {
-            sync_and_umount(burnlog_dir);
-            let _ = Command::new("poweroff").arg("-f").status();
-            let _ = fs::write("/proc/sysrq-trigger", "o");
-        }
+        // `App::start_run` already armed GRUB and BootNext for MemTest86+.
+        PowerAction::ShutDown | PowerAction::RebootToMemtest => Ok(()),
         PowerAction::RebootToBios => {
-            let _ = set_os_indications_bios(efivars_dir);
             clear_bootnext(efivars_dir);
-            let _ = write_grubenv_next_boot(burnlog_dir, "linux");
-            sync_and_umount(burnlog_dir);
-            let _ = Command::new("reboot").arg("-f").status();
-            let _ = fs::write("/proc/sysrq-trigger", "b");
+            let _ = write_grubenv_linux(burnlog_dir);
+            set_os_indications_bios(efivars_dir)
         }
-        PowerAction::RebootToVentoy | PowerAction::RebootNormally => {
+        PowerAction::RebootToVentoy => {
+            let _ = write_grubenv_linux(burnlog_dir);
+            // Boot this stick again: the firmware default can be the internal disk.
+            set_bootnext_to_current(efivars_dir).map(|_| ())
+        }
+        PowerAction::RebootNormally => {
             clear_bootnext(efivars_dir);
-            let _ = write_grubenv_next_boot(burnlog_dir, "linux");
-            sync_and_umount(burnlog_dir);
-            let _ = Command::new("reboot").arg("-f").status();
-            let _ = fs::write("/proc/sysrq-trigger", "b");
-        }
-        PowerAction::RebootToMemtest => {
-            let _ = set_bootnext_to_current(efivars_dir);
-            sync_and_umount(burnlog_dir);
-            let _ = Command::new("reboot").arg("-f").status();
-            let _ = fs::write("/proc/sysrq-trigger", "b");
+            let _ = write_grubenv_linux(burnlog_dir);
+            Ok(())
         }
     }
+}
+
+pub fn execute_power_action(action: PowerAction, burnlog_dir: &Path, efivars_dir: &Path) {
+    if let Err(e) = prepare_power_action(action, burnlog_dir, efivars_dir) {
+        eprintln!("[burnstick] {e}. Continuing with the firmware boot order.");
+    }
+    sync_and_umount(burnlog_dir);
+    let (command, sysrq) = match action {
+        PowerAction::ShutDown => ("poweroff", "o"),
+        _ => ("reboot", "b"),
+    };
+    let _ = Command::new(command).arg("-f").status();
+    let _ = fs::write("/proc/sysrq-trigger", sysrq);
     std::thread::sleep(std::time::Duration::from_secs(5));
 }
 
@@ -280,6 +299,12 @@ mod tests {
         assert_eq!(fail_res.last_err_addr, "0x10008ff0");
         assert!(!fail_res.passed());
 
+        assert!(!fail_res.inconclusive());
+
+        let missing = MemtestResult::missing_nvram();
+        assert_eq!(missing.status, "INCONCLUSIVE");
+        assert!(missing.inconclusive() && !missing.passed());
+
         let bad_magic = build_nvram_payload(0xDEADBEEF, 1, 1, 0, 10, 0, 0);
         assert!(parse_memtest_nvram_bytes(&bad_magic).is_err());
     }
@@ -315,6 +340,15 @@ mod tests {
         assert_eq!(next, [0x07, 0x00, 0x00, 0x00, 0x07, 0x00]);
 
         clear_bootnext(&dir);
+        assert!(!dir.join(BOOT_NEXT_VAR_NAME).exists());
+
+        // Ventoy lives on this stick, so its reboot must come back to the current entry.
+        prepare_power_action(PowerAction::RebootToVentoy, &dir, &dir).unwrap();
+        let next = fs::read(dir.join(BOOT_NEXT_VAR_NAME)).unwrap();
+        assert_eq!(next, [0x07, 0x00, 0x00, 0x00, 0x07, 0x00]);
+
+        // A normal reboot follows the firmware boot order.
+        prepare_power_action(PowerAction::RebootNormally, &dir, &dir).unwrap();
         assert!(!dir.join(BOOT_NEXT_VAR_NAME).exists());
         let _ = fs::remove_dir_all(dir);
     }

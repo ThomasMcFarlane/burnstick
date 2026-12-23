@@ -1,16 +1,21 @@
 use crate::config::{
-    write_grub_override_cfg, write_grubenv_next_boot, ActiveRunPlan, BurnstickConfig, RunPhase,
-    TestTool, ToolConfig,
+    write_grubenv_linux, write_grubenv_memtest, ActiveRunPlan, BurnstickConfig, RunPhase, TestTool,
+    ToolConfig,
 };
 use crate::hardware::{HardwareInfo, SystemTelemetry};
 use crate::iso_boot::{
     ensure_ventoy_mounted, scan_boot_images, write_ventoy_default_image, BootImageEntry,
 };
-use crate::runner::{RunRequest, RunnerEvent};
+use crate::runner::{should_power_off, write_crash_report, RunRequest, RunnerEvent, REPORT_HOLD};
 use crate::time_util::utc_run_id_now;
-use crate::uefi::{clear_memtest_nvram_var, parse_memtest_nvram_file, MemtestResult, PowerAction};
+use crate::uefi::{
+    clear_bootnext, clear_memtest_nvram_var, parse_memtest_nvram_file, set_bootnext_to_current,
+    MemtestResult, PowerAction,
+};
 use crossterm::event::{KeyCode, KeyEvent};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 const MAX_LOG_LINES: usize = 500;
@@ -43,6 +48,15 @@ impl ToolStatus {
             ToolStatus::Fail => "FAIL",
             ToolStatus::Skipped => "SKIPPED",
         }
+    }
+}
+
+fn tool_status(status: &str) -> ToolStatus {
+    match status {
+        "PASS" => ToolStatus::Pass,
+        "FAIL" | "CRASHED" => ToolStatus::Fail,
+        "SKIPPED" | "ABORTED" => ToolStatus::Skipped,
+        _ => ToolStatus::Pending,
     }
 }
 
@@ -116,6 +130,8 @@ pub enum AppAction {
     SelectIso(usize),
     RefreshIsos,
     BootSelectedIso,
+    /// Stop the current run. The first use asks for confirmation, the second one stops it.
+    AbortRun,
 }
 
 pub struct App {
@@ -147,6 +163,9 @@ pub struct App {
     pub log_wrap: bool,
     pub log_scroll_x: usize,
     pub status_message: String,
+    pub poweroff_on_complete: bool,
+    abort: Arc<AtomicBool>,
+    abort_armed: bool,
 }
 
 impl App {
@@ -190,65 +209,136 @@ impl App {
             log_wrap: true,
             log_scroll_x: 0,
             status_message: "Tap stages to configure, or press Start Burn-In Run.".to_string(),
+            poweroff_on_complete: cfg.poweroff_on_complete,
+            abort: Arc::new(AtomicBool::new(false)),
+            abort_armed: false,
         }
     }
 
     /// Check `BURNLOG/machines/<live_hash>/active-run.json` ONLY for this machine's hardware hash.
-    /// If `phase == AwaitingMemtest`, ingest UEFI NVRAM result, clear NVRAM, and prepare to run
-    /// the remaining selected Linux tools.
+    /// `AwaitingMemtest`: ingest the UEFI NVRAM result and return `true` to run the Linux tools.
+    /// `RunningLinux`: the machine went down in the middle of a run. Show a crash report and
+    /// return `false`, because an automatic rerun could crash forever.
     pub fn check_auto_resume(&mut self) -> bool {
-        let Some(plan) = ActiveRunPlan::load_for_machine(&self.burnlog_dir, &self.hw.machine_hash)
+        let Some(mut plan) =
+            ActiveRunPlan::load_for_machine(&self.burnlog_dir, &self.hw.machine_hash)
         else {
             return false;
         };
-        if plan.phase != RunPhase::AwaitingMemtest {
-            return false;
-        }
 
         // Reset next_boot=linux so subsequent boots open cleanly.
-        let _ = write_grubenv_next_boot(&self.burnlog_dir, "linux");
+        let _ = write_grubenv_linux(&self.burnlog_dir);
 
-        let mt = match parse_memtest_nvram_file(&self.efivars_dir) {
-            Ok(res) => res,
-            Err(_) => MemtestResult::missing_nvram(),
-        };
-        clear_memtest_nvram_var(&self.efivars_dir);
-
-        self.profile_name = plan.profile;
-        self.run_id = Some(plan.run_id);
-        self.items = plan.tools.into_iter().map(ToolItemState::new).collect();
-
-        if let Some(mt_item) = self
-            .items
-            .iter_mut()
-            .find(|it| it.config.tool == TestTool::MemTest86Plus)
-        {
-            mt_item.status = if mt.passed() {
-                ToolStatus::Pass
-            } else {
-                ToolStatus::Fail
-            };
-            mt_item.duration_secs = mt.elapsed_secs;
-            mt_item.detail = format!(
-                "{} pass(es), {} error(s), source={}",
-                mt.passes_completed, mt.error_count, mt.source
-            );
-            mt_item.push_log(format!("MemTest86+ Status: {}", mt.status));
-            mt_item.push_log(format!("Passes Completed:  {}", mt.passes_completed));
-            mt_item.push_log(format!("Error Count:       {}", mt.error_count));
-            mt_item.push_log(format!("Elapsed Seconds:   {}s", mt.elapsed_secs));
-            mt_item.push_log(format!("First Error Addr:  {}", mt.first_err_addr));
-            mt_item.push_log(format!("Last Error Addr:   {}", mt.last_err_addr));
-            if !mt.detail.is_empty() {
-                mt_item.push_log(format!("Detail:            {}", mt.detail));
+        match plan.phase {
+            RunPhase::AwaitingMemtest => {}
+            RunPhase::RunningLinux => {
+                self.report_crashed_run(&plan);
+                return false;
+            }
+            RunPhase::Completed => {
+                ActiveRunPlan::delete_for_machine(&self.burnlog_dir, &self.hw.machine_hash);
+                return false;
             }
         }
 
+        let mt = parse_memtest_nvram_file(&self.efivars_dir)
+            .unwrap_or_else(|_| MemtestResult::missing_nvram());
+
+        // Save the result before clearing NVRAM: from here on, a crash belongs to the Linux stages.
+        plan.phase = RunPhase::RunningLinux;
+        plan.memtest_result = Some(mt.clone());
+        if let Err(e) = plan.save(&self.burnlog_dir) {
+            self.status_message =
+                format!("Could not save the MemTest86+ result, so the run did not resume: {e}");
+            return false;
+        }
+        let _ = clear_memtest_nvram_var(&self.efivars_dir);
+
+        self.load_plan_items(&plan);
+        self.show_memtest_result(&mt);
         self.memtest_result = Some(mt);
         self.mode = AppMode::Running;
         self.status_message =
             "Resumed after MemTest86+. Running remaining Linux stress stages...".to_string();
         true
+    }
+
+    fn load_plan_items(&mut self, plan: &ActiveRunPlan) {
+        self.profile_name = plan.profile.clone();
+        self.run_id = Some(plan.run_id.clone());
+        self.items = plan.tools.iter().cloned().map(ToolItemState::new).collect();
+        self.selected_index = 0;
+    }
+
+    fn show_memtest_result(&mut self, mt: &MemtestResult) {
+        let Some(mt_item) = self
+            .items
+            .iter_mut()
+            .find(|it| it.config.tool == TestTool::MemTest86Plus)
+        else {
+            return;
+        };
+        mt_item.status = if mt.passed() {
+            ToolStatus::Pass
+        } else if mt.inconclusive() {
+            ToolStatus::Skipped
+        } else {
+            ToolStatus::Fail
+        };
+        mt_item.duration_secs = mt.elapsed_secs;
+        mt_item.detail = if mt.inconclusive() {
+            "inconclusive: no result recorded".to_string()
+        } else {
+            format!(
+                "{} pass(es), {} error(s), source={}",
+                mt.passes_completed, mt.error_count, mt.source
+            )
+        };
+        mt_item.push_log(format!("MemTest86+ Status: {}", mt.status));
+        mt_item.push_log(format!("Passes Completed:  {}", mt.passes_completed));
+        mt_item.push_log(format!("Error Count:       {}", mt.error_count));
+        mt_item.push_log(format!("Elapsed Seconds:   {}s", mt.elapsed_secs));
+        mt_item.push_log(format!("First Error Addr:  {}", mt.first_err_addr));
+        mt_item.push_log(format!("Last Error Addr:   {}", mt.last_err_addr));
+        if !mt.detail.is_empty() {
+            mt_item.push_log(format!("Detail:            {}", mt.detail));
+        }
+    }
+
+    fn report_crashed_run(&mut self, plan: &ActiveRunPlan) {
+        let report = write_crash_report(&self.burnlog_dir, &self.hw, plan);
+        ActiveRunPlan::delete_for_machine(&self.burnlog_dir, &self.hw.machine_hash);
+        let Some((summary, fault_domain, run_dir_rel)) = report else {
+            return;
+        };
+
+        self.load_plan_items(plan);
+        if let Some(mt) = &plan.memtest_result {
+            self.show_memtest_result(mt);
+        }
+        self.memtest_result = plan.memtest_result.clone();
+        for stage in &summary.stages {
+            let Some(idx) = self
+                .items
+                .iter()
+                .position(|it| it.config.tool.stage_id() == stage.name)
+            else {
+                continue;
+            };
+            let item = &mut self.items[idx];
+            item.status = tool_status(&stage.status);
+            item.duration_secs = stage.duration_secs;
+            item.detail = stage.detail.clone();
+            item.push_log(format!("{}: {}", stage.status, stage.detail));
+            if stage.status == "CRASHED" {
+                self.selected_index = idx;
+            }
+        }
+        self.overall_status = Some(summary.status);
+        self.status_message = format!("{fault_domain}. The run was not restarted.");
+        self.fault_domain = Some(fault_domain);
+        self.run_dir_rel = Some(run_dir_rel);
+        self.mode = AppMode::FinalReport;
     }
 
     pub fn build_run_request(&self) -> RunRequest {
@@ -262,6 +352,9 @@ impl App {
             tools: self.items.iter().map(|i| i.config.clone()).collect(),
             memtest_result: self.memtest_result.clone(),
             headless_log: false,
+            abort: Arc::clone(&self.abort),
+            poweroff_on_complete: self.poweroff_on_complete,
+            scratch_dir: PathBuf::from("/run"),
         }
     }
 
@@ -330,17 +423,19 @@ impl App {
                 tools: self.items.iter().map(|i| i.config.clone()).collect(),
                 memtest_passes,
                 phase: RunPhase::AwaitingMemtest,
+                memtest_result: None,
+                current_stage: None,
+                stages: Vec::new(),
             };
-            if let Err(e) = plan.save(&self.burnlog_dir) {
-                self.status_message = format!("Failed to save active-run.json: {e}");
-                return AppCommand::None;
-            }
-            if let Err(e) = write_grub_override_cfg(&self.burnlog_dir, memtest_passes) {
-                self.status_message = format!("Failed to write grub-override.cfg: {e}");
-                return AppCommand::None;
-            }
-            if let Err(e) = write_grubenv_next_boot(&self.burnlog_dir, "memtest") {
-                self.status_message = format!("Failed to arm grubenv: {e}");
+            if let Err(e) = self.arm_memtest(&plan) {
+                // Leave nothing behind that a later boot could read as a MemTest86+ result.
+                let _ = write_grubenv_linux(&self.burnlog_dir);
+                clear_bootnext(&self.efivars_dir);
+                ActiveRunPlan::delete_for_machine(&self.burnlog_dir, &self.hw.machine_hash);
+                self.run_id = None;
+                self.status_message = format!(
+                    "Could not start MemTest86+: {e}. Set its passes to 0 to run the other stages."
+                );
                 return AppCommand::None;
             }
             self.status_message = format!(
@@ -364,7 +459,27 @@ impl App {
         }
     }
 
+    /// Prepare the MemTest86+ boot. The plan comes last, because its presence is what makes the
+    /// next boot expect a result.
+    fn arm_memtest(&self, plan: &ActiveRunPlan) -> Result<(), String> {
+        clear_memtest_nvram_var(&self.efivars_dir)?;
+        write_grubenv_memtest(&self.burnlog_dir, plan.memtest_passes)
+            .map_err(|e| format!("write grubenv failed: {e}"))?;
+        set_bootnext_to_current(&self.efivars_dir)?;
+        plan.save(&self.burnlog_dir)
+            .map_err(|e| format!("write active-run.json failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Tell the current runner thread to stop. After the run, this also cancels its power-off.
+    fn signal_abort(&mut self) {
+        self.abort.store(true, Ordering::Relaxed);
+        self.abort_armed = false;
+    }
+
     pub fn reset_for_new_run(&mut self) {
+        self.signal_abort();
+        self.abort = Arc::new(AtomicBool::new(false));
         self.mode = AppMode::Setup;
         self.memtest_result = None;
         self.run_id = None;
@@ -397,7 +512,11 @@ impl App {
                     item.status = ToolStatus::Running;
                     self.selected_index = idx;
                 }
-                self.status_message = format!("Running {}...", tool.display_name());
+                self.abort_armed = false;
+                self.status_message = format!(
+                    "Running {}... Press [X] twice to abort.",
+                    tool.display_name()
+                );
             }
             RunnerEvent::LogLine { tool, line } => {
                 if let Some(item) = self.items.iter_mut().find(|i| i.config.tool == tool) {
@@ -411,12 +530,7 @@ impl App {
                 detail,
             } => {
                 if let Some(item) = self.items.iter_mut().find(|i| i.config.tool == tool) {
-                    item.status = match status.as_str() {
-                        "PASS" => ToolStatus::Pass,
-                        "FAIL" => ToolStatus::Fail,
-                        "SKIPPED" => ToolStatus::Skipped,
-                        _ => ToolStatus::Pending,
-                    };
+                    item.status = tool_status(&status);
                     item.duration_secs = duration_secs;
                     item.detail = detail;
                 }
@@ -432,6 +546,7 @@ impl App {
                 fault_domain,
                 run_dir_rel,
             } => {
+                let powers_off = should_power_off(self.poweroff_on_complete, &summary.status);
                 self.overall_status = Some(summary.status);
                 self.fault_domain = Some(fault_domain);
                 self.run_dir_rel = Some(run_dir_rel.clone());
@@ -443,18 +558,45 @@ impl App {
                 self.stage_target_secs = 0;
                 self.mode = AppMode::FinalReport;
                 self.status_message = format!("Results saved to BURNLOG/{run_dir_rel}");
+                if powers_off {
+                    let line = format!(
+                        "Powering off in {}s. Press [N] to keep the machine on.",
+                        REPORT_HOLD.as_secs()
+                    );
+                    if let Some(item) = self.items.get_mut(self.selected_index) {
+                        item.push_log(line);
+                    }
+                }
             }
         }
     }
 
     pub fn handle_action(&mut self, action: AppAction) -> AppCommand {
+        if action != AppAction::AbortRun {
+            self.abort_armed = false;
+        }
         match action {
+            AppAction::AbortRun => {
+                if self.mode != AppMode::Running || self.abort.load(Ordering::Relaxed) {
+                    return AppCommand::None;
+                }
+                if self.abort_armed {
+                    self.signal_abort();
+                    self.status_message = "Aborting the run...".to_string();
+                } else {
+                    self.abort_armed = true;
+                    self.status_message =
+                        "Abort this run? Press [X] again to stop all tests.".to_string();
+                }
+                AppCommand::None
+            }
             AppAction::MoveSelection(delta) => {
                 self.move_selection(delta);
                 AppCommand::None
             }
             AppAction::SelectStage(idx) => {
-                if idx < self.items.len() {
+                // The edit applies to the selected stage, so it must not change under the edit.
+                if self.mode != AppMode::EditingValue && idx < self.items.len() {
                     self.selected_index = idx;
                 }
                 AppCommand::None
@@ -566,7 +708,10 @@ impl App {
                 }
                 AppCommand::None
             }
-            AppAction::ExecutePower(action) => AppCommand::ExecutePower(action),
+            AppAction::ExecutePower(action) => {
+                self.signal_abort();
+                AppCommand::ExecutePower(action)
+            }
             AppAction::ExitToShell => AppCommand::ExitToShell,
             AppAction::NewRun => {
                 if self.mode == AppMode::FinalReport {
@@ -778,6 +923,7 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.handle_action(AppAction::MoveSelection(1)),
             KeyCode::PageUp => self.handle_action(AppAction::ScrollLogs(10)),
             KeyCode::PageDown => self.handle_action(AppAction::ScrollLogs(-10)),
+            KeyCode::Char('x') | KeyCode::Char('X') => self.handle_action(AppAction::AbortRun),
             _ => AppCommand::None,
         }
     }
@@ -840,11 +986,31 @@ mod tests {
         }
     }
 
+    fn fake_efivars(dir: &std::path::Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join(crate::uefi::BOOT_CURRENT_VAR_NAME),
+            [6, 0, 0, 0, 7, 0],
+        )
+        .unwrap();
+    }
+
+    fn write_memtest_pass(efivars: &std::path::Path) {
+        let mut nvram = Vec::with_capacity(52);
+        for word in [7u32, 0x4253_4D54, 1, 4, 0] {
+            nvram.extend_from_slice(&word.to_le_bytes());
+        }
+        for word in [0u64, 120, 0, 0] {
+            nvram.extend_from_slice(&word.to_le_bytes());
+        }
+        fs::write(efivars.join(crate::uefi::MEMTEST_RESULT_VAR_NAME), nvram).unwrap();
+    }
+
     #[test]
     fn setup_presets_toggle_and_start_with_memtest_arms_reboot() {
         let dir = temp_dir("setup-mt");
         let efivars = dir.join("efivars");
-        fs::create_dir_all(&efivars).unwrap();
+        fake_efivars(&efivars);
         let cfg = BurnstickConfig::default();
         let mut app = App::new(sample_hw("112233445566"), &cfg, dir.clone(), efivars);
 
@@ -872,7 +1038,7 @@ mod tests {
     fn auto_resume_only_matches_identical_hardware_hash() {
         let dir = temp_dir("resume");
         let efivars = dir.join("efivars");
-        fs::create_dir_all(&efivars).unwrap();
+        fake_efivars(&efivars);
         let cfg = BurnstickConfig::default();
 
         // Machine A arms MemTest86+
@@ -898,17 +1064,7 @@ mod tests {
         assert_eq!(app_b.mode, AppMode::Setup);
 
         // Machine A boots back into Linux with a valid MemTest86+ NVRAM result: MUST resume!
-        let mut nvram = Vec::with_capacity(52);
-        nvram.extend_from_slice(&7u32.to_le_bytes());
-        nvram.extend_from_slice(&0x4253_4D54u32.to_le_bytes());
-        nvram.extend_from_slice(&1u32.to_le_bytes());
-        nvram.extend_from_slice(&4u32.to_le_bytes());
-        nvram.extend_from_slice(&0u32.to_le_bytes());
-        nvram.extend_from_slice(&0u64.to_le_bytes());
-        nvram.extend_from_slice(&120u64.to_le_bytes());
-        nvram.extend_from_slice(&0u64.to_le_bytes());
-        nvram.extend_from_slice(&0u64.to_le_bytes());
-        fs::write(efivars.join(crate::uefi::MEMTEST_RESULT_VAR_NAME), nvram).unwrap();
+        write_memtest_pass(&efivars);
 
         let mut app_a_resume = App::new(sample_hw("aaaa00001111"), &cfg, dir.clone(), efivars);
         assert!(app_a_resume.check_auto_resume());
@@ -986,6 +1142,162 @@ mod tests {
         // [N] returns to Setup mode
         assert_eq!(app.handle_key(key(KeyCode::Char('n'))), AppCommand::None);
         assert_eq!(app.mode, AppMode::Setup);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn linux_stage_crash_is_reported_once_and_never_rerun() {
+        let dir = temp_dir("crash");
+        let efivars = dir.join("efivars");
+        fake_efivars(&efivars);
+        let cfg = BurnstickConfig::default();
+        let boot = || {
+            App::new(
+                sample_hw("aaaa00001111"),
+                &cfg,
+                dir.clone(),
+                efivars.clone(),
+            )
+        };
+
+        boot().start_run();
+        write_memtest_pass(&efivars);
+        let mut resumed = boot();
+        assert!(resumed.check_auto_resume());
+        assert!(!efivars.join(crate::uefi::MEMTEST_RESULT_VAR_NAME).exists());
+
+        // The machine resets in the middle of a stage that already wrote a log.
+        let mut plan = ActiveRunPlan::load_for_machine(&dir, "aaaa00001111").unwrap();
+        assert_eq!(plan.phase, RunPhase::RunningLinux);
+        assert!(plan.memtest_result.as_ref().unwrap().passed());
+        plan.current_stage = Some(TestTool::StressNgRam);
+        plan.save(&dir).unwrap();
+        let run_dir = dir.join(format!("machines/aaaa00001111/runs/{}", plan.run_id));
+        fs::create_dir_all(&run_dir).unwrap();
+        let stage_log = run_dir.join("stage3-stress-ng-mem.log");
+        fs::write(&stage_log, "last words\n").unwrap();
+
+        let mut crashed = boot();
+        assert!(!crashed.check_auto_resume());
+        assert_eq!(crashed.mode, AppMode::FinalReport);
+        assert_eq!(
+            crashed.fault_domain.as_deref(),
+            Some("Crashed during stage stress-ng-mem")
+        );
+        assert_eq!(crashed.items[0].status, ToolStatus::Pass);
+        assert_eq!(crashed.items[3].status, ToolStatus::Fail);
+        assert_eq!(fs::read_to_string(&stage_log).unwrap(), "last words\n");
+        let summary: RunSummary =
+            serde_json::from_slice(&fs::read(run_dir.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(summary.status, "FAIL");
+        assert_eq!(summary.stages.last().unwrap().status, "CRASHED");
+        assert!(summary.memtest86plus.unwrap().passed());
+
+        // The third boot starts clean.
+        let mut next = boot();
+        assert!(!next.check_auto_resume());
+        assert_eq!(next.mode, AppMode::Setup);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_memtest_result_resumes_as_inconclusive() {
+        let dir = temp_dir("inconclusive");
+        let efivars = dir.join("efivars");
+        fake_efivars(&efivars);
+        let cfg = BurnstickConfig::default();
+        let hw = sample_hw("aaaa00001111");
+        App::new(hw.clone(), &cfg, dir.clone(), efivars.clone()).start_run();
+
+        let mut app = App::new(hw, &cfg, dir.clone(), efivars);
+        assert!(app.check_auto_resume());
+        assert!(app.memtest_result.as_ref().unwrap().inconclusive());
+        assert_eq!(app.items[0].status, ToolStatus::Skipped);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_memtest_arming_rolls_back() {
+        let cfg = BurnstickConfig::default();
+        let hw = sample_hw("aaaa00001111");
+        let plan_path = |dir: &std::path::Path| ActiveRunPlan::file_path(dir, "aaaa00001111");
+
+        // GRUB environment cannot be written.
+        let dir = temp_dir("arm-grubenv");
+        let efivars = dir.join("efivars");
+        fake_efivars(&efivars);
+        write_memtest_pass(&efivars);
+        fs::create_dir_all(dir.join("grubenv/blocker")).unwrap();
+        let mut app = App::new(hw.clone(), &cfg, dir.clone(), efivars.clone());
+        assert_eq!(app.start_run(), AppCommand::None);
+        assert!(app.status_message.contains("grubenv"));
+        assert!(!plan_path(&dir).exists());
+        // The old PASS is gone, so no later run can inherit it.
+        assert!(!efivars.join(crate::uefi::MEMTEST_RESULT_VAR_NAME).exists());
+        let _ = fs::remove_dir_all(dir);
+
+        // BootNext cannot be set.
+        let dir = temp_dir("arm-bootnext");
+        let efivars = dir.join("efivars");
+        fs::create_dir_all(&efivars).unwrap();
+        let mut app = App::new(hw.clone(), &cfg, dir.clone(), efivars.clone());
+        assert_eq!(app.start_run(), AppCommand::None);
+        assert!(app.status_message.contains("BootCurrent"));
+        assert!(!plan_path(&dir).exists());
+        let env = fs::read_to_string(dir.join("grubenv")).unwrap();
+        assert!(env.contains("next_boot=linux\n"));
+        let _ = fs::remove_dir_all(dir);
+
+        // The plan cannot be saved.
+        let dir = temp_dir("arm-plan");
+        let efivars = dir.join("efivars");
+        fake_efivars(&efivars);
+        fs::write(dir.join("machines"), "not a directory").unwrap();
+        let mut app = App::new(hw, &cfg, dir.clone(), efivars.clone());
+        assert_eq!(app.start_run(), AppCommand::None);
+        assert!(!efivars.join(crate::uefi::BOOT_NEXT_VAR_NAME).exists());
+        let env = fs::read_to_string(dir.join("grubenv")).unwrap();
+        assert!(env.contains("next_boot=linux\n"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stage_selection_is_ignored_while_editing() {
+        let dir = temp_dir("edit");
+        let cfg = BurnstickConfig::default();
+        let mut app = App::new(sample_hw("aaaa00001111"), &cfg, dir.clone(), dir.clone());
+        let before = app.items[2].config.clone();
+        app.handle_action(AppAction::StartEditSelected);
+        app.handle_action(AppAction::SelectStage(2));
+        app.handle_action(AppAction::EditClear);
+        app.handle_action(AppAction::EditAppendDigit('9'));
+        app.handle_action(AppAction::EditConfirm);
+        assert_eq!(app.items[2].config, before);
+        assert_eq!(app.items[0].config.value, 9);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn abort_needs_two_presses_and_only_works_while_running() {
+        let dir = temp_dir("abort");
+        let cfg = BurnstickConfig::default();
+        let mut app = App::new(sample_hw("aaaa00001111"), &cfg, dir.clone(), dir.clone());
+        app.handle_action(AppAction::AbortRun);
+        app.handle_action(AppAction::AbortRun);
+        app.mode = AppMode::Running;
+        let abort = app.build_run_request().abort;
+        assert!(!abort.load(Ordering::Relaxed));
+
+        app.handle_key(key(KeyCode::Char('x')));
+        app.handle_key(key(KeyCode::Down)); // any other key cancels the request
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(!abort.load(Ordering::Relaxed));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(abort.load(Ordering::Relaxed));
+
+        // The next run gets its own flag.
+        app.reset_for_new_run();
+        assert!(!app.build_run_request().abort.load(Ordering::Relaxed));
         let _ = fs::remove_dir_all(dir);
     }
 }
