@@ -33,7 +33,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
@@ -127,47 +127,28 @@ fn ensure_burnlog_mounted(burnlog_dir: &Path) -> bool {
         return true;
     }
     let _ = fs::create_dir_all(burnlog_dir);
-    let dev = Command::new("blkid")
-        .args(["-L", "BURNLOG"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-
-    if dev.is_empty() {
+    let Some(dev) = iso_boot::find_boot_disk_partition("LABEL=BURNLOG") else {
         return false;
+    };
+    // No `sync` option: every log line would wait for the USB stick. The writers sync themselves.
+    ["flush,utf8", "rw"].iter().any(|options| {
+        Command::new("mount")
+            .args(["-t", "vfat", "-o", options, &dev])
+            .arg(burnlog_dir)
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+/// Rotation of the text console, from `/sys/class/graphics/fbcon/rotate`. `DISPLAY_ROTATION`
+/// turns only the framebuffer GUI, so the TUI must map touches to the console as it is.
+fn console_rotation(fbcon_rotate: &str) -> DisplayRotation {
+    match fbcon_rotate.trim() {
+        "1" => DisplayRotation::Deg90,
+        "2" => DisplayRotation::Deg180,
+        "3" => DisplayRotation::Deg270,
+        _ => DisplayRotation::Deg0,
     }
-
-    let ok = Command::new("mount")
-        .args([
-            "-t",
-            "vfat",
-            "-o",
-            "sync,flush,utf8",
-            &dev,
-            &burnlog_dir.to_string_lossy(),
-        ])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-
-    if ok {
-        return true;
-    }
-
-    Command::new("mount")
-        .args([
-            "-t",
-            "vfat",
-            "-o",
-            "sync",
-            &dev,
-            &burnlog_dir.to_string_lossy(),
-        ])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 fn run_headless_smoke(
@@ -176,7 +157,7 @@ fn run_headless_smoke(
     hw: crate::hardware::HardwareInfo,
     cfg: &BurnstickConfig,
 ) {
-    let _ = crate::config::write_grubenv_next_boot(burnlog_dir, "linux");
+    let _ = crate::config::write_grubenv_linux(burnlog_dir);
     let req = RunRequest {
         burnlog_dir: burnlog_dir.to_path_buf(),
         efivars_dir: efivars_dir.to_path_buf(),
@@ -186,6 +167,10 @@ fn run_headless_smoke(
         tools: cfg.to_tool_configs(),
         memtest_result: None,
         headless_log: true,
+        abort: Arc::default(),
+        // The caller powers off below, without the delay for a visible report.
+        poweroff_on_complete: false,
+        scratch_dir: PathBuf::from("/run"),
     };
     let summary = run_linux_suite(req, None);
     println!(
@@ -277,7 +262,9 @@ fn main() {
     if let Err(e) = run_interactive_tui(
         &mut app,
         should_auto_resume,
-        cfg.display_rotation,
+        console_rotation(
+            &fs::read_to_string("/sys/class/graphics/fbcon/rotate").unwrap_or_default(),
+        ),
         &cli.burnlog_dir,
         &cli.efivars_dir,
     ) {
@@ -438,4 +425,18 @@ fn run_interactive_tui(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tui_touch_follows_the_console_rotation_only() {
+        assert_eq!(console_rotation(""), DisplayRotation::Deg0);
+        assert_eq!(console_rotation("0\n"), DisplayRotation::Deg0);
+        assert_eq!(console_rotation("1\n"), DisplayRotation::Deg90);
+        assert_eq!(console_rotation("2\n"), DisplayRotation::Deg180);
+        assert_eq!(console_rotation("3\n"), DisplayRotation::Deg270);
+    }
 }

@@ -1,6 +1,7 @@
+use crate::config::{read_cmdline_boot_uuid, write_file_atomic};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::process::Command;
 
@@ -56,8 +57,8 @@ pub fn ensure_ventoy_mounted(mount_dir: &Path) -> bool {
     }
     let _ = fs::create_dir_all(mount_dir);
 
-    let dev = find_ventoy_device();
-    let Some(dev) = dev else {
+    let tags = ["LABEL=Ventoy", "LABEL=VENTOY", "PARTLABEL=Ventoy"];
+    let Some(dev) = tags.into_iter().find_map(find_boot_disk_partition) else {
         return false;
     };
 
@@ -76,25 +77,58 @@ pub fn ensure_ventoy_mounted(mount_dir: &Path) -> bool {
     false
 }
 
-fn find_ventoy_device() -> Option<String> {
-    for args in [
-        vec!["-L", "Ventoy"],
-        vec!["-L", "VENTOY"],
-        vec!["-t", "PARTLABEL=Ventoy", "-o", "device"],
-    ] {
-        if let Ok(out) = Command::new("blkid").args(&args).output() {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if let Some(first) = s.lines().next() {
-                    let trimmed = first.trim();
-                    if !trimmed.is_empty() {
-                        return Some(trimmed.to_string());
-                    }
-                }
-            }
-        }
+/// Find the partition with `tag` (`LABEL=...` or `PARTLABEL=...`) on the disk that booted
+/// Burnstick, so an internal disk with the same label is never mounted.
+pub fn find_boot_disk_partition(tag: &str) -> Option<String> {
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let boot_devs =
+        read_cmdline_boot_uuid(&cmdline).map(|uuid| blkid_devices(&format!("UUID={uuid}")));
+    select_partition(boot_devs.as_deref(), &blkid_devices(tag), parent_disk)
+}
+
+fn select_partition(
+    boot_devs: Option<&[String]>,
+    candidates: &[String],
+    parent_of: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let Some(boot_devs) = boot_devs else {
+        // GRUB passed no boot partition: accept the label only when it is unambiguous.
+        return match candidates {
+            [only] => Some(only.clone()),
+            _ => None,
+        };
+    };
+    boot_devs.iter().find_map(|boot| {
+        let disk = parent_of(boot)?;
+        candidates
+            .iter()
+            .find(|c| parent_of(c).as_ref() == Some(&disk))
+            .cloned()
+    })
+}
+
+fn blkid_devices(tag: &str) -> Vec<String> {
+    Command::new("blkid")
+        .args(["-c", "/dev/null", "-o", "device", "-t", tag])
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Name of the whole disk that holds partition `dev`, from sysfs.
+fn parent_disk(dev: &str) -> Option<String> {
+    let dev = fs::canonicalize(dev).ok()?;
+    let sys = fs::canonicalize(Path::new("/sys/class/block").join(dev.file_name()?)).ok()?;
+    if !sys.join("partition").exists() {
+        return None;
     }
-    None
+    Some(sys.parent()?.file_name()?.to_string_lossy().into_owned())
 }
 
 /// Scan `mount_dir` recursively (up to depth 4) for Ventoy-bootable ISO/IMG/WIM/VHD/EFI files.
@@ -165,70 +199,72 @@ fn walk_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<BootImageEntry>
 }
 
 /// Update `<mount_dir>/ventoy/ventoy.json` with `VTOY_DEFAULT_IMAGE` and `VTOY_MENU_TIMEOUT`,
-/// preserving existing `menu_alias` and other Ventoy configuration keys.
+/// preserving every other key. A file that does not parse is left untouched and reported as an
+/// error. A file that already holds both values is not rewritten.
 pub fn write_ventoy_default_image(
     mount_dir: &Path,
     image_path: &str,
     timeout_secs: u32,
 ) -> io::Result<()> {
     let ventoy_dir = mount_dir.join("ventoy");
-    fs::create_dir_all(&ventoy_dir)?;
     let json_path = ventoy_dir.join("ventoy.json");
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
 
-    let mut root: Value = fs::read_to_string(&json_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .filter(|v: &Value| v.is_object())
-        .unwrap_or_else(|| {
-            json!({
-                "control": [],
-                "theme": {
-                    "display_mode": "CLI"
-                },
-                "menu_alias": [
-                    {
-                        "image": "/burnstick.efi",
-                        "alias": "Burnstick Hardware Burn-In"
-                    }
-                ]
-            })
-        });
+    let mut root: Value = match fs::read(&json_path) {
+        Ok(raw) => serde_json::from_slice(&raw)
+            .map_err(|e| invalid(format!("ventoy.json is not valid JSON: {e}")))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => json!({
+            "theme": { "display_mode": "CLI" },
+            "menu_alias": [
+                { "image": "/burnstick.efi", "alias": "Burnstick Hardware Burn-In" }
+            ]
+        }),
+        Err(e) => return Err(e),
+    };
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| invalid("ventoy.json is not an object".to_string()))?;
+    let control = obj.entry("control").or_insert_with(|| json!([]));
+    let control = control
+        .as_array_mut()
+        .ok_or_else(|| invalid("ventoy.json \"control\" is not an array".to_string()))?;
 
-    let obj = root.as_object_mut().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "ventoy.json is not an object")
-    })?;
-
-    let control_entry = obj
-        .entry("control".to_string())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    if !control_entry.is_array() {
-        *control_entry = Value::Array(Vec::new());
-    }
-    let arr = control_entry.as_array_mut().expect("control array");
-
-    // Remove existing VTOY_DEFAULT_IMAGE / VTOY_MENU_TIMEOUT entries so there are no duplicates.
-    arr.retain(|item| {
-        !item.as_object().is_some_and(|m| {
-            m.contains_key("VTOY_DEFAULT_IMAGE") || m.contains_key("VTOY_MENU_TIMEOUT")
-        })
+    let wanted = [
+        ("VTOY_DEFAULT_IMAGE", json!(image_path)),
+        ("VTOY_MENU_TIMEOUT", json!(timeout_secs.to_string())),
+    ];
+    let is_current = wanted.iter().all(|(key, val)| {
+        let mut found = control.iter().filter_map(|item| item.get(key));
+        found.next() == Some(val) && found.next().is_none()
     });
-    arr.push(json!({ "VTOY_DEFAULT_IMAGE": image_path }));
-    arr.push(json!({ "VTOY_MENU_TIMEOUT": timeout_secs.to_string() }));
+    if is_current {
+        return Ok(());
+    }
 
-    let serialized = serde_json::to_string_pretty(&root)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-        + "\n";
-    let mut file = fs::File::create(&json_path)?;
-    file.write_all(serialized.as_bytes())?;
-    file.sync_all()?;
-    let _ = Command::new("sync").status();
-    Ok(())
+    // Drop only our two keys, so other keys in the same control object survive.
+    control.retain_mut(|item| match item.as_object_mut() {
+        Some(entry) => {
+            let removed = wanted
+                .iter()
+                .filter(|(key, _)| entry.remove(*key).is_some())
+                .count();
+            removed == 0 || !entry.is_empty()
+        }
+        None => true,
+    });
+    control.extend(wanted.into_iter().map(|(key, val)| json!({ key: val })));
+
+    let serialized = serde_json::to_string_pretty(&root)? + "\n";
+    fs::create_dir_all(&ventoy_dir)?;
+    write_file_atomic(&json_path, serialized.as_bytes())
 }
 
 /// Reset Ventoy's default boot target back to `/burnstick.efi` (1s timeout) on startup.
 pub fn reset_ventoy_default_to_burnstick(mount_dir: &Path) {
     if mount_dir.join("ventoy").exists() || mount_dir.join("burnstick.efi").exists() {
-        let _ = write_ventoy_default_image(mount_dir, "/burnstick.efi", 1);
+        if let Err(e) = write_ventoy_default_image(mount_dir, "/burnstick.efi", 1) {
+            eprintln!("[burnstick] Left the Ventoy configuration unchanged: {e}");
+        }
     }
 }
 
@@ -285,5 +321,68 @@ mod tests {
         assert_eq!(v2["control"].as_array().unwrap().len(), 2);
         assert_eq!(v2["control"][0]["VTOY_DEFAULT_IMAGE"], "/burnstick.efi");
         let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn unparseable_ventoy_json_is_left_untouched() {
+        let dir = temp_dir("badjson");
+        let path = dir.join("ventoy/ventoy.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let raw = "{ \"control\": [ { \"VTOY_MENU_TIMEOUT\": \"9\" }, ] }";
+        fs::write(&path, raw).unwrap();
+        reset_ventoy_default_to_burnstick(&dir);
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        assert!(write_ventoy_default_image(&dir, "/a.iso", 1).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ventoy_json_is_written_only_on_change_and_keeps_other_keys() {
+        let dir = temp_dir("nochange");
+        let path = dir.join("ventoy/ventoy.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Same values in the user's own layout: the bytes must not change.
+        let raw = r#"{"control":[{"VTOY_MENU_TIMEOUT":"1","VTOY_TREE_VIEW_MENU_STYLE":"1"},{"VTOY_DEFAULT_IMAGE":"/burnstick.efi"}]}"#;
+        fs::write(&path, raw).unwrap();
+        reset_ventoy_default_to_burnstick(&dir);
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+
+        write_ventoy_default_image(&dir, "/a.iso", 1).unwrap();
+        let v: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            v["control"],
+            json!([
+                { "VTOY_TREE_VIEW_MENU_STYLE": "1" },
+                { "VTOY_DEFAULT_IMAGE": "/a.iso" },
+                { "VTOY_MENU_TIMEOUT": "1" }
+            ])
+        );
+        assert!(!dir.join("ventoy/ventoy.json.tmp").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_partitions_of_the_boot_disk_are_selected() {
+        let parent = |dev: &str| {
+            dev.strip_prefix("/dev/")
+                .map(|d| d.trim_end_matches(|c: char| c.is_ascii_digit()).to_string())
+        };
+        let devs = |list: &[&str]| list.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+        let burnlog = devs(&["/dev/sda3", "/dev/sdb4"]);
+        assert_eq!(
+            select_partition(Some(&devs(&["/dev/sdb3"])), &burnlog, parent),
+            Some("/dev/sdb4".to_string())
+        );
+        assert_eq!(
+            select_partition(Some(&devs(&["/dev/sdc1"])), &burnlog, parent),
+            None
+        );
+        assert_eq!(select_partition(Some(&[]), &burnlog, parent), None);
+        // Without a boot UUID, only an unambiguous label is accepted.
+        assert_eq!(select_partition(None, &burnlog, parent), None);
+        assert_eq!(
+            select_partition(None, &burnlog[1..], parent),
+            Some("/dev/sdb4".to_string())
+        );
     }
 }

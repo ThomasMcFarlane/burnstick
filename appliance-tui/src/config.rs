@@ -1,3 +1,5 @@
+use crate::runner::StageResult;
+use crate::uefi::MemtestResult;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -163,7 +165,6 @@ pub struct BurnstickConfig {
     pub stress_ng_mem_secs: u64,
     pub cpu_stress_secs: u64,
     pub per_core_secs: u64,
-    pub auto_reboot_after_memtest: bool,
     pub poweroff_on_complete: bool,
     pub ui_mode: UiMode,
     pub display_rotation: DisplayRotation,
@@ -179,7 +180,6 @@ impl Default for BurnstickConfig {
             stress_ng_mem_secs: 1800,
             cpu_stress_secs: 1200,
             per_core_secs: 60,
-            auto_reboot_after_memtest: true,
             poweroff_on_complete: false,
             ui_mode: UiMode::Auto,
             display_rotation: DisplayRotation::Deg0,
@@ -235,9 +235,6 @@ impl BurnstickConfig {
                         cfg.per_core_secs = v;
                     }
                 }
-                "AUTO_REBOOT_AFTER_MEMTEST" => {
-                    cfg.auto_reboot_after_memtest = val == "1" || val.eq_ignore_ascii_case("true");
-                }
                 "POWEROFF_ON_COMPLETE" => {
                     cfg.poweroff_on_complete = val == "1" || val.eq_ignore_ascii_case("true");
                 }
@@ -267,7 +264,6 @@ impl BurnstickConfig {
                 self.stress_ng_mem_secs = 60;
                 self.cpu_stress_secs = 60;
                 self.per_core_secs = 15;
-                self.auto_reboot_after_memtest = true;
             }
             "standard" => {
                 self.profile = "standard".to_string();
@@ -277,7 +273,6 @@ impl BurnstickConfig {
                 self.stress_ng_mem_secs = 1800;
                 self.cpu_stress_secs = 1200;
                 self.per_core_secs = 60;
-                self.auto_reboot_after_memtest = true;
             }
             "thorough" => {
                 self.profile = "thorough".to_string();
@@ -287,7 +282,6 @@ impl BurnstickConfig {
                 self.stress_ng_mem_secs = 7200;
                 self.cpu_stress_secs = 3600;
                 self.per_core_secs = 180;
-                self.auto_reboot_after_memtest = true;
             }
             "smoke" => {
                 self.profile = "smoke".to_string();
@@ -355,6 +349,54 @@ pub struct ActiveRunPlan {
     pub tools: Vec<ToolConfig>,
     pub memtest_passes: u32,
     pub phase: RunPhase,
+    /// MemTest86+ result, copied out of UEFI NVRAM before the variable is cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memtest_result: Option<MemtestResult>,
+    /// Linux stage that was running when this file was last written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_stage: Option<TestTool>,
+    /// Linux stages that already finished.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<StageResult>,
+}
+
+/// Run IDs become directory names, so accept only `YYYYMMDDTHHMMSSZ`.
+pub fn is_valid_run_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() == 16
+        && b[..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b'T'
+        && b[9..15].iter().all(u8::is_ascii_digit)
+        && b[15] == b'Z'
+}
+
+/// Machine hashes become directory names, so accept only 12 hex characters.
+pub fn is_valid_machine_hash(hash: &str) -> bool {
+    hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Replace `path` through a synced temporary file, so a crash leaves the old or the new content.
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?
+        .to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    let result = (|| {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return result;
+    }
+    if let Some(dir) = path.parent().and_then(|p| fs::File::open(p).ok()) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 impl ActiveRunPlan {
@@ -366,10 +408,13 @@ impl ActiveRunPlan {
     }
 
     pub fn load_for_machine(burnlog_dir: &Path, live_hash: &str) -> Option<Self> {
+        if !is_valid_machine_hash(live_hash) {
+            return None;
+        }
         let path = Self::file_path(burnlog_dir, live_hash);
         let raw = fs::read_to_string(path).ok()?;
         let plan: Self = serde_json::from_str(&raw).ok()?;
-        if plan.machine_hash == live_hash {
+        if plan.machine_hash == live_hash && is_valid_run_id(&plan.run_id) {
             Some(plan)
         } else {
             None
@@ -377,16 +422,19 @@ impl ActiveRunPlan {
     }
 
     pub fn save(&self, burnlog_dir: &Path) -> std::io::Result<PathBuf> {
+        if !is_valid_machine_hash(&self.machine_hash) || !is_valid_run_id(&self.run_id) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid machine hash or run ID",
+            ));
+        }
         let path = Self::file_path(burnlog_dir, &self.machine_hash);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let mut file = fs::File::create(&path)?;
-        file.write_all(json.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
+        write_file_atomic(&path, format!("{json}\n").as_bytes())?;
         Ok(path)
     }
 
@@ -396,30 +444,24 @@ impl ActiveRunPlan {
     }
 }
 
-/// Write `BURNLOG/grub-override.cfg` with the configured MemTest86+ pass count.
-pub fn write_grub_override_cfg(burnlog_dir: &Path, memtest_passes: u32) -> std::io::Result<()> {
-    let path = burnlog_dir.join("grub-override.cfg");
-    let content = format!("set MEMTEST_PASSES={memtest_passes}\nset AUTO_REBOOT_AFTER_MEMTEST=1\n");
-    let mut file = fs::File::create(path)?;
-    file.write_all(content.as_bytes())?;
-    file.sync_all()?;
-    Ok(())
+/// Write a standard 1024-byte GRUB environment block (`BURNLOG/grubenv`).
+fn write_grubenv(burnlog_dir: &Path, vars: &str) -> std::io::Result<()> {
+    let mut buf = format!("# GRUB Environment Block\n{vars}").into_bytes();
+    buf.resize(1024, b'#');
+    write_file_atomic(&burnlog_dir.join("grubenv"), &buf)
 }
 
-/// Write a standard 1024-byte GRUB environment block (`BURNLOG/grubenv`) setting `next_boot`.
-pub fn write_grubenv_next_boot(burnlog_dir: &Path, target: &str) -> std::io::Result<()> {
-    let path = burnlog_dir.join("grubenv");
-    let header = format!("# GRUB Environment Block\nnext_boot={target}\n");
-    let mut buf = header.into_bytes();
-    if buf.len() < 1024 {
-        buf.resize(1024, b'#');
-    } else {
-        buf.truncate(1024);
-    }
-    let mut file = fs::File::create(path)?;
-    file.write_all(&buf)?;
-    file.sync_all()?;
-    Ok(())
+/// Make the next GRUB boot open the Linux appliance.
+pub fn write_grubenv_linux(burnlog_dir: &Path) -> std::io::Result<()> {
+    write_grubenv(burnlog_dir, "next_boot=linux\n")
+}
+
+/// Make the next GRUB boot run MemTest86+ for `passes` passes.
+pub fn write_grubenv_memtest(burnlog_dir: &Path, passes: u32) -> std::io::Result<()> {
+    write_grubenv(
+        burnlog_dir,
+        &format!("next_boot=memtest\nMEMTEST_PASSES={passes}\n"),
+    )
 }
 
 /// Read `burnstick.profile=<name>` from `/proc/cmdline` if present.
@@ -435,6 +477,14 @@ pub fn read_cmdline_ui_mode(cmdline: &str) -> Option<UiMode> {
 /// Read `burnstick.rotate=<0|90|180|270>` from `/proc/cmdline` if present.
 pub fn read_cmdline_rotation(cmdline: &str) -> Option<DisplayRotation> {
     read_cmdline_param(cmdline, "burnstick.rotate=").and_then(|v| DisplayRotation::from_degrees(&v))
+}
+
+/// Read the FAT volume ID that GRUB passes in `burnstick.bootuuid=XXXX-XXXX`, in `blkid` form.
+pub fn read_cmdline_boot_uuid(cmdline: &str) -> Option<String> {
+    let val = read_cmdline_param(cmdline, "burnstick.bootuuid=")?.to_ascii_uppercase();
+    let (hi, lo) = val.split_once('-')?;
+    let is_hex4 = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    (is_hex4(hi) && is_hex4(lo)).then_some(val)
 }
 
 fn read_cmdline_param(cmdline: &str, prefix: &str) -> Option<String> {
@@ -474,6 +524,9 @@ mod tests {
             tools: cfg.to_tool_configs(),
             memtest_passes: 4,
             phase: RunPhase::AwaitingMemtest,
+            memtest_result: None,
+            current_stage: None,
+            stages: Vec::new(),
         };
         plan.save(&dir).unwrap();
 
@@ -490,17 +543,65 @@ mod tests {
     }
 
     #[test]
-    fn grubenv_is_exact_1024_bytes_and_override_written() {
+    fn unsafe_run_ids_and_hashes_are_rejected() {
+        assert!(is_valid_run_id("20261211T010203Z"));
+        for bad in [
+            "",
+            "x'; echo INJECTED; echo '",
+            "../../../etc",
+            "20261211T010203Z/",
+            "20261211T010203",
+            "2026121１T0102Z",
+        ] {
+            assert!(!is_valid_run_id(bad), "{bad}");
+        }
+        assert!(is_valid_machine_hash("aaaa11112222"));
+        for bad in ["", "../../aaaa11", "aaaa1111222", "aaaa1111222g"] {
+            assert!(!is_valid_machine_hash(bad), "{bad}");
+        }
+
+        let dir = temp_dir("bad-run-id");
+        let path = ActiveRunPlan::file_path(&dir, "aaaa11112222");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let plan = |run_id: &str| {
+            format!(
+                r#"{{"machine_hash":"aaaa11112222","run_id":"{run_id}","profile":"quick","tools":[],"memtest_passes":1,"phase":"awaiting_memtest"}}"#
+            )
+        };
+        fs::write(&path, plan("x'; echo INJECTED; echo '")).unwrap();
+        assert!(ActiveRunPlan::load_for_machine(&dir, "aaaa11112222").is_none());
+        // A plan written by an older appliance (without the new fields) still loads.
+        fs::write(&path, plan("20261211T010203Z")).unwrap();
+        assert!(ActiveRunPlan::load_for_machine(&dir, "aaaa11112222").is_some());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn grubenv_is_exact_1024_bytes_and_carries_the_pass_count() {
         let dir = temp_dir("grub");
-        write_grubenv_next_boot(&dir, "memtest").unwrap();
+        write_grubenv_memtest(&dir, 6).unwrap();
         let bytes = fs::read(dir.join("grubenv")).unwrap();
         assert_eq!(bytes.len(), 1024);
-        assert!(String::from_utf8_lossy(&bytes).contains("next_boot=memtest\n"));
+        assert!(bytes
+            .starts_with(b"# GRUB Environment Block\nnext_boot=memtest\nMEMTEST_PASSES=6\n###"));
 
-        write_grub_override_cfg(&dir, 6).unwrap();
-        let ov = fs::read_to_string(dir.join("grub-override.cfg")).unwrap();
-        assert!(ov.contains("set MEMTEST_PASSES=6\n"));
+        write_grubenv_linux(&dir).unwrap();
+        let bytes = fs::read(dir.join("grubenv")).unwrap();
+        assert_eq!(bytes.len(), 1024);
+        assert!(bytes.starts_with(b"# GRUB Environment Block\nnext_boot=linux\n###"));
+        assert!(!dir.join("grubenv.tmp").exists());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn boot_uuid_is_validated_and_normalised() {
+        assert_eq!(
+            read_cmdline_boot_uuid("quiet burnstick.bootuuid=12ab-cd34 console=tty0"),
+            Some("12AB-CD34".to_string())
+        );
+        for bad in ["", "burnstick.bootuuid=", "burnstick.bootuuid=LABEL=x"] {
+            assert_eq!(read_cmdline_boot_uuid(bad), None);
+        }
     }
 
     #[test]
