@@ -778,6 +778,64 @@ mod tests {
     use std::fs::File;
     use tempfile::NamedTempFile;
 
+    /// In-memory disk that stores only the pages that were written. NTFS allocates large image
+    /// files in full, so a real file would need the whole 40 GiB on Windows.
+    #[derive(Default)]
+    struct SparseDisk {
+        pages: std::collections::BTreeMap<u64, Vec<u8>>,
+        pos: u64,
+    }
+
+    const PAGE: u64 = 4096;
+
+    impl SparseDisk {
+        fn span(&self, len: usize) -> (u64, std::ops::Range<usize>) {
+            let start = (self.pos % PAGE) as usize;
+            (self.pos / PAGE, start..(start + len).min(PAGE as usize))
+        }
+    }
+
+    impl Read for SparseDisk {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let (page, span) = self.span(buf.len());
+            let n = span.len();
+            match self.pages.get(&page) {
+                Some(data) => buf[..n].copy_from_slice(&data[span]),
+                None => buf[..n].fill(0),
+            }
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Write for SparseDisk {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let (page, span) = self.span(buf.len());
+            let n = span.len();
+            let data = self
+                .pages
+                .entry(page)
+                .or_insert_with(|| vec![0; PAGE as usize]);
+            data[span].copy_from_slice(&buf[..n]);
+            self.pos += n as u64;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for SparseDisk {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            let SeekFrom::Start(offset) = pos else {
+                return Err(std::io::ErrorKind::Unsupported.into());
+            };
+            self.pos = offset;
+            Ok(offset)
+        }
+    }
+
     fn image(len: u64) -> NamedTempFile {
         let file = NamedTempFile::new().unwrap();
         file.as_file().set_len(len).unwrap();
@@ -831,9 +889,11 @@ mod tests {
     fn holds_a_windows_iso_larger_than_4_gib() {
         let len = 40 << 30;
         let iso = 5 << 30;
-        let (_img, mut volume) = formatted(len);
+        let mut disk = SparseDisk::default();
+        format(&mut disk, len, 2048, "Ventoy").unwrap();
+        let mut volume = ExfatVolume::open(disk, len).unwrap();
         assert_eq!(volume.cluster_size, 128 * 1024);
-        // The file is sparse: only its metadata is written.
+        // Only the metadata of the file is written.
         let clusters = volume.allocate(iso).unwrap();
         volume.link_file("windows.iso", &clusters, iso).unwrap();
         let node = volume
