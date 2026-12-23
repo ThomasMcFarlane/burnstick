@@ -51,9 +51,11 @@ Flashing a whole disk creates a unified 4-partition GPT drive by default:
 1. **`Ventoy` (exFAT):** Uses the remaining drive capacity for your Windows, Linux, and rescue ISOs.
 2. **`VTOYEFI` (32 MiB FAT16 EFI):** Runs the official Ventoy UEFI bootloader with a Burnstick launcher entry.
 3. **`BURNBOOT` (256 MiB FAT32 EFI):** Holds Burnstick GRUB, the Linux kernel, initramfs, and MemTest86+.
-4. **`BURNLOG` (256 MiB FAT32):** Stores per-machine hardware reports, heartbeat logs, `burnstick.conf`, and optional `/extras/y-cruncher`.
+4. **`BURNLOG` (256 MiB FAT32):** Stores per-machine hardware reports, heartbeat logs, `burnstick.conf`, `grubenv`, and the optional `/extras/y-cruncher` with `/extras/Binaries/`.
 
 You can pass `--no-ventoy` (or toggle **Install Ventoy ISO Partition** off in the desktop app) to write a dedicated 2-partition `BURNBOOT` + `BURNLOG` drive.
+To use a local Ventoy archive instead of a download, pass `--ventoy-path ./ventoy-1.1.19-linux.tar.gz`.
+`burnstick` accepts only the official 1.1.19 Linux archive and checks its pinned SHA-256 digest.
 When an existing GPT USB drive already has `520 MiB` or more of trailing free space, `burnstick flash` appends `BURNBOOT` and `BURNLOG` there and preserves your existing partitions.
 
 ## Bootable Rust TUI and autonomous boot loop
@@ -94,6 +96,13 @@ To install into trailing free GPT space on an existing USB drive without wiping 
 sudo ./burnstick flash --device /dev/disk4
 ```
 
+To flash your own image, pass `--image` with a local `.img` or `.img.zst` file, or an HTTPS URL.
+A URL also requires the expected digest in `--image-sha256`:
+
+```bash
+sudo ./burnstick flash --device /dev/disk4 --image https://example.com/burnstick.img.zst --image-sha256 <sha256>
+```
+
 ![Terminal output of burnstick --version, burnstick --help, and burnstick flash --help](docs/screenshots/cli-overview.png)
 
 ### 2. Reconfigure an existing stick in place
@@ -103,6 +112,9 @@ Update `BURNBOOT`, change the default boot profile, or inject/remove `y-cruncher
 ```bash
 sudo ./burnstick reconfigure --device /dev/disk4 --profile thorough --with-ycruncher
 ```
+
+`flash` and `reconfigure --profile` store the settings in `BURNLOG/burnstick.conf` and the MemTest86+ pass count in `BURNLOG/grubenv`.
+GRUB reads only `next_boot` and `MEMTEST_PASSES` from `grubenv`, and ignores the `grub-override.cfg` file of older releases.
 
 ### 3. Read reports
 
@@ -138,13 +150,14 @@ Set MemTest86+ passes to `0` in `Custom` mode to skip the bare-metal MemTest86+ 
 ## Optional y-cruncher VT3 injection
 
 The public repository and release image contain only open-source software.
-You can download `y-cruncher` locally and inject the Linux `x86_64` binary into `/extras/y-cruncher` on `BURNLOG` during `flash` or `reconfigure`:
+You can download `y-cruncher` locally and inject the Linux `x86_64` launcher and its `Binaries/` directory into `/extras` on `BURNLOG` during `flash` or `reconfigure`:
 
 ```bash
 sudo ./burnstick flash --device /dev/disk4 --with-ycruncher
 ```
 
-To inject a local `.tar.xz` archive or ELF binary instead of downloading:
+To inject a local copy instead of downloading, pass the official `.tar.xz` archive, or the `y-cruncher` launcher inside its full extracted directory.
+The `Binaries/` directory must be beside the launcher, because the launcher cannot run a test without it:
 
 ```bash
 sudo ./burnstick flash --device /dev/disk4 --ycruncher-path ./y-cruncher.tar.xz
