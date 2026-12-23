@@ -830,9 +830,8 @@ pub fn update_burnlog<D: Read + Write + Seek>(
             // GRUB must use the values that are really stored.
             let effective =
                 BurnstickConfig::from_conf_str(&merged).unwrap_or_else(|_| config.clone());
-            let existing = read_text(&root, "grub-override.cfg")?.unwrap_or_default();
-            let merged = merge_keys(&existing, &effective.to_grub_override());
-            write_fat_file(&root, "grub-override.cfg", merged.as_bytes())?;
+            let existing = read_text(&root, "grubenv")?.unwrap_or_default();
+            write_fat_file(&root, "grubenv", &effective.to_grubenv(&existing))?;
         }
         if update.remove_ycruncher {
             removed = ycruncher::remove(&root)?;
@@ -1375,6 +1374,10 @@ mod tests {
                     "burnstick.conf",
                     b"PROFILE=quick\nMEMTEST_PASSES=9\nUI_MODE=tui\nDISPLAY_ROTATION=90\n",
                 ),
+                (
+                    "grubenv",
+                    b"# GRUB Environment Block\nnext_boot=memtest\nsaved_entry=linux\n####",
+                ),
             ],
         );
 
@@ -1410,10 +1413,12 @@ mod tests {
             conf.starts_with("PROFILE=quick\nMEMTEST_PASSES=9\nUI_MODE=tui\nDISPLAY_ROTATION=90\n")
         );
         // GRUB follows the stored value, not the new default.
-        let grub = read_partition_file(&mut dev, "BURNLOG", "grub-override.cfg").unwrap();
-        assert!(String::from_utf8(grub)
-            .unwrap()
-            .contains("MEMTEST_PASSES=9"));
+        let grubenv = read_partition_file(&mut dev, "BURNLOG", "grubenv").unwrap();
+        assert_eq!(grubenv.len(), 1024);
+        assert!(grubenv.starts_with(
+            b"# GRUB Environment Block\nnext_boot=linux\nMEMTEST_PASSES=9\nsaved_entry=linux\n###"
+        ));
+        assert!(read_partition_file(&mut dev, "BURNLOG", "grub-override.cfg").is_none());
     }
 
     #[test]
