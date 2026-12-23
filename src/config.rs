@@ -1,6 +1,12 @@
 use anyhow::{bail, Context, Result};
 use std::fmt;
 
+/// GRUB rejects an environment block without this exact first line.
+const GRUBENV_HEADER: &str = "# GRUB Environment Block\n";
+const GRUBENV_LEN: usize = 1024;
+/// The variables that `image/grub/grub.cfg` loads.
+const GRUBENV_KEYS: [&str; 2] = ["next_boot", "MEMTEST_PASSES"];
+
 /// Burn-in duration profile written to `burnstick.conf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -133,13 +139,25 @@ impl BurnstickConfig {
         )
     }
 
-    /// Render the `grub-override.cfg` file that GRUB sources at boot.
-    pub fn to_grub_override(&self) -> String {
-        format!(
-            "set MEMTEST_PASSES={}\nset AUTO_REBOOT_AFTER_MEMTEST={}\n",
-            self.memtest_passes,
-            u8::from(self.auto_reboot_after_memtest)
-        )
+    /// Render `BURNLOG/grubenv`, the 1024-byte environment block that GRUB reads with `load_env`.
+    ///
+    /// The next boot always opens Linux, which then arms MemTest86+ itself. Other variables of
+    /// `existing` stay, unless they no longer fit in the block.
+    pub fn to_grubenv(&self, existing: &str) -> Vec<u8> {
+        let mut block = format!(
+            "{GRUBENV_HEADER}next_boot=linux\nMEMTEST_PASSES={}\n",
+            self.memtest_passes
+        );
+        for line in existing.lines() {
+            let keep = line_key(line).is_some_and(|key| !GRUBENV_KEYS.contains(&key));
+            if keep && block.len() + line.len() < GRUBENV_LEN {
+                block.push_str(line);
+                block.push('\n');
+            }
+        }
+        let mut block = block.into_bytes();
+        block.resize(GRUBENV_LEN, b'#');
+        block
     }
 
     /// Parse a `burnstick.conf` string into a typed configuration.
@@ -188,10 +206,9 @@ impl BurnstickConfig {
     }
 }
 
-/// Return the key of a `KEY=value` or GRUB `set KEY=value` line.
+/// Return the key of a `KEY=value` line.
 fn line_key(line: &str) -> Option<&str> {
     let line = line.trim();
-    let line = line.strip_prefix("set ").unwrap_or(line);
     if line.starts_with('#') {
         return None;
     }
@@ -319,15 +336,35 @@ mod tests {
     }
 
     #[test]
-    fn grub_overrides_merge_by_variable() {
+    fn grubenv_is_an_exact_grub_environment_block() {
+        let cfg = BurnstickConfig::for_profile(Profile::Thorough);
+        let fresh = cfg.to_grubenv("");
+        assert_eq!(fresh.len(), 1024);
+        let vars = b"# GRUB Environment Block\nnext_boot=linux\nMEMTEST_PASSES=8\n";
+        assert!(fresh.starts_with(vars));
+        assert!(fresh[vars.len()..].iter().all(|b| *b == b'#'));
+        // Writing the same values again changes nothing.
+        assert_eq!(cfg.to_grubenv(std::str::from_utf8(&fresh).unwrap()), fresh);
+    }
+
+    #[test]
+    fn grubenv_keeps_other_variables_that_fit() {
         let cfg = BurnstickConfig::for_profile(Profile::Quick);
-        let merged = merge_keys(
-            "set MEMTEST_PASSES=4\nset gfxmode=1024x768\n",
-            &cfg.to_grub_override(),
-        );
+        let env = "# GRUB Environment Block\n# WARNING: Do not edit\nsaved_entry=linux\n\
+                   next_boot=memtest\nMEMTEST_PASSES=9\nMEMTEST_PASSES=7\n####";
+        let block = String::from_utf8(cfg.to_grubenv(env)).unwrap();
+        assert_eq!(block.len(), 1024);
         assert_eq!(
-            merged,
-            "set MEMTEST_PASSES=1\nset gfxmode=1024x768\nset AUTO_REBOOT_AFTER_MEMTEST=1\n"
+            block.trim_end_matches('#'),
+            "# GRUB Environment Block\nnext_boot=linux\nMEMTEST_PASSES=1\nsaved_entry=linux\n"
         );
+
+        // The block never grows. Variables that fill it exactly stay, longer ones do not.
+        let vars_len = "# GRUB Environment Block\nnext_boot=linux\nMEMTEST_PASSES=1\n".len();
+        let exact = format!("a={}", "x".repeat(1024 - vars_len - 3));
+        let block = cfg.to_grubenv(&exact);
+        assert_eq!(block.len(), 1024);
+        assert!(block.ends_with(b"x\n"));
+        assert_eq!(cfg.to_grubenv(&format!("{exact}x")), cfg.to_grubenv(""));
     }
 }

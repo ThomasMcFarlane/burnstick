@@ -339,7 +339,8 @@ fn describe_plan(opts: &FlashOptions, plan: FlashPlan, layout: &TargetLayout) {
     }
 }
 
-fn inspect_path(path: &Path, identity: &DeviceIdentity) -> Result<TargetLayout> {
+/// Read what the target holds now. `identity` is the value that [`target::probe`] returned.
+pub fn inspect_path(path: &Path, identity: &DeviceIdentity) -> Result<TargetLayout> {
     let file = File::open(path)
         .with_context(|| format!("read {} (administrator rights needed?)", path.display()))?;
     let mut dev = SectorIo::new(file, identity.size_bytes);

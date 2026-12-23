@@ -1,8 +1,10 @@
 use burnstick::config::{BurnstickConfig, Profile};
 use burnstick::devices::{list_removable_devices, BlockDevice};
 use burnstick::doctor::inspect_doctor_report;
-use burnstick::flash::{reconfigure_stick, run_flash, FlashOptions, ReconfigureOptions};
-use burnstick::gpt_fat::{detect_gpt_free_space, MIN_GPT_FREE_SPACE_BYTES};
+use burnstick::flash::{
+    inspect_path, reconfigure_stick, run_flash, FlashOptions, ReconfigureOptions,
+};
+use burnstick::gpt_fat::TargetLayout;
 use burnstick::logs::{
     load_machine_reports, BoardInfo, ComponentInventory, CpuInfo, DimmInfo, HeartbeatSample,
     MachineInfo, MachineReport, MemtestResult, RunReport, RunSummary, StageResult,
@@ -260,17 +262,26 @@ fn inspect_flash_action(path: &Path, wipe: bool) -> Result<FlashAction, String> 
         Err(_) => return Ok(FlashAction::LayoutUnreadable),
         Ok(_) => {}
     }
-    Ok(
-        match detect_gpt_free_space(path, MIN_GPT_FREE_SPACE_BYTES) {
-            Some(info) if info.has_existing_burnstick => FlashAction::UpdateInPlace {
+    let identity = burnstick::target::probe(path)
+        .map_err(|e| format!("{e:#}"))?
+        .ok_or_else(|| format!("{} does not exist.", path.display()))?;
+    Ok(inspect_path(path, &identity).map_or(FlashAction::LayoutUnreadable, FlashAction::from))
+}
+
+impl From<TargetLayout> for FlashAction {
+    fn from(layout: TargetLayout) -> Self {
+        match layout {
+            TargetLayout::Usable(info) if info.has_existing_burnstick => {
+                FlashAction::UpdateInPlace {
+                    preserved: info.preserved_partitions.len(),
+                }
+            }
+            TargetLayout::Usable(info) => FlashAction::AppendPartitions {
                 preserved: info.preserved_partitions.len(),
             },
-            Some(info) => FlashAction::AppendPartitions {
-                preserved: info.preserved_partitions.len(),
-            },
-            None => FlashAction::EraseRequired,
-        },
-    )
+            TargetLayout::Blank | TargetLayout::NeedsWipe(_) => FlashAction::EraseRequired,
+        }
+    }
 }
 
 /// A flash that waits for the user to confirm it. It holds the exact options that will run.
@@ -1901,6 +1912,7 @@ fn run_macos_privileged_reconfigure(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use burnstick::gpt_fat::GptFreeSpaceInfo;
 
     fn usb(n: usize) -> SelectedDrive {
         SelectedDrive::from_device(demo_devices()[n].clone())
@@ -2051,6 +2063,25 @@ mod tests {
         s.confirm_flash();
         assert!(s.job(s.selected_drive.as_ref().unwrap()).active.is_none());
         assert_eq!(std::fs::read(&img).unwrap(), before);
+    }
+
+    #[test]
+    fn flash_action_follows_the_target_layout() {
+        let usable = |has_existing_burnstick| {
+            FlashAction::from(TargetLayout::Usable(GptFreeSpaceInfo {
+                preserved_partitions: Vec::new(),
+                trailing_free_bytes: 0,
+                has_existing_burnstick,
+            }))
+        };
+        assert_eq!(usable(true), FlashAction::UpdateInPlace { preserved: 0 });
+        assert_eq!(
+            usable(false),
+            FlashAction::AppendPartitions { preserved: 0 }
+        );
+        for layout in [TargetLayout::Blank, TargetLayout::NeedsWipe("data".into())] {
+            assert_eq!(FlashAction::from(layout), FlashAction::EraseRequired);
+        }
     }
 
     #[test]
