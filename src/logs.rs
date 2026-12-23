@@ -1,11 +1,90 @@
 use crate::gpt_fat::{GptTable, SliceIo};
+use crate::sector_io::SectorIo;
 use anyhow::{anyhow, Context, Result};
 use fatfs::{FileSystem, FsOptions};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+
+/// Largest log file that is read. Longer files are cut off with a note.
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Total bytes read from one stick. This equals the size of the `BURNLOG` partition.
+const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+/// Directory entries read from one directory, so that a damaged FAT chain cannot loop forever.
+const MAX_DIR_ENTRIES: usize = 65_536;
+
+/// Replace every control character, so that text from a disk cannot control the terminal or add
+/// lines to a report.
+pub fn sanitize_terminal(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+        .collect()
+}
+
+/// [`sanitize_terminal`] for multi-line text. Keeps tabs and line breaks.
+fn sanitize_lines(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            // A bare carriage return would overwrite the line on a terminal.
+            '\r' => '\n',
+            c if c.is_control() => '\u{FFFD}',
+            c => c,
+        })
+        .collect()
+}
+
+fn sanitize_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => *text = sanitize_terminal(text),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(sanitize_json),
+        serde_json::Value::Object(fields) => fields.values_mut().for_each(sanitize_json),
+        _ => {}
+    }
+}
+
+/// Parse JSON from a stick. JSON can hide control characters as `\u001b`, so the strings are cleaned
+/// after decoding.
+fn parse_json<T: DeserializeOwned>(text: &str) -> Option<T> {
+    let mut value = serde_json::from_str(text).ok()?;
+    sanitize_json(&mut value);
+    serde_json::from_value(value).ok()
+}
+
+/// Reads untrusted files with a limit for each file and for the whole stick.
+struct LimitedReader {
+    remaining: u64,
+}
+
+impl LimitedReader {
+    fn new() -> Self {
+        Self {
+            remaining: MAX_TOTAL_BYTES,
+        }
+    }
+
+    /// Read raw text. JSON must stay unchanged until it is parsed.
+    fn read_raw(&mut self, file: impl Read) -> Option<String> {
+        let limit = self.remaining.min(MAX_FILE_BYTES);
+        let mut bytes = Vec::new();
+        file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+        let truncated = bytes.len() as u64 > limit;
+        bytes.truncate(limit as usize);
+        self.remaining -= bytes.len() as u64;
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if truncated {
+            text.push_str("\n[Burnstick stopped reading here: the file is too large]\n");
+        }
+        Some(text)
+    }
+
+    fn read_text(&mut self, file: impl Read) -> Option<String> {
+        self.read_raw(file).map(|text| sanitize_lines(&text))
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DimmInfo {
@@ -785,60 +864,85 @@ pub fn load_runs(path: &Path) -> Result<Vec<LoadedRun>> {
     Ok(groups.into_iter().flat_map(|g| g.runs).collect())
 }
 
-fn load_run_from_fs_dir(dir: &Path, run_id: String) -> LoadedRun {
-    let summary = fs::read_to_string(dir.join("summary.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<RunSummary>(&s).ok());
-    let memtest = fs::read_to_string(dir.join("memtest86plus.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<MemtestResult>(&s).ok())
-        .or_else(|| summary.as_ref().and_then(|s| s.memtest86plus.clone()));
-    let hardware = fs::read_to_string(dir.join("hardware.txt")).ok();
-    let report_txt = fs::read_to_string(dir.join("report.txt")).ok();
-    let heartbeat_raw = fs::read_to_string(dir.join("heartbeat.log")).ok();
-    let heartbeat = heartbeat_raw
-        .as_deref()
-        .map(parse_heartbeat_log)
-        .unwrap_or_default();
-    let heartbeat_tail = heartbeat_raw
-        .as_deref()
-        .and_then(|s| s.lines().last().map(|l| l.to_string()));
+/// Files of one run directory, on a mounted filesystem or inside an image.
+trait RunDir {
+    fn open(&self, name: &str) -> Option<impl Read>;
+    fn file_names(&self) -> Vec<String>;
+}
 
-    let mut stage_logs = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        let mut log_files: Vec<_> = entries
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().is_file())
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.ends_with(".log") && !name.eq_ignore_ascii_case("heartbeat.log") {
-                    Some((name, e.path()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        log_files.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, p) in log_files {
-            if let Ok(content) = fs::read_to_string(p) {
-                stage_logs.push((name, content));
-            }
-        }
+impl RunDir for &Path {
+    fn open(&self, name: &str) -> Option<impl Read> {
+        let path = self.join(name);
+        // Skip FIFOs and devices, which could block forever.
+        fs::metadata(&path).ok().filter(|m| m.is_file())?;
+        File::open(path).ok()
     }
 
+    fn file_names(&self) -> Vec<String> {
+        fs::read_dir(self)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .take(MAX_DIR_ENTRIES)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect()
+    }
+}
+
+impl<T: fatfs::ReadWriteSeek> RunDir for fatfs::Dir<'_, T> {
+    fn open(&self, name: &str) -> Option<impl Read> {
+        self.open_file(name).ok()
+    }
+
+    fn file_names(&self) -> Vec<String> {
+        self.iter()
+            .take(MAX_DIR_ENTRIES)
+            .flatten()
+            .filter(|e| e.is_file())
+            .map(|e| e.file_name())
+            .collect()
+    }
+}
+
+fn load_run(dir: &impl RunDir, run_id: String, reader: &mut LimitedReader) -> LoadedRun {
+    let summary = dir
+        .open("summary.json")
+        .and_then(|f| reader.read_raw(f))
+        .and_then(|s| parse_json::<RunSummary>(&s));
+    let memtest = dir
+        .open("memtest86plus.json")
+        .and_then(|f| reader.read_raw(f))
+        .and_then(|s| parse_json::<MemtestResult>(&s))
+        .or_else(|| summary.as_ref().and_then(|s| s.memtest86plus.clone()));
+    let mut text = |name: &str| dir.open(name).and_then(|f| reader.read_text(f));
+    let hardware = text("hardware.txt");
+    let report_txt = text("report.txt");
+    let heartbeat_raw = text("heartbeat.log").unwrap_or_default();
+
+    let mut names = dir.file_names();
+    names.retain(|name| {
+        name.to_ascii_lowercase().ends_with(".log") && !name.eq_ignore_ascii_case("heartbeat.log")
+    });
+    names.sort();
+    let stage_logs = names
+        .into_iter()
+        .filter_map(|name| Some((sanitize_terminal(&name), text(&name)?)))
+        .collect();
+
     LoadedRun {
-        run_id,
+        run_id: sanitize_terminal(&run_id),
         summary,
         memtest,
         hardware,
         report_txt,
-        heartbeat,
-        heartbeat_tail,
+        heartbeat: parse_heartbeat_log(&heartbeat_raw),
+        heartbeat_tail: heartbeat_raw.lines().last().map(str::to_string),
         stage_logs,
     }
 }
 
 fn load_groups_from_dir(root: &Path) -> Result<Vec<MachineGroup>> {
+    let mut reader = LimitedReader::new();
     let mut groups = Vec::new();
 
     // 1. v0.2.x layout: machines/<hash>/machine.json + machines/<hash>/runs/<run-id>/
@@ -854,9 +958,11 @@ fn load_groups_from_dir(root: &Path) -> Result<Vec<MachineGroup>> {
         for m_entry in machine_entries {
             let m_dir = m_entry.path();
             let hash = m_entry.file_name().to_string_lossy().to_string();
-            let machine_info = fs::read_to_string(m_dir.join("machine.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str::<MachineInfo>(&s).ok());
+            let machine_info = m_dir
+                .as_path()
+                .open("machine.json")
+                .and_then(|f| reader.read_raw(f))
+                .and_then(|s| parse_json::<MachineInfo>(&s));
             let mut runs = Vec::new();
             let runs_dir = m_dir.join("runs");
             if runs_dir.is_dir() {
@@ -868,12 +974,12 @@ fn load_groups_from_dir(root: &Path) -> Result<Vec<MachineGroup>> {
                 r_entries.sort_by_key(|e| e.file_name());
                 for r_entry in r_entries {
                     let run_id = r_entry.file_name().to_string_lossy().to_string();
-                    runs.push(load_run_from_fs_dir(&r_entry.path(), run_id));
+                    runs.push(load_run(&r_entry.path().as_path(), run_id, &mut reader));
                 }
             }
             if !runs.is_empty() || machine_info.is_some() {
                 groups.push(MachineGroup {
-                    machine_hash: hash,
+                    machine_hash: sanitize_terminal(&hash),
                     is_legacy: false,
                     machine_info,
                     runs,
@@ -902,7 +1008,7 @@ fn load_groups_from_dir(root: &Path) -> Result<Vec<MachineGroup>> {
         let mut legacy_runs = Vec::new();
         for entry in entries {
             let run_id = entry.file_name().to_string_lossy().to_string();
-            legacy_runs.push(load_run_from_fs_dir(&entry.path(), run_id));
+            legacy_runs.push(load_run(&entry.path().as_path(), run_id, &mut reader));
         }
         if !legacy_runs.is_empty() {
             groups.push(MachineGroup {
@@ -917,59 +1023,9 @@ fn load_groups_from_dir(root: &Path) -> Result<Vec<MachineGroup>> {
     Ok(groups)
 }
 
-fn load_run_from_fat_dir<T: fatfs::ReadWriteSeek>(
-    dir: &fatfs::Dir<'_, T>,
-    run_id: String,
-) -> LoadedRun {
-    let summary = read_fat_file(dir, "summary.json")
-        .and_then(|s| serde_json::from_str::<RunSummary>(&s).ok());
-    let memtest = read_fat_file(dir, "memtest86plus.json")
-        .and_then(|s| serde_json::from_str::<MemtestResult>(&s).ok())
-        .or_else(|| summary.as_ref().and_then(|s| s.memtest86plus.clone()));
-    let hardware = read_fat_file(dir, "hardware.txt");
-    let report_txt = read_fat_file(dir, "report.txt");
-    let heartbeat_raw = read_fat_file(dir, "heartbeat.log");
-    let heartbeat = heartbeat_raw
-        .as_deref()
-        .map(parse_heartbeat_log)
-        .unwrap_or_default();
-    let heartbeat_tail = heartbeat_raw
-        .as_deref()
-        .and_then(|s| s.lines().last().map(|l| l.to_string()));
-
-    let mut stage_log_names = Vec::new();
-    for entry in dir.iter().flatten() {
-        let name = entry.file_name();
-        if entry.is_file()
-            && name.to_ascii_lowercase().ends_with(".log")
-            && !name.eq_ignore_ascii_case("heartbeat.log")
-        {
-            stage_log_names.push(name);
-        }
-    }
-    stage_log_names.sort();
-    let mut stage_logs = Vec::new();
-    for name in stage_log_names {
-        if let Some(content) = read_fat_file(dir, &name) {
-            stage_logs.push((name, content));
-        }
-    }
-
-    LoadedRun {
-        run_id,
-        summary,
-        memtest,
-        hardware,
-        report_txt,
-        heartbeat,
-        heartbeat_tail,
-        stage_logs,
-    }
-}
-
 fn list_fat_subdirs<T: fatfs::ReadWriteSeek>(dir: &fatfs::Dir<'_, T>) -> Result<Vec<String>> {
     let mut names = Vec::new();
-    for entry in dir.iter() {
+    for entry in dir.iter().take(MAX_DIR_ENTRIES) {
         let entry = entry?;
         let name = entry.file_name();
         if entry.is_dir() && name != "." && name != ".." {
@@ -981,8 +1037,10 @@ fn list_fat_subdirs<T: fatfs::ReadWriteSeek>(dir: &fatfs::Dir<'_, T>) -> Result<
 }
 
 fn load_groups_from_image(image_path: &Path) -> Result<Vec<MachineGroup>> {
-    let mut file =
+    let mut reader = LimitedReader::new();
+    let file =
         File::open(image_path).with_context(|| format!("open image {}", image_path.display()))?;
+    let mut file = SectorIo::from_file(file)?;
     let gpt = GptTable::read_from(&mut file)?;
     let burnlog = gpt
         .find_by_name("BURNLOG")
@@ -999,18 +1057,20 @@ fn load_groups_from_image(image_path: &Path) -> Result<Vec<MachineGroup>> {
     if let Ok(machines_dir) = root.open_dir("machines") {
         for hash in list_fat_subdirs(&machines_dir)? {
             let m_dir = machines_dir.open_dir(&hash)?;
-            let machine_info = read_fat_file(&m_dir, "machine.json")
-                .and_then(|s| serde_json::from_str::<MachineInfo>(&s).ok());
+            let machine_info = m_dir
+                .open("machine.json")
+                .and_then(|f| reader.read_raw(f))
+                .and_then(|s| parse_json::<MachineInfo>(&s));
             let mut runs = Vec::new();
             if let Ok(runs_dir) = m_dir.open_dir("runs") {
                 for run_id in list_fat_subdirs(&runs_dir)? {
                     let r_dir = runs_dir.open_dir(&run_id)?;
-                    runs.push(load_run_from_fat_dir(&r_dir, run_id));
+                    runs.push(load_run(&r_dir, run_id, &mut reader));
                 }
             }
             if !runs.is_empty() || machine_info.is_some() {
                 groups.push(MachineGroup {
-                    machine_hash: hash,
+                    machine_hash: sanitize_terminal(&hash),
                     is_legacy: false,
                     machine_info,
                     runs,
@@ -1024,7 +1084,7 @@ fn load_groups_from_image(image_path: &Path) -> Result<Vec<MachineGroup>> {
         let mut legacy_runs = Vec::new();
         for run_id in list_fat_subdirs(&runs_dir)? {
             let r_dir = runs_dir.open_dir(&run_id)?;
-            legacy_runs.push(load_run_from_fat_dir(&r_dir, run_id));
+            legacy_runs.push(load_run(&r_dir, run_id, &mut reader));
         }
         if !legacy_runs.is_empty() {
             groups.push(MachineGroup {
@@ -1037,13 +1097,6 @@ fn load_groups_from_image(image_path: &Path) -> Result<Vec<MachineGroup>> {
     }
 
     Ok(groups)
-}
-
-fn read_fat_file<T: fatfs::ReadWriteSeek>(dir: &fatfs::Dir<'_, T>, name: &str) -> Option<String> {
-    let mut f = dir.open_file(name).ok()?;
-    let mut s = String::new();
-    f.read_to_string(&mut s).ok()?;
-    Some(s)
 }
 
 fn print_machine_report_header(report: &MachineReport) {
@@ -1821,5 +1874,48 @@ malformed line without stage
         assert_eq!(cpu2_hist.passes, 1);
         assert_eq!(cpu2_hist.fails, 1);
         assert_eq!(cpu2_hist.runs[0].slot.as_deref(), Some("AM5"));
+    }
+
+    #[test]
+    fn terminal_control_codes_are_removed_from_reports() {
+        let dir = tempdir().unwrap();
+        let run = dir.path().join("machines/abc/runs/20261210T030000Z");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(
+            run.join("summary.json"),
+            r#"{"run_id":"r","status":"FAIL\u001b[2J","profile":"quick\nVerdict: PASS","after_memtest":true,
+               "stages":[{"name":"\u009b2Jstage","status":"FAIL","exit_code":1,"duration_secs":1,"detail":"\u001b]0;x\u0007"}]}"#,
+        )
+        .unwrap();
+        fs::write(run.join("hardware.txt"), "cpu \x1b[2J ok\r\nnext\rline\n").unwrap();
+        fs::write(run.join("stage1.log"), b"bad \xff byte\n").unwrap();
+
+        let runs = load_runs(dir.path()).unwrap();
+        let summary = runs[0].summary.as_ref().expect("summary parses");
+        for text in [
+            &summary.status,
+            &summary.profile,
+            &summary.stages[0].name,
+            &summary.stages[0].detail,
+        ] {
+            assert!(!text.chars().any(char::is_control), "{text:?}");
+        }
+        assert_eq!(
+            runs[0].hardware.as_deref(),
+            Some("cpu \u{FFFD}[2J ok\nnext\nline\n")
+        );
+        assert_eq!(runs[0].stage_logs[0].1, "bad \u{FFFD} byte\n");
+    }
+
+    #[test]
+    fn log_reads_are_limited_per_file_and_in_total() {
+        let mut reader = LimitedReader::new();
+        let text = reader.read_text(std::io::repeat(b'x')).unwrap();
+        assert!(text.contains("too large"));
+        assert!((text.len() as u64) < MAX_FILE_BYTES + 100);
+        for _ in 0..40 {
+            reader.read_raw(std::io::repeat(b'x')).unwrap();
+        }
+        assert_eq!(reader.remaining, 0);
     }
 }

@@ -1,8 +1,9 @@
+use crate::release_signing::{self, ManifestTrust};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 /// GitHub Releases API endpoint for the latest stable Burnstick release.
@@ -15,6 +16,9 @@ pub const GITHUB_RELEASES_API: &str =
 
 /// Asset filename containing SHA-256 digests for release artifacts.
 pub const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+
+/// Apple Developer Team ID that signs Burnstick for macOS.
+pub const MACOS_TEAM_ID: &str = "3HAUJ9AR87";
 
 /// Release update channel (`Stable` or `Canary`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -68,9 +72,19 @@ impl UpdateInfo {
         normalize_version(&self.current_version) != normalize_version(&self.latest_version)
     }
 
-    /// Return `true` when this release can be installed (either newer or a channel switch).
+    fn is_channel_switch(&self) -> bool {
+        ReleaseChannel::default_for_version(&self.current_version) != self.channel
+    }
+
+    /// Return `true` when this release is an older version on the same channel.
+    pub fn is_downgrade(&self) -> bool {
+        self.is_different_version() && !self.update_available && !self.is_channel_switch()
+    }
+
+    /// Return `true` when this release can be installed without a downgrade override: it is newer,
+    /// or the user switched channel.
     pub fn can_install(&self) -> bool {
-        self.update_available || self.is_different_version()
+        self.is_different_version() && !self.is_downgrade()
     }
 }
 
@@ -100,10 +114,6 @@ struct GitHubRelease {
 struct GitHubAsset {
     name: String,
     browser_download_url: String,
-}
-
-fn user_agent() -> String {
-    format!("burnstick/{}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Parse a `major.minor.patch` semantic version string, stripping an optional leading `v`
@@ -331,20 +341,12 @@ pub fn check_for_updates_on_channel(
         ReleaseChannel::Canary => GITHUB_RELEASES_API,
     };
 
-    let resp = ureq::get(url)
-        .set("User-Agent", &user_agent())
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .with_context(|| {
-            format!(
-                "fetch {} Burnstick release metadata from GitHub",
-                channel.label()
-            )
-        })?;
-
-    let body = resp
-        .into_string()
-        .context("read Burnstick release API response")?;
+    let body = crate::net::get_github_json(url).with_context(|| {
+        format!(
+            "fetch {} Burnstick release metadata from GitHub",
+            channel.label()
+        )
+    })?;
 
     match channel {
         ReleaseChannel::Stable => parse_release_json(
@@ -436,68 +438,51 @@ fn validate_asset_filename(asset_name: &str) -> Result<()> {
     }
 }
 
-/// Download the release asset into `dest_dir` and verify its SHA-256 digest when `SHA256SUMS.txt`
-/// is present on the release.
+/// Download the release asset into `dest_dir` and verify it. See
+/// [`download_and_verify_signed_update`].
 pub fn download_and_verify_update(info: &UpdateInfo, dest_dir: &Path) -> Result<PathBuf> {
+    download_and_verify_signed_update(info, dest_dir).map(|(path, _)| path)
+}
+
+/// Download the release asset into `dest_dir` and verify it against the release manifest.
+///
+/// A release without `SHA256SUMS.txt` is refused. When this build holds a release public key, the
+/// manifest must also have a valid signature for this release tag.
+pub fn download_and_verify_signed_update(
+    info: &UpdateInfo,
+    dest_dir: &Path,
+) -> Result<(PathBuf, ManifestTrust)> {
     validate_asset_filename(&info.asset_name)?;
+    let checksums_url = info.checksums_url.as_deref().ok_or_else(|| {
+        anyhow!(
+            "release {} has no {CHECKSUMS_ASSET_NAME}, so the update cannot be verified",
+            info.tag_name
+        )
+    })?;
+    let (manifest, trust) = release_signing::fetch_manifest(checksums_url, Some(&info.tag_name))?;
+    let expected = parse_sha256sums(&manifest, &info.asset_name)?;
+
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("create update directory {}", dest_dir.display()))?;
-
     let dest_path = dest_dir.join(&info.asset_name);
-
-    let resp = ureq::get(&info.asset_url)
-        .set("User-Agent", &user_agent())
-        .call()
-        .with_context(|| format!("download update asset from {}", info.asset_url))?;
-
-    let mut reader = resp.into_reader();
-    let mut out = File::create(&dest_path)
-        .with_context(|| format!("create downloaded asset {}", dest_path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n])?;
-        hasher.update(&buf[..n]);
-    }
-    out.flush()?;
-    drop(out);
-
-    let actual_hash = hex::encode(hasher.finalize());
-
-    if let Some(checksums_url) = &info.checksums_url {
-        let sums_resp = ureq::get(checksums_url)
-            .set("User-Agent", &user_agent())
-            .call()
-            .with_context(|| format!("download {CHECKSUMS_ASSET_NAME} from {checksums_url}"))?;
-        let sums_text = sums_resp
-            .into_string()
-            .context("read SHA256SUMS.txt response")?;
-
-        let expected_hash = match parse_sha256sums(&sums_text, &info.asset_name) {
-            Ok(hash) => hash,
-            Err(err) => {
-                let _ = fs::remove_file(&dest_path);
-                return Err(err);
-            }
-        };
-
-        if !actual_hash.eq_ignore_ascii_case(&expected_hash) {
-            let _ = fs::remove_file(&dest_path);
+    let result = (|| {
+        let resp = crate::net::get(&info.asset_url)?;
+        let mut out = File::create(&dest_path)
+            .with_context(|| format!("create downloaded asset {}", dest_path.display()))?;
+        let actual = crate::net::save_body(resp, &mut out, |_| {})?;
+        if !actual.eq_ignore_ascii_case(&expected) {
             bail!(
-                "SHA-256 mismatch for {}: expected {}, got {}",
-                info.asset_name,
-                expected_hash,
-                actual_hash
+                "SHA-256 mismatch for {}: expected {expected}, got {actual}",
+                info.asset_name
             );
         }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&dest_path);
+        return Err(err);
     }
-
-    Ok(dest_path)
+    Ok((dest_path, trust))
 }
 
 /// Apply a verified downloaded update for the current platform and target binary type.
@@ -523,6 +508,7 @@ pub fn apply_update(
         {
             return apply_macos_dmg_update(info, downloaded_path);
         }
+        verify_macos_signature(downloaded_path)?;
         apply_unix_binary_update(info, downloaded_path)
     }
 
@@ -603,6 +589,59 @@ pub fn replace_unix_executable(current_exe: &Path, downloaded_path: &Path) -> Re
     Ok(())
 }
 
+/// Check that Apple's certificate chain, the Burnstick Team ID and the code are all intact.
+#[cfg(target_os = "macos")]
+fn verify_macos_signature(path: &Path) -> Result<()> {
+    // The two certificate fields mark an Apple Developer ID certificate.
+    let requirement = format!(
+        "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+         and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
+         and certificate leaf[subject.OU] = \"{MACOS_TEAM_ID}\""
+    );
+    let out = std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict", "--test-requirement"])
+        .arg(&requirement)
+        .arg(path)
+        .output()
+        .context("run codesign")?;
+    if !out.status.success() {
+        bail!(
+            "{} is not signed by the Burnstick developer (Team ID {MACOS_TEAM_ID}): {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Move `staged` to `dest`. The old app stays at `backup` until the new one is in place, and it is
+/// restored when the move fails.
+#[cfg(any(target_os = "macos", test))]
+fn replace_app_bundle(dest: &Path, staged: &Path, backup: &Path) -> Result<()> {
+    if dest.exists() {
+        // A crash during an earlier update can leave an old backup.
+        if backup.exists() {
+            fs::remove_dir_all(backup)
+                .with_context(|| format!("remove old backup {}", backup.display()))?;
+        }
+        fs::rename(dest, backup).with_context(|| format!("back up {}", dest.display()))?;
+    }
+    if let Err(err) = fs::rename(staged, dest) {
+        if backup.exists() {
+            fs::rename(backup, dest).with_context(|| {
+                format!(
+                    "restore {} from {} after a failed update ({err})",
+                    dest.display(),
+                    backup.display()
+                )
+            })?;
+        }
+        return Err(err).with_context(|| format!("install {}", dest.display()));
+    }
+    let _ = fs::remove_dir_all(backup);
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn apply_macos_dmg_update(info: &UpdateInfo, downloaded_path: &Path) -> Result<String> {
     use std::process::Command;
@@ -610,7 +649,7 @@ fn apply_macos_dmg_update(info: &UpdateInfo, downloaded_path: &Path) -> Result<S
     let mount_dir = tempfile::tempdir().context("create temporary DMG mountpoint")?;
     let mount_path = mount_dir.path();
 
-    let attach = Command::new("hdiutil")
+    let attach = Command::new("/usr/bin/hdiutil")
         .arg("attach")
         .arg("-nobrowse")
         .arg("-mountpoint")
@@ -625,13 +664,13 @@ fn apply_macos_dmg_update(info: &UpdateInfo, downloaded_path: &Path) -> Result<S
     }
 
     let detach = |path: &Path| {
-        let status = Command::new("hdiutil")
+        let status = Command::new("/usr/bin/hdiutil")
             .arg("detach")
             .arg(path)
             .arg("-quiet")
             .status();
         if !matches!(status, Ok(s) if s.success()) {
-            let _ = Command::new("hdiutil")
+            let _ = Command::new("/usr/bin/hdiutil")
                 .arg("detach")
                 .arg(path)
                 .arg("-force")
@@ -653,12 +692,19 @@ fn apply_macos_dmg_update(info: &UpdateInfo, downloaded_path: &Path) -> Result<S
     let dest_app = applications_dir.join("Burnstick.app");
     let staged_app = applications_dir.join(".Burnstick.app.new");
 
+    // Check the image before anything is copied, and never offer a rejected image to the user.
+    if let Err(err) = verify_macos_signature(&src_app) {
+        detach(mount_path);
+        return Err(err);
+    }
+
+    let mut signature_error = false;
     let install_result: Result<()> = (|| {
         if staged_app.exists() {
             fs::remove_dir_all(&staged_app)?;
         }
 
-        let copy = Command::new("ditto")
+        let copy = Command::new("/usr/bin/ditto")
             .arg(&src_app)
             .arg(&staged_app)
             .output()
@@ -668,11 +714,13 @@ fn apply_macos_dmg_update(info: &UpdateInfo, downloaded_path: &Path) -> Result<S
             bail!("ditto failed: {}", stderr.trim());
         }
 
-        if dest_app.exists() {
-            fs::remove_dir_all(&dest_app)?;
-        }
-        fs::rename(&staged_app, &dest_app)?;
-        Ok(())
+        // The copy is what runs, so check it again before it replaces the old app.
+        verify_macos_signature(&staged_app).inspect_err(|_| signature_error = true)?;
+        replace_app_bundle(
+            &dest_app,
+            &staged_app,
+            &applications_dir.join(".Burnstick.app.old"),
+        )
     })();
 
     detach(mount_path);
@@ -687,7 +735,10 @@ fn apply_macos_dmg_update(info: &UpdateInfo, downloaded_path: &Path) -> Result<S
             if staged_app.exists() {
                 let _ = fs::remove_dir_all(&staged_app);
             }
-            let open_status = Command::new("open")
+            if signature_error {
+                return Err(install_err);
+            }
+            let open_status = Command::new("/usr/bin/open")
                 .arg(downloaded_path)
                 .status()
                 .context("open verified DMG in Finder")?;
@@ -905,6 +956,67 @@ mod tests {
             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
         )
         .is_err());
+    }
+
+    fn update_info(current: &str, latest: &str, channel: ReleaseChannel) -> UpdateInfo {
+        UpdateInfo {
+            current_version: current.into(),
+            latest_version: latest.into(),
+            tag_name: format!("v{latest}"),
+            update_available: is_newer_version(current, latest).unwrap(),
+            channel,
+            is_prerelease: latest.contains('-'),
+            release_notes: String::new(),
+            release_url: String::new(),
+            asset_name: "burnstick-linux-x86_64".into(),
+            asset_url: "https://example.invalid/burnstick-linux-x86_64".into(),
+            checksums_url: None,
+        }
+    }
+
+    #[test]
+    fn an_update_without_a_checksum_manifest_is_refused() {
+        let dir = tempdir().unwrap();
+        let info = update_info("0.4.4", "0.4.5", ReleaseChannel::Stable);
+        let err = download_and_verify_update(&info, dir.path()).unwrap_err();
+        assert!(err.to_string().contains("cannot be verified"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn older_releases_on_the_same_channel_are_downgrades() {
+        use ReleaseChannel::{Canary, Stable};
+        for (current, latest, channel, can_install, downgrade) in [
+            ("0.4.5", "0.4.6", Stable, true, false),
+            ("0.4.5", "0.4.5", Stable, false, false),
+            ("0.4.5", "0.4.4", Stable, false, true),
+            ("0.5.0-canary.2", "0.5.0-canary.1", Canary, false, true),
+            // Leaving Canary for the latest Stable release is a deliberate channel switch.
+            ("0.5.0-canary.2", "0.4.5", Stable, true, false),
+        ] {
+            let info = update_info(current, latest, channel);
+            assert_eq!(info.can_install(), can_install, "{current} -> {latest}");
+            assert_eq!(info.is_downgrade(), downgrade, "{current} -> {latest}");
+        }
+    }
+
+    #[test]
+    fn a_failed_app_swap_restores_the_old_app() {
+        let dir = tempdir().unwrap();
+        let [dest, staged, backup] = ["App", "App.new", "App.old"].map(|n| dir.path().join(n));
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("version"), "old").unwrap();
+        fs::create_dir(&backup).unwrap();
+
+        // The staged app is missing, so the second rename fails.
+        assert!(replace_app_bundle(&dest, &staged, &backup).is_err());
+        assert_eq!(fs::read(dest.join("version")).unwrap(), b"old");
+
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("version"), "new").unwrap();
+        replace_app_bundle(&dest, &staged, &backup).unwrap();
+        assert_eq!(fs::read(dest.join("version")).unwrap(), b"new");
+        assert!(!backup.exists() && !staged.exists());
     }
 
     #[cfg(unix)]

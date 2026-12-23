@@ -27,19 +27,23 @@ pub enum Commands {
         #[arg(long)]
         device: PathBuf,
 
-        /// Local .img/.img.zst file or HTTP(S) URL. Downloads the latest GitHub release if omitted.
+        /// Local .img/.img.zst file or HTTPS URL. Downloads the latest GitHub release if omitted.
         #[arg(long)]
         image: Option<String>,
+
+        /// Expected SHA-256 digest of the --image file. Required for a URL.
+        #[arg(long, requires = "image")]
+        image_sha256: Option<String>,
 
         /// Download y-cruncher locally and inject it into BURNLOG (/extras/y-cruncher).
         #[arg(long)]
         with_ycruncher: bool,
 
-        /// Local y-cruncher .tar.xz archive or Linux x86_64 ELF binary to inject into BURNLOG.
+        /// Local y-cruncher .tar.xz archive, or a launcher with its Binaries directory beside it.
         #[arg(long)]
         ycruncher_path: Option<PathBuf>,
 
-        /// Force whole-disk overwrite even if the drive has existing GPT partitions with free trailing space.
+        /// Erase the whole disk. Without this flag, Burnstick refuses to erase a disk that holds data.
         #[arg(long)]
         wipe: bool,
 
@@ -59,7 +63,7 @@ pub enum Commands {
         #[arg(long)]
         no_ventoy: bool,
 
-        /// Local Ventoy Linux .tar.gz release archive (downloads the latest GitHub release if omitted).
+        /// Local Ventoy Linux .tar.gz release archive of the reviewed version (downloaded if omitted).
         #[arg(long)]
         ventoy_path: Option<PathBuf>,
     },
@@ -70,9 +74,13 @@ pub enum Commands {
         #[arg(long)]
         device: PathBuf,
 
-        /// Optional local .img/.img.zst file or HTTP(S) URL to update BURNBOOT in place.
+        /// Optional local .img/.img.zst file or HTTPS URL to update BURNBOOT in place.
         #[arg(long)]
         image: Option<String>,
+
+        /// Expected SHA-256 digest of the --image file. Required for a URL.
+        #[arg(long, requires = "image")]
+        image_sha256: Option<String>,
 
         /// Update burnstick.conf to a specific profile (quick, standard, thorough, smoke).
         #[arg(long)]
@@ -82,7 +90,7 @@ pub enum Commands {
         #[arg(long)]
         with_ycruncher: bool,
 
-        /// Local y-cruncher .tar.xz archive or Linux x86_64 ELF binary to inject into BURNLOG.
+        /// Local y-cruncher .tar.xz archive, or a launcher with its Binaries directory beside it.
         #[arg(long)]
         ycruncher_path: Option<PathBuf>,
 
@@ -129,6 +137,10 @@ pub enum Commands {
         /// Release channel to query (`stable` or `canary`). Defaults to the running build's channel.
         #[arg(long, value_parser = ["stable", "canary"])]
         channel: Option<String>,
+
+        /// Install the latest release even if it is older than this version.
+        #[arg(long)]
+        allow_downgrade: bool,
     },
 }
 
@@ -145,6 +157,8 @@ mod tests {
             "/dev/sdb",
             "--image",
             "burnstick.img",
+            "--image-sha256",
+            "abc",
             "--with-ycruncher",
             "--wipe",
             "--allow-non-removable",
@@ -157,6 +171,7 @@ mod tests {
             Commands::Flash {
                 device,
                 image,
+                image_sha256,
                 with_ycruncher,
                 ycruncher_path,
                 wipe,
@@ -168,6 +183,7 @@ mod tests {
             } => {
                 assert_eq!(device, PathBuf::from("/dev/sdb"));
                 assert_eq!(image.as_deref(), Some("burnstick.img"));
+                assert_eq!(image_sha256.as_deref(), Some("abc"));
                 assert!(with_ycruncher);
                 assert!(ycruncher_path.is_none());
                 assert!(wipe);
@@ -256,8 +272,13 @@ mod tests {
     fn parses_update_subcommand_flags() {
         let cli = Cli::try_parse_from(["burnstick", "update"]).expect("parse update");
         match cli.command {
-            Commands::Update { check, channel } => {
+            Commands::Update {
+                check,
+                channel,
+                allow_downgrade,
+            } => {
                 assert!(!check);
+                assert!(!allow_downgrade);
                 assert!(channel.is_none());
             }
             other => panic!("unexpected command: {other:?}"),
@@ -267,7 +288,7 @@ mod tests {
             Cli::try_parse_from(["burnstick", "update", "--check", "--channel", "canary"])
                 .expect("parse update --check --channel canary");
         match cli_check.command {
-            Commands::Update { check, channel } => {
+            Commands::Update { check, channel, .. } => {
                 assert!(check);
                 assert_eq!(channel.as_deref(), Some("canary"));
             }

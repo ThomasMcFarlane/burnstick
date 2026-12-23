@@ -1,20 +1,23 @@
-use crate::devices::list_removable_devices;
+use crate::exfat::{self, ExfatVolume};
 use crate::gpt_fat::{
-    align_up, copy_range, derive_partition_guid, encode_utf16le_name, extract_burnboot_efi,
-    sync_file_or_device, GptPartition, GptTable, SliceIo, BASIC_DATA_PART_GUID,
+    align_up, copy_range, extract_burnboot_efi, open_source_image, random_guid, read_fat_file,
+    write_fat_file, write_gpt_entry, GptPartition, GptTable, SliceIo, BASIC_DATA_PART_GUID,
     EFI_SYSTEM_PART_GUID, GPT_SIGNATURE, SECTOR_SIZE,
 };
-use anyhow::{anyhow, bail, Context, Result};
-use fatfs::{format_volume, FatType, FileSystem, FormatVolumeOptions, FsOptions};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use fatfs::{FileSystem, FsOptions};
 use flate2::read::GzDecoder;
-use serde::Deserialize;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-/// Official GitHub Releases API endpoint for Ventoy.
-pub const VENTOY_RELEASES_API: &str = "https://api.github.com/repos/ventoy/Ventoy/releases/latest";
+/// Reviewed Ventoy release. Change all three constants together.
+pub const VENTOY_VERSION: &str = "1.1.19";
+pub const VENTOY_URL: &str =
+    "https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz";
+pub const VENTOY_SHA256: &str = "7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9";
 
 /// Default size of the official `VTOYEFI` partition (32 MiB).
 pub const VTOYEFI_DEFAULT_BYTES: u64 = 32 * 1024 * 1024;
@@ -22,16 +25,13 @@ pub const VTOYEFI_DEFAULT_BYTES: u64 = 32 * 1024 * 1024;
 /// Minimum size for the `Ventoy` data partition (4 MiB for synthetic images; real USB drives use all remaining space).
 pub const MIN_VENTOY_PART_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Threshold above which `Ventoy` is formatted as FAT32 instead of auto-sized FAT16.
-const FAT32_MIN_BYTES: u64 = 34 * 1024 * 1024;
+/// Largest `ventoy.json` that Burnstick reads.
+const MAX_JSON_BYTES: u64 = 1024 * 1024;
 
-/// Metadata for the latest official Ventoy Linux release tarball.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VentoyRelease {
-    pub tag_name: String,
-    pub asset_name: String,
-    pub download_url: String,
-}
+/// First sector of Ventoy's BIOS core image on a GPT disk.
+const CORE_IMG_LBA: u64 = 34;
+/// The core image must end before the first partition at LBA 2048.
+const CORE_IMG_MAX_SECTORS: u64 = 2014;
 
 /// Extracted binary components from an official Ventoy Linux `.tar.gz` release.
 #[derive(Debug, Clone)]
@@ -64,84 +64,36 @@ pub struct UnifiedFlashReport {
     pub launcher_installed: bool,
 }
 
-#[derive(Deserialize)]
-struct GitHubRelease {
-    tag_name: String,
-    assets: Vec<GitHubAsset>,
+/// Reject a Ventoy archive that is not the reviewed release.
+fn verify_ventoy_archive(archive: &[u8]) -> Result<()> {
+    let actual = hex::encode(Sha256::digest(archive));
+    ensure!(
+        actual == VENTOY_SHA256,
+        "SHA-256 mismatch for Ventoy {VENTOY_VERSION}: expected {VENTOY_SHA256}, got {actual}"
+    );
+    Ok(())
 }
 
-#[derive(Deserialize)]
-struct GitHubAsset {
-    name: String,
-    browser_download_url: String,
-}
-
-/// Parse GitHub Releases API JSON and locate the official Linux `.tar.gz` Ventoy asset.
-pub fn parse_latest_ventoy_release(api_json: &str) -> Result<VentoyRelease> {
-    let release: GitHubRelease =
-        serde_json::from_str(api_json).context("parse Ventoy GitHub releases JSON")?;
-
-    let asset = release
-        .assets
-        .into_iter()
-        .find(|a| a.name.starts_with("ventoy-") && a.name.ends_with("-linux.tar.gz"))
-        .ok_or_else(|| {
-            anyhow!(
-                "Ventoy release {} does not contain a Linux .tar.gz asset",
-                release.tag_name
-            )
-        })?;
-
-    Ok(VentoyRelease {
-        tag_name: release.tag_name,
-        asset_name: asset.name,
-        download_url: asset.browser_download_url,
-    })
-}
-
-/// Fetch metadata for the latest official Ventoy release from GitHub.
-pub fn fetch_latest_ventoy_release() -> Result<VentoyRelease> {
-    let resp = ureq::get(VENTOY_RELEASES_API)
-        .set("User-Agent", "burnstick")
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .context("fetch latest Ventoy release metadata from GitHub")?;
-    let body = resp
-        .into_string()
-        .context("read Ventoy release API response")?;
-    parse_latest_ventoy_release(&body)
-}
-
-/// Download the Ventoy Linux `.tar.gz` archive from `url`.
-pub fn download_ventoy_tarball(url: &str) -> Result<Vec<u8>> {
-    let resp = ureq::get(url)
-        .set("User-Agent", "burnstick")
-        .call()
-        .with_context(|| format!("download Ventoy archive from {url}"))?;
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .read_to_end(&mut bytes)
-        .context("read Ventoy tarball stream")?;
-    Ok(bytes)
-}
-
-/// Load and extract a Ventoy payload from a local `.tar.gz` archive.
+/// Load a Ventoy payload from a local `.tar.gz` archive. Only the reviewed release is accepted.
 pub fn load_ventoy_payload_from_path(path: &Path) -> Result<VentoyPayload> {
     let bytes =
         fs::read(path).with_context(|| format!("read Ventoy archive {}", path.display()))?;
+    verify_ventoy_archive(&bytes)
+        .with_context(|| format!("{} was not used. Download {VENTOY_URL}", path.display()))?;
     extract_ventoy_payload(&bytes)
 }
 
-/// Fetch and extract the latest official Ventoy release at flash time.
-pub fn fetch_and_extract_latest_ventoy() -> Result<(VentoyRelease, VentoyPayload)> {
-    let release = fetch_latest_ventoy_release()?;
-    println!(
-        "Downloading official Ventoy {} ({})...",
-        release.tag_name, release.asset_name
-    );
-    let tarball = download_ventoy_tarball(&release.download_url)?;
-    let payload = extract_ventoy_payload(&tarball)?;
-    Ok((release, payload))
+/// Download, verify and extract the reviewed Ventoy release.
+pub fn download_ventoy_payload() -> Result<VentoyPayload> {
+    println!("Downloading official Ventoy {VENTOY_VERSION}...");
+    let resp = crate::net::get(VENTOY_URL)?;
+    let bar = crate::flash::make_progress_bar(crate::net::content_length(&resp));
+    let mut archive = Vec::new();
+    crate::net::save_body(resp, &mut archive, |n| bar.inc(n))?;
+    bar.finish_and_clear();
+    verify_ventoy_archive(&archive)?;
+    println!("SHA-256 verified: {VENTOY_SHA256}");
+    extract_ventoy_payload(&archive)
 }
 
 /// Extract `boot/boot.img`, optional `boot/core.img.xz`, and `ventoy.disk.img.xz`
@@ -211,23 +163,42 @@ pub fn extract_ventoy_payload(tar_gz_bytes: &[u8]) -> Result<VentoyPayload> {
 /// Defaults Ventoy to `/burnstick.efi` (`Burnstick Hardware Burn-In`) with a 1-second
 /// auto-boot timeout so touchscreen-only machines boot straight into the Burnstick GUI.
 pub fn generate_ventoy_json() -> String {
-    serde_json::to_string_pretty(&serde_json::json!({
-        "control": [
-            { "VTOY_DEFAULT_IMAGE": "/burnstick.efi" },
-            { "VTOY_MENU_TIMEOUT": "1" }
-        ],
-        "theme": {
-            "display_mode": "CLI"
-        },
-        "menu_alias": [
-            {
-                "image": "/burnstick.efi",
-                "alias": "Burnstick Hardware Burn-In"
-            }
-        ]
-    }))
-    .expect("serialise ventoy.json")
-        + "\n"
+    merge_ventoy_json("{}").expect("an empty object merges")
+}
+
+/// Add the Burnstick settings that an existing `ventoy.json` lacks. All settings of the user win.
+/// Returns `None` when the file is not a JSON object, because then it must stay unchanged.
+fn merge_ventoy_json(existing: &str) -> Option<String> {
+    // Windows editors may add a byte order mark.
+    let mut root: Value = serde_json::from_str(existing.trim_start_matches('\u{feff}')).ok()?;
+    let object = root.as_object_mut()?;
+
+    let control = object
+        .entry("control")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()?;
+    for (key, value) in [
+        ("VTOY_DEFAULT_IMAGE", "/burnstick.efi"),
+        ("VTOY_MENU_TIMEOUT", "1"),
+    ] {
+        if !control.iter().any(|item| item.get(key).is_some()) {
+            control.push(json!({ key: value }));
+        }
+    }
+    object
+        .entry("theme")
+        .or_insert_with(|| json!({ "display_mode": "CLI" }));
+    let aliases = object
+        .entry("menu_alias")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()?;
+    if !aliases.iter().any(|item| item["image"] == "/burnstick.efi") {
+        aliases.push(json!({
+            "image": "/burnstick.efi",
+            "alias": "Burnstick Hardware Burn-In"
+        }));
+    }
+    Some(serde_json::to_string_pretty(&root).ok()? + "\n")
 }
 
 /// Generate `/ventoy/ventoy_grub.cfg` for Ventoy's custom menu (F6).
@@ -324,360 +295,246 @@ pub fn plan_unified_gpt_layout(
     })
 }
 
-/// Detect the byte length of a target block device or regular file.
-pub fn detect_target_size_bytes(target_dev: &Path, file: &mut File) -> Result<u64> {
-    if let Ok(meta) = file.metadata() {
-        if meta.len() > 0 {
-            return Ok(meta.len());
-        }
-    }
-
-    if let Ok(end) = file.seek(SeekFrom::End(0)) {
-        if end > 0 {
-            return Ok(end);
-        }
-    }
-
-    if let Ok(devs) = list_removable_devices() {
-        let target_str = target_dev.to_string_lossy();
-        if let Some(found) = devs
-            .into_iter()
-            .find(|d| d.path == target_str && d.size_bytes > 0)
-        {
-            return Ok(found.size_bytes);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    if let Some(name) = target_dev.file_name().and_then(|n| n.to_str()) {
-        let sys_size = Path::new("/sys/block").join(name).join("size");
-        if let Ok(text) = fs::read_to_string(sys_size) {
-            if let Ok(sectors) = text.trim().parse::<u64>() {
-                if sectors > 0 {
-                    return Ok(sectors * SECTOR_SIZE);
-                }
-            }
-        }
-    }
-
-    bail!(
-        "unable to determine size of target device {}. Create or size the file first, or pass --no-ventoy.",
-        target_dev.display()
-    )
-}
-
-/// Flash a unified 4-partition GPT disk (`Ventoy`, `VTOYEFI`, `BURNBOOT`, `BURNLOG`)
-/// onto `target_dev` using a staged Burnstick raw image and an official Ventoy payload.
-pub fn flash_unified_ventoy_disk(
-    source_img: &Path,
-    target_dev: &Path,
-    payload: &VentoyPayload,
-) -> Result<UnifiedFlashReport> {
-    let mut src =
-        File::open(source_img).with_context(|| format!("open source {}", source_img.display()))?;
-    let src_gpt = GptTable::read_from(&mut src).context("parse source burnstick GPT")?;
-    if !src_gpt.header_crc_valid || !src_gpt.entries_crc_valid {
-        bail!("source burnstick image has invalid GPT CRCs");
-    }
-
-    let src_burnboot = src_gpt
-        .find_by_name("BURNBOOT")
-        .ok_or_else(|| anyhow!("source image is missing BURNBOOT partition"))?
-        .clone();
-    let src_burnlog = src_gpt
-        .find_by_name("BURNLOG")
-        .ok_or_else(|| anyhow!("source image is missing BURNLOG partition"))?
-        .clone();
-
-    let burnstick_efi = extract_burnboot_efi(source_img)?;
-
-    let mut dst = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(target_dev)
-        .with_context(|| format!("open target device {}", target_dev.display()))?;
-
-    let total_bytes = detect_target_size_bytes(target_dev, &mut dst)?;
-    let layout = plan_unified_gpt_layout(
-        total_bytes,
-        payload.vtoyefi_img.len() as u64,
-        src_burnboot.sector_len(),
-        src_burnlog.sector_len(),
-    )?;
-
-    // 1. Write protective MBR at LBA 0 (preserving Ventoy MBR bootstrap code when present).
+/// Build the protective MBR and the BIOS core image, as `VentoyWorker.sh` does for GPT disks.
+fn build_boot_area(payload: &VentoyPayload, total_lbas: u64) -> Result<([u8; 512], Vec<u8>)> {
     let mut mbr = [0u8; 512];
-    if payload.boot_img.len() >= 440 {
+    let mut core = Vec::new();
+    // The MBR boot code only works together with the core image, so install both or neither.
+    if let Some(image) = &payload.core_img {
+        ensure!(
+            payload.boot_img.len() >= 440,
+            "Ventoy boot.img is only {} bytes long",
+            payload.boot_img.len()
+        );
         mbr[0..440].copy_from_slice(&payload.boot_img[0..440]);
+        // Load the core image from LBA 34 instead of LBA 1.
+        mbr[92] = CORE_IMG_LBA as u8;
+
+        core.extend_from_slice(image);
+        core.truncate((CORE_IMG_MAX_SECTORS * SECTOR_SIZE) as usize);
+        core.resize(core.len().next_multiple_of(SECTOR_SIZE as usize), 0);
+        // The block list of the first core sector holds the LBA of the second one.
+        let second = 17_908 - (CORE_IMG_LBA * SECTOR_SIZE) as usize;
+        ensure!(core.len() > second, "Ventoy core.img is too small");
+        core[second] = CORE_IMG_LBA as u8 + 1;
     }
+    // Ventoy finds its own disk by this UUID and signature.
+    mbr[384..400].copy_from_slice(&random_guid()?);
+    mbr[440..444].copy_from_slice(&random_guid()?[..4]);
+    mbr[446 + 1..446 + 4].copy_from_slice(&[0x00, 0x02, 0x00]);
     mbr[446 + 4] = 0xEE; // GPT protective partition type
+    mbr[446 + 5..446 + 8].fill(0xFF);
     mbr[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
-    let mbr_sectors = (layout.total_lbas - 1).min(u32::MAX as u64) as u32;
+    let mbr_sectors = (total_lbas - 1).min(u64::from(u32::MAX)) as u32;
     mbr[446 + 12..446 + 16].copy_from_slice(&mbr_sectors.to_le_bytes());
     mbr[510] = 0x55;
     mbr[511] = 0xAA;
+    Ok((mbr, core))
+}
 
-    dst.seek(SeekFrom::Start(0))?;
-    dst.write_all(&mbr).context("write protective MBR")?;
+fn write_lba<D: Write + Seek>(dev: &mut D, lba: u64, bytes: &[u8], what: &str) -> Result<()> {
+    dev.seek(SeekFrom::Start(lba * SECTOR_SIZE))?;
+    dev.write_all(bytes)
+        .with_context(|| format!("write {what}"))
+}
 
-    // 2. Write Partition 1 (Ventoy): format as pure-Rust FAT32/FAT16 and populate config + launcher.
-    let ventoy_offset = layout.ventoy.0 * SECTOR_SIZE;
-    let ventoy_len = (layout.ventoy.1 - layout.ventoy.0 + 1) * SECTOR_SIZE;
+/// Write a unified 4-partition GPT disk (`Ventoy`, `VTOYEFI`, `BURNBOOT`, `BURNLOG`) to a disk of
+/// `total_bytes` bytes. Everything on the disk is lost. The caller must call
+/// [`crate::sector_io::SectorIo::finish`].
+pub fn flash_unified_ventoy_disk<D: Read + Write + Seek>(
+    source_img: &Path,
+    dev: &mut D,
+    total_bytes: u64,
+    payload: &VentoyPayload,
+) -> Result<UnifiedFlashReport> {
+    // Check everything that can fail before the first write.
+    let mut src = open_source_image(source_img)?;
+    let burnstick_efi = extract_burnboot_efi(source_img)?;
+    let layout = plan_unified_gpt_layout(
+        total_bytes,
+        payload.vtoyefi_img.len() as u64,
+        src.burnboot.sector_len(),
+        src.burnlog.sector_len(),
+    )?;
+    let (mbr, core) = build_boot_area(payload, layout.total_lbas)?;
+    let disk_guid = random_guid()?;
+    let mut entries = vec![0u8; 128 * 128];
+    for (slot, (type_guid, (first, last), name)) in
+        entries.as_chunks_mut::<128>().0.iter_mut().zip([
+            (BASIC_DATA_PART_GUID, layout.ventoy, "Ventoy"),
+            (EFI_SYSTEM_PART_GUID, layout.vtoyefi, "VTOYEFI"),
+            (EFI_SYSTEM_PART_GUID, layout.burnboot, "BURNBOOT"),
+            (BASIC_DATA_PART_GUID, layout.burnlog, "BURNLOG"),
+        ])
     {
-        let mut slice = SliceIo::new(&mut dst, ventoy_offset, ventoy_len)?;
-        let mut fmt_opts = FormatVolumeOptions::new().volume_label(*b"Ventoy     ");
-        if ventoy_len >= FAT32_MIN_BYTES {
-            fmt_opts = fmt_opts.fat_type(FatType::Fat32);
-        }
-        format_volume(&mut slice, fmt_opts).context("format Ventoy partition")?;
+        write_gpt_entry(slot, &type_guid, &random_guid()?, first, last, name);
     }
 
-    let launcher_installed = {
-        let slice = SliceIo::new(&mut dst, ventoy_offset, ventoy_len)?;
-        let fs = FileSystem::new(slice, FsOptions::new()).context("open Ventoy FAT filesystem")?;
-        let installed;
-        {
-            let root = fs.root_dir();
-            let ventoy_dir = root
-                .create_dir("ventoy")
-                .context("create /ventoy directory")?;
+    // Remove the old partition table first, so an interrupted flash is not mistaken for a disk
+    // that Burnstick can update in place.
+    let gpt_area = vec![0u8; (CORE_IMG_LBA * SECTOR_SIZE) as usize];
+    write_lba(dev, 0, &gpt_area, "blank partition table")?;
+    write_lba(
+        dev,
+        layout.total_lbas - CORE_IMG_LBA,
+        &gpt_area,
+        "blank backup partition table",
+    )?;
 
-            let mut json_file = ventoy_dir
-                .create_file("ventoy.json")
-                .context("create /ventoy/ventoy.json")?;
-            json_file.truncate()?;
-            json_file.write_all(generate_ventoy_json().as_bytes())?;
-            json_file.flush()?;
-
-            let mut grub_file = ventoy_dir
-                .create_file("ventoy_grub.cfg")
-                .context("create /ventoy/ventoy_grub.cfg")?;
-            grub_file.truncate()?;
-            grub_file.write_all(generate_ventoy_grub_cfg().as_bytes())?;
-            grub_file.flush()?;
-
-            if let Some(efi_bytes) = &burnstick_efi {
-                let mut efi_file = root
-                    .create_file("burnstick.efi")
-                    .context("create /burnstick.efi")?;
-                efi_file.truncate()?;
-                efi_file.write_all(efi_bytes)?;
-                efi_file.flush()?;
-                installed = true;
-            } else {
-                installed = false;
-            }
-        }
-        fs.unmount().context("flush Ventoy filesystem")?;
-        installed
-    };
-
-    // 3. Write Partition 2 (VTOYEFI) verbatim.
-    dst.seek(SeekFrom::Start(layout.vtoyefi.0 * SECTOR_SIZE))?;
-    dst.write_all(&payload.vtoyefi_img)
-        .context("write VTOYEFI partition image")?;
-
-    // 4. Copy Partition 3 (BURNBOOT) and Partition 4 (BURNLOG) from the staged burnstick image.
-    copy_range(
-        &mut src,
-        src_burnboot.byte_offset(),
-        &mut dst,
-        layout.burnboot.0 * SECTOR_SIZE,
-        src_burnboot.byte_len(),
-    )
-    .context("write BURNBOOT partition payload")?;
-
-    copy_range(
-        &mut src,
-        src_burnlog.byte_offset(),
-        &mut dst,
-        layout.burnlog.0 * SECTOR_SIZE,
-        src_burnlog.byte_len(),
-    )
-    .context("write BURNLOG partition payload")?;
-
-    // 5. Build and write primary and backup GPT partition tables and headers.
-    let disk_guid = derive_disk_guid(target_dev, total_bytes);
-    let mut entries = vec![0u8; 128 * 128];
-
-    write_gpt_entry(
-        &mut entries[0..128],
-        &BASIC_DATA_PART_GUID,
-        &derive_partition_guid(&disk_guid, "Ventoy"),
+    // Partition 1 (Ventoy): exFAT, so that it can hold files larger than 4 GiB.
+    let ventoy_offset = layout.ventoy.0 * SECTOR_SIZE;
+    let ventoy_len = (layout.ventoy.1 - layout.ventoy.0 + 1) * SECTOR_SIZE;
+    exfat::format(
+        &mut SliceIo::new(&mut *dev, ventoy_offset, ventoy_len)?,
+        ventoy_len,
         layout.ventoy.0,
-        layout.ventoy.1,
         "Ventoy",
-    );
-    write_gpt_entry(
-        &mut entries[128..256],
-        &EFI_SYSTEM_PART_GUID,
-        &derive_partition_guid(&disk_guid, "VTOYEFI"),
+    )
+    .context("format Ventoy partition")?;
+    {
+        let slice = SliceIo::new(&mut *dev, ventoy_offset, ventoy_len)?;
+        let mut volume = ExfatVolume::open(slice, ventoy_len).context("open Ventoy partition")?;
+        volume.write_file("ventoy/ventoy.json", generate_ventoy_json().as_bytes())?;
+        volume.write_file(
+            "ventoy/ventoy_grub.cfg",
+            generate_ventoy_grub_cfg().as_bytes(),
+        )?;
+        if let Some(efi_bytes) = &burnstick_efi {
+            volume.write_file("burnstick.efi", efi_bytes)?;
+        }
+    }
+
+    write_lba(
+        dev,
         layout.vtoyefi.0,
-        layout.vtoyefi.1,
-        "VTOYEFI",
-    );
-    write_gpt_entry(
-        &mut entries[256..384],
-        &EFI_SYSTEM_PART_GUID,
-        &derive_partition_guid(&disk_guid, "BURNBOOT"),
-        layout.burnboot.0,
-        layout.burnboot.1,
-        "BURNBOOT",
-    );
-    write_gpt_entry(
-        &mut entries[384..512],
-        &BASIC_DATA_PART_GUID,
-        &derive_partition_guid(&disk_guid, "BURNLOG"),
-        layout.burnlog.0,
-        layout.burnlog.1,
-        "BURNLOG",
-    );
+        &payload.vtoyefi_img,
+        "VTOYEFI partition image",
+    )?;
+    for (part, first, what) in [
+        (&src.burnboot, layout.burnboot.0, "BURNBOOT"),
+        (&src.burnlog, layout.burnlog.0, "BURNLOG"),
+    ] {
+        copy_range(
+            &mut src.file,
+            part.byte_offset(),
+            dev,
+            first * SECTOR_SIZE,
+            part.byte_len(),
+        )
+        .with_context(|| format!("write {what} partition payload"))?;
+    }
 
     let entries_crc = crc32fast::hash(&entries);
     let entries_sectors = (entries.len() as u64).div_ceil(SECTOR_SIZE);
     let backup_entries_lba = layout.backup_lba - entries_sectors;
-
-    let primary_hdr = build_gpt_header(
-        1,
+    let header = |current, other, entries_lba| {
+        build_gpt_header(
+            current,
+            other,
+            layout.first_usable_lba,
+            layout.last_usable_lba,
+            &disk_guid,
+            entries_lba,
+            entries_crc,
+        )
+    };
+    write_lba(dev, CORE_IMG_LBA, &core, "Ventoy BIOS core image")?;
+    write_lba(dev, backup_entries_lba, &entries, "backup GPT entries")?;
+    write_lba(
+        dev,
         layout.backup_lba,
-        layout.first_usable_lba,
-        layout.last_usable_lba,
-        &disk_guid,
-        2,
-        entries_crc,
-    );
-    let backup_hdr = build_gpt_header(
-        layout.backup_lba,
+        &header(layout.backup_lba, 1, backup_entries_lba),
+        "backup GPT header",
+    )?;
+    write_lba(dev, 2, &entries, "primary GPT entries")?;
+    write_lba(
+        dev,
         1,
-        layout.first_usable_lba,
-        layout.last_usable_lba,
-        &disk_guid,
-        backup_entries_lba,
-        entries_crc,
-    );
+        &header(1, layout.backup_lba, 2),
+        "primary GPT header",
+    )?;
+    write_lba(dev, 0, &mbr, "protective MBR")?;
+    dev.flush()?;
 
-    dst.seek(SeekFrom::Start(2 * SECTOR_SIZE))?;
-    dst.write_all(&entries)
-        .context("write primary GPT partition entries")?;
-    dst.seek(SeekFrom::Start(SECTOR_SIZE))?;
-    dst.write_all(&primary_hdr)
-        .context("write primary GPT header")?;
-
-    dst.seek(SeekFrom::Start(backup_entries_lba * SECTOR_SIZE))?;
-    dst.write_all(&entries)
-        .context("write backup GPT partition entries")?;
-    dst.seek(SeekFrom::Start(layout.backup_lba * SECTOR_SIZE))?;
-    dst.write_all(&backup_hdr)
-        .context("write backup GPT header")?;
-
-    dst.flush()?;
-    sync_file_or_device(&dst).context("sync target device")?;
-
-    // 6. Verify primary and backup GPT CRCs on read-back.
-    let verified = GptTable::read_from(&mut dst).context("verify primary GPT after flash")?;
-    if !verified.header_crc_valid || !verified.entries_crc_valid {
-        bail!("primary GPT CRC verification failed after unified Ventoy flash");
+    let gpt = GptTable::read_from(dev).context("verify primary GPT after flash")?;
+    let backup =
+        GptTable::read_at_lba(dev, layout.backup_lba).context("verify backup GPT after flash")?;
+    for table in [&gpt, &backup] {
+        if !table.header_crc_valid || !table.entries_crc_valid {
+            bail!("GPT CRC verification failed after unified Ventoy flash");
+        }
     }
-    let verified_backup = GptTable::read_at_lba(&mut dst, verified.backup_lba)
-        .context("verify backup GPT after flash")?;
-    if !verified_backup.header_crc_valid || !verified_backup.entries_crc_valid {
-        bail!("backup GPT CRC verification failed after unified Ventoy flash");
-    }
-
+    let find = |name: &str| {
+        gpt.find_by_name(name)
+            .cloned()
+            .ok_or_else(|| anyhow!("{name} partition missing after flash"))
+    };
     Ok(UnifiedFlashReport {
-        ventoy: verified
-            .find_by_name("Ventoy")
-            .ok_or_else(|| anyhow!("Ventoy partition missing after flash"))?
-            .clone(),
-        vtoyefi: verified
-            .find_by_name("VTOYEFI")
-            .ok_or_else(|| anyhow!("VTOYEFI partition missing after flash"))?
-            .clone(),
-        burnboot: verified
-            .find_by_name("BURNBOOT")
-            .ok_or_else(|| anyhow!("BURNBOOT partition missing after flash"))?
-            .clone(),
-        burnlog: verified
-            .find_by_name("BURNLOG")
-            .ok_or_else(|| anyhow!("BURNLOG partition missing after flash"))?
-            .clone(),
-        launcher_installed,
+        ventoy: find("Ventoy")?,
+        vtoyefi: find("VTOYEFI")?,
+        burnboot: find("BURNBOOT")?,
+        burnlog: find("BURNLOG")?,
+        launcher_installed: burnstick_efi.is_some(),
     })
 }
 
-/// Update `/burnstick.efi` on an existing FAT-formatted `Ventoy` partition in place
-/// without modifying any `.iso` files. Returns `Ok(true)` if updated, `Ok(false)` if
-/// the disk has no FAT-formatted `Ventoy` partition.
-pub fn update_ventoy_burnstick_launcher(target_dev: &Path, efi_bytes: &[u8]) -> Result<bool> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(target_dev)
-        .with_context(|| format!("open target device {}", target_dev.display()))?;
-
-    let gpt = GptTable::read_from(&mut file)?;
-    let Some(ventoy_part) = gpt.find_by_name("Ventoy").cloned() else {
+/// Update `/burnstick.efi` and the Burnstick entries of `ventoy.json` on an existing exFAT or FAT
+/// `Ventoy` partition. No other file changes. Returns `false` when the disk has no `Ventoy`
+/// partition or uses another filesystem.
+pub fn update_ventoy_burnstick_launcher<D: Read + Write + Seek>(
+    dev: &mut D,
+    efi_bytes: &[u8],
+) -> Result<bool> {
+    let gpt = GptTable::read_from(dev)?;
+    let Some(part) = gpt.find_by_name("Ventoy").cloned() else {
         return Ok(false);
     };
+    let (offset, len) = (part.byte_offset(), part.byte_len());
+    let mut boot_sector = [0u8; 512];
+    dev.seek(SeekFrom::Start(offset))?;
+    dev.read_exact(&mut boot_sector)?;
 
-    let slice = SliceIo::new(&mut file, ventoy_part.byte_offset(), ventoy_part.byte_len())?;
-    let Ok(fs) = FileSystem::new(slice, FsOptions::new()) else {
-        // Ventoy partition may be exFAT or NTFS; leave it untouched.
-        return Ok(false);
+    // `None` means that the user's file cannot be parsed and must stay as it is.
+    let merged_json = |existing: Option<Vec<u8>>| match existing {
+        Some(bytes) => {
+            let old = String::from_utf8_lossy(&bytes).into_owned();
+            let merged = merge_ventoy_json(&old);
+            if merged.is_none() {
+                println!("Kept /ventoy/ventoy.json unchanged because it is not valid JSON.");
+            }
+            merged.filter(|new| *new != old)
+        }
+        None => Some(generate_ventoy_json()),
     };
 
-    {
-        let root = fs.root_dir();
-        let mut efi_file = root
-            .create_file("burnstick.efi")
-            .context("update /burnstick.efi on Ventoy partition")?;
-        efi_file.truncate()?;
-        efi_file.write_all(efi_bytes)?;
-        efi_file.flush()?;
-
-        let ventoy_dir = root
-            .open_dir("ventoy")
-            .or_else(|_| root.create_dir("ventoy"))
-            .context("open or create /ventoy directory")?;
-        let mut json_file = ventoy_dir
-            .create_file("ventoy.json")
-            .context("update /ventoy/ventoy.json")?;
-        json_file.truncate()?;
-        json_file.write_all(generate_ventoy_json().as_bytes())?;
-        json_file.flush()?;
+    let slice = SliceIo::new(&mut *dev, offset, len)?;
+    if exfat::is_exfat(&boot_sector) {
+        let mut volume = ExfatVolume::open(slice, len).context("open Ventoy partition")?;
+        volume.write_file("burnstick.efi", efi_bytes)?;
+        let existing = volume.read_file("ventoy/ventoy.json", MAX_JSON_BYTES)?;
+        if let Some(text) = merged_json(existing) {
+            volume.write_file("ventoy/ventoy.json", text.as_bytes())?;
+        }
+    } else {
+        let Ok(fs) = FileSystem::new(slice, FsOptions::new()) else {
+            // NTFS, ext4 and others stay untouched.
+            return Ok(false);
+        };
+        {
+            let root = fs.root_dir();
+            write_fat_file(&root, "burnstick.efi", efi_bytes)?;
+            let dir = root
+                .create_dir("ventoy")
+                .context("open or create /ventoy directory")?;
+            let existing = read_fat_file(&dir, "ventoy.json", MAX_JSON_BYTES)?;
+            if let Some(text) = merged_json(existing) {
+                write_fat_file(&dir, "ventoy.json", text.as_bytes())?;
+            }
+        }
+        fs.unmount().context("flush Ventoy filesystem")?;
     }
-    fs.unmount().context("flush Ventoy filesystem")?;
-    sync_file_or_device(&file)?;
+    dev.flush()?;
     Ok(true)
-}
-
-fn derive_disk_guid(target_dev: &Path, total_bytes: u64) -> [u8; 16] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"burnstick-ventoy-gpt-v1");
-    hasher.update(target_dev.to_string_lossy().as_bytes());
-    hasher.update(total_bytes.to_le_bytes());
-    let digest = hasher.finalize();
-    let mut guid = [0u8; 16];
-    guid.copy_from_slice(&digest[..16]);
-    guid[7] = (guid[7] & 0x0F) | 0x40;
-    guid[8] = (guid[8] & 0x3F) | 0x80;
-    guid
-}
-
-fn write_gpt_entry(
-    slot: &mut [u8],
-    type_guid: &[u8; 16],
-    part_guid: &[u8; 16],
-    first_lba: u64,
-    last_lba: u64,
-    name: &str,
-) {
-    slot.fill(0);
-    slot[0..16].copy_from_slice(type_guid);
-    slot[16..32].copy_from_slice(part_guid);
-    slot[32..40].copy_from_slice(&first_lba.to_le_bytes());
-    slot[40..48].copy_from_slice(&last_lba.to_le_bytes());
-    slot[56..128].copy_from_slice(&encode_utf16le_name(name));
 }
 
 fn build_gpt_header(
@@ -710,8 +567,10 @@ fn build_gpt_header(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{BurnstickConfig, Profile};
-    use crate::gpt_fat::{inspect_burnlog, patch_burnlog, test_helpers::create_synthetic_image};
+    use crate::gpt_fat::test_helpers::{
+        create_synthetic_image, read_partition_file, write_partition_files,
+    };
+    use crate::sector_io::{test_device::StrictDevice, SectorIo};
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use tempfile::tempdir;
@@ -769,28 +628,65 @@ mod tests {
     }
 
     #[test]
-    fn parses_latest_ventoy_release_json() {
-        let json = r#"{
-            "tag_name": "v1.1.05",
-            "assets": [
-                {
-                    "name": "ventoy-1.1.05-windows.zip",
-                    "browser_download_url": "https://example.com/ventoy-1.1.05-windows.zip"
-                },
-                {
-                    "name": "ventoy-1.1.05-linux.tar.gz",
-                    "browser_download_url": "https://example.com/ventoy-1.1.05-linux.tar.gz"
-                }
-            ]
-        }"#;
+    fn only_the_reviewed_ventoy_archive_is_accepted() {
+        let archive = make_synthetic_ventoy_tar_gz(&[0xEB; 512], None, &[0x5A; 4096]);
+        let err = verify_ventoy_archive(&archive).unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"));
 
-        let rel = parse_latest_ventoy_release(json).unwrap();
-        assert_eq!(rel.tag_name, "v1.1.05");
-        assert_eq!(rel.asset_name, "ventoy-1.1.05-linux.tar.gz");
-        assert_eq!(
-            rel.download_url,
-            "https://example.com/ventoy-1.1.05-linux.tar.gz"
-        );
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ventoy.tar.gz");
+        fs::write(&path, &archive).unwrap();
+        assert!(load_ventoy_payload_from_path(&path).is_err());
+        assert!(VENTOY_URL.contains(&format!("/v{VENTOY_VERSION}/")));
+        assert_eq!(VENTOY_SHA256.len(), 64);
+    }
+
+    #[test]
+    fn ventoy_json_merge_keeps_user_settings() {
+        let user = r#"{
+            "control": [{"VTOY_MENU_TIMEOUT": "30"}, {"VTOY_DEFAULT_SEARCH_ROOT": "/iso"}],
+            "theme": {"file": "/ventoy/theme.txt"},
+            "persistence": [{"image": "/ubuntu.iso", "backend": "/p.dat"}],
+            "menu_alias": [{"image": "/win.iso", "alias": "Windows"}]
+        }"#;
+        let merged = merge_ventoy_json(user).unwrap();
+        let value: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(value["control"][0]["VTOY_MENU_TIMEOUT"], "30");
+        assert_eq!(value["control"][1]["VTOY_DEFAULT_SEARCH_ROOT"], "/iso");
+        assert_eq!(value["control"][2]["VTOY_DEFAULT_IMAGE"], "/burnstick.efi");
+        assert_eq!(value["control"].as_array().unwrap().len(), 3);
+        assert_eq!(value["theme"]["file"], "/ventoy/theme.txt");
+        assert_eq!(value["persistence"][0]["backend"], "/p.dat");
+        assert_eq!(value["menu_alias"][0]["alias"], "Windows");
+        assert_eq!(value["menu_alias"][1]["image"], "/burnstick.efi");
+        assert_eq!(merge_ventoy_json(&merged).unwrap(), merged);
+
+        assert!(merge_ventoy_json("{ not json").is_none());
+        assert!(merge_ventoy_json(r#"{"control": "text"}"#).is_none());
+    }
+
+    #[test]
+    fn boot_area_matches_the_ventoy_installer() {
+        let mut payload = VentoyPayload {
+            boot_img: vec![0x90; 512],
+            core_img: Some(vec![0x11; 1_048_064]),
+            vtoyefi_img: Vec::new(),
+        };
+        let (mbr, core) = build_boot_area(&payload, 1 << 20).unwrap();
+        assert_eq!(core.len() as u64, CORE_IMG_MAX_SECTORS * SECTOR_SIZE);
+        assert_eq!(mbr[92], 0x22);
+        assert_eq!(core[17_908 - 34 * 512], 0x23);
+        assert!(mbr[..92].iter().all(|&b| b == 0x90));
+        assert_eq!(mbr[446 + 4], 0xEE);
+        assert_eq!(mbr[510..], [0x55, 0xAA]);
+        let (other, _) = build_boot_area(&payload, 1 << 20).unwrap();
+        assert_ne!(mbr[384..400], other[384..400], "disk UUID is random");
+        assert_ne!(mbr[440..444], other[440..444], "disk signature is random");
+
+        // Boot code without its core image would hang a BIOS machine.
+        payload.core_img = None;
+        let (mbr, core) = build_boot_area(&payload, 1 << 20).unwrap();
+        assert!(core.is_empty() && mbr[..384].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -863,101 +759,69 @@ mod tests {
     fn flash_unified_ventoy_disk_writes_all_four_partitions_and_configs() {
         let dir = tempdir().unwrap();
         let src_img = dir.path().join("burnstick.img");
-        let target_disk = dir.path().join("usb-disk.img");
-
         create_synthetic_image(&src_img).unwrap();
-        // Inject a synthetic EFI binary into source BURNBOOT so /burnstick.efi is created.
-        let fake_efi = b"MZ\x90\x00FAKE_BURNSTICK_GRUBX64_EFI";
-        {
-            let mut f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&src_img)
-                .unwrap();
-            let gpt = GptTable::read_from(&mut f).unwrap();
-            let boot = gpt.find_by_name("BURNBOOT").unwrap().clone();
-            let slice = SliceIo::new(&mut f, boot.byte_offset(), boot.byte_len()).unwrap();
-            let fs = FileSystem::new(slice, FsOptions::new()).unwrap();
-            {
-                let efi = fs.root_dir().create_dir("EFI").unwrap();
-                let bs = efi.create_dir("burnstick").unwrap();
-                let mut ef = bs.create_file("grubx64.efi").unwrap();
-                ef.write_all(fake_efi).unwrap();
-            }
-            fs.unmount().unwrap();
-        }
+        let fake_efi = b"MZ\x90\x00FAKE_BURNSTICK_GRUBX64_EFI".as_slice();
+        write_partition_files(
+            &src_img,
+            "BURNBOOT",
+            &[("EFI/burnstick/grubx64.efi", fake_efi)],
+        );
+        write_partition_files(
+            &src_img,
+            "BURNLOG",
+            &[("burnstick.conf", b"PROFILE=quick\n")],
+        );
 
-        let cfg = BurnstickConfig::for_profile(Profile::Quick);
-        patch_burnlog(&src_img, &cfg.to_conf_string(), None, None).unwrap();
-
-        // Create a 128 MiB target disk image.
-        {
-            let f = File::create(&target_disk).unwrap();
-            f.set_len(128 * 1024 * 1024).unwrap();
-        }
-
-        let vtoyefi_sentinel = vec![0x3Cu8; 2 * 1024 * 1024];
+        let vtoyefi = vec![0x3Cu8; 2 * 1024 * 1024];
         let payload = VentoyPayload {
             boot_img: vec![0x90u8; 512],
-            core_img: None,
-            vtoyefi_img: vtoyefi_sentinel.clone(),
+            core_img: Some(vec![0x11; 1_048_064]),
+            vtoyefi_img: vtoyefi.clone(),
         };
+        // Unaligned writes fail on this device, as they do on a Windows disk handle.
+        let len = 128 * 1024 * 1024;
+        let mut dev = SectorIo::new(StrictDevice::new(len), len);
+        let report = flash_unified_ventoy_disk(&src_img, &mut dev, len, &payload).unwrap();
+        dev.finish().unwrap();
 
-        let report = flash_unified_ventoy_disk(&src_img, &target_disk, &payload).unwrap();
         assert!(report.launcher_installed);
-        assert_eq!(report.ventoy.index, 1);
-        assert_eq!(report.vtoyefi.index, 2);
-        assert_eq!(report.burnboot.index, 3);
-        assert_eq!(report.burnlog.index, 4);
-        assert!(!report.ventoy.is_efi_system());
-        assert!(report.vtoyefi.is_efi_system());
-        assert!(report.burnboot.is_efi_system());
-        assert!(!report.burnlog.is_efi_system());
+        let parts = [
+            &report.ventoy,
+            &report.vtoyefi,
+            &report.burnboot,
+            &report.burnlog,
+        ];
+        assert_eq!(parts.map(|p| p.index), [1, 2, 3, 4]);
+        assert_eq!(parts.map(|p| p.is_efi_system()), [false, true, true, false]);
+        let start = report.vtoyefi.byte_offset() as usize;
+        assert!(dev.inner().data[start..start + vtoyefi.len()] == vtoyefi);
 
-        // Verify VTOYEFI written verbatim.
-        let mut df = File::open(&target_disk).unwrap();
-        let mut read_vtoyefi = vec![0u8; vtoyefi_sentinel.len()];
-        df.seek(SeekFrom::Start(report.vtoyefi.byte_offset()))
-            .unwrap();
-        df.read_exact(&mut read_vtoyefi).unwrap();
-        assert_eq!(read_vtoyefi, vtoyefi_sentinel);
+        let slice = SliceIo::new(
+            &mut dev,
+            report.ventoy.byte_offset(),
+            report.ventoy.byte_len(),
+        )
+        .unwrap();
+        let mut volume = ExfatVolume::open(slice, report.ventoy.byte_len()).unwrap();
+        let mut read = |path: &str| volume.read_file(path, 1 << 20).unwrap().unwrap();
+        assert_eq!(read("burnstick.efi"), fake_efi);
+        assert_eq!(
+            read("ventoy/ventoy.json"),
+            generate_ventoy_json().as_bytes()
+        );
+        assert!(String::from_utf8(read("ventoy/ventoy_grub.cfg"))
+            .unwrap()
+            .contains("chainloader ($burnboot)/EFI/burnstick/grubx64.efi"));
+        assert_eq!(
+            read_partition_file(&mut dev, "BURNLOG", "burnstick.conf").unwrap(),
+            b"PROFILE=quick\n"
+        );
 
-        // Verify Ventoy partition contains /ventoy/ventoy.json, /ventoy/ventoy_grub.cfg, and /burnstick.efi.
-        {
-            let slice = SliceIo::new(
-                &mut df,
-                report.ventoy.byte_offset(),
-                report.ventoy.byte_len(),
-            )
-            .unwrap();
-            let fs = FileSystem::new(slice, FsOptions::new()).unwrap();
-            let root = fs.root_dir();
-
-            let mut efi_read = Vec::new();
-            root.open_file("burnstick.efi")
-                .unwrap()
-                .read_to_end(&mut efi_read)
-                .unwrap();
-            assert_eq!(efi_read, fake_efi);
-
-            let vdir = root.open_dir("ventoy").unwrap();
-            let mut json_read = String::new();
-            vdir.open_file("ventoy.json")
-                .unwrap()
-                .read_to_string(&mut json_read)
-                .unwrap();
-            assert!(json_read.contains("Burnstick Hardware Burn-In"));
-
-            let mut grub_read = String::new();
-            vdir.open_file("ventoy_grub.cfg")
-                .unwrap()
-                .read_to_string(&mut grub_read)
-                .unwrap();
-            assert!(grub_read.contains("chainloader ($burnboot)/EFI/burnstick/grubx64.efi"));
-        }
-
-        // Verify BURNLOG is intact.
-        let (conf, _) = inspect_burnlog(&target_disk).unwrap();
-        assert_eq!(conf.as_deref(), Some(cfg.to_conf_string().as_str()));
+        // Reflashing the same disk gives new partition GUIDs.
+        let before = GptTable::read_from(&mut dev).unwrap();
+        flash_unified_ventoy_disk(&src_img, &mut dev, len, &payload).unwrap();
+        let after = GptTable::read_from(&mut dev).unwrap();
+        assert_ne!(before.raw_entries, after.raw_entries);
+        assert_ne!(before.raw_header[56..72], after.raw_header[56..72]);
     }
 }
