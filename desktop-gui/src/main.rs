@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 
+mod privileged;
 mod state;
 mod theme;
 mod views;
 
 use rune::{App, AppSpec, ColorScheme, Titlebar, Tx, Waker};
 use state::{
-    scene_flash, scene_landing, scene_reconfigure, scene_reports, scene_reports_empty,
-    scene_updates, AppState, APP_ICON_PNG,
+    scene_flash, scene_flash_confirm, scene_landing, scene_reconfigure, scene_reports,
+    scene_reports_empty, scene_updates, AppState, APP_ICON_PNG,
 };
 use std::path::PathBuf;
 
@@ -19,6 +20,7 @@ fn build_spec() -> AppSpec<AppState> {
         scenes: &[
             ("landing", scene_landing),
             ("flash", scene_flash),
+            ("flash-confirm", scene_flash_confirm),
             ("reconfigure", scene_reconfigure),
             ("reports", scene_reports),
             ("reports-empty", scene_reports_empty),
@@ -151,6 +153,66 @@ mod tests {
         assert!(rt.find("landing-screen").is_some());
         assert!(rt.find("tab-flash").is_none());
         assert!(rt.find("partition-preview").is_none());
+    }
+
+    #[test]
+    fn flash_dialog_blocks_the_page_and_cancels() {
+        let mut state = AppState::default();
+        scene_flash_confirm(&mut state);
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(state, views::view, WINDOW_SIZE, env);
+        rt.frame(0.0);
+        assert!(rt.find("flash-confirm-dialog").is_some());
+        assert!(rt.find("flash-confirm-action").is_some());
+
+        // The page behind the dialog does not react.
+        let wipe = rt.state.wipe_disk;
+        let (tx, ty) = rt.find("toggle-wipe").expect("wipe toggle");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.wipe_disk, wipe);
+        assert!(rt.state.flash_confirm.is_some());
+
+        let (x, y) = rt.find("flash-confirm-cancel").expect("cancel button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(2.0 / 60.0);
+        assert!(rt.state.flash_confirm.is_none());
+        assert!(rt.state.jobs.values().all(|job| job.active.is_none()));
+    }
+
+    #[test]
+    fn flash_button_opens_the_dialog_instead_of_flashing() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("target.img");
+        std::fs::write(&img, vec![0u8; 4096]).unwrap();
+        let mut state = AppState::default();
+        state.set_selected_drive(state::SelectedDrive::from_manual_path(
+            img.to_string_lossy().into_owned(),
+        ));
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(state, views::view, WINDOW_SIZE, env);
+        rt.frame(0.0);
+        assert!(rt.find("toggle-allow-non-removable").is_some());
+
+        rt.click("flash-start-button");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("flash-confirm-dialog").is_none());
+        assert!(rt.find("flash-error-banner").is_some());
+
+        rt.state.allow_non_removable = true;
+        rt.click("flash-start-button");
+        rt.frame(2.0 / 60.0);
+        assert!(rt.find("flash-confirm-dialog").is_some());
+        assert!(rt.find("flash-confirm-non-removable").is_some());
+        assert_eq!(std::fs::read(&img).unwrap(), vec![0u8; 4096]);
     }
 
     #[test]

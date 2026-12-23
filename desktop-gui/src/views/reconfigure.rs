@@ -1,4 +1,5 @@
-use crate::state::{AppState, SelectedDrive, YcruncherAction};
+use super::flash::allow_non_removable_row;
+use crate::state::{AppState, DriveOp, SelectedDrive, YcruncherAction};
 use crate::theme::{
     accent, accent_solid, bg_app, bg_input, bg_selected, bg_surface_alt, border_strong,
     border_subtle, danger, danger_bg, h_divider, labeled_input, mono, pill, primary_button, sans,
@@ -43,6 +44,8 @@ pub fn view(s: &AppState, drive: &SelectedDrive) -> El {
 }
 
 fn update_options_section(s: &AppState, drive: &SelectedDrive) -> El {
+    let job = s.job(drive);
+    let updating = job.is_running(DriveOp::Reconfigure);
     let subtitle = format!(
         "Update BURNBOOT, default profile, or y-cruncher on {} without touching Ventoy ISOs or BURNLOG history.",
         drive.path
@@ -146,6 +149,13 @@ fn update_options_section(s: &AppState, drive: &SelectedDrive) -> El {
         ));
     }
 
+    if !drive.removable {
+        c = c.child(allow_non_removable_row(
+            "reconf-toggle-allow-non-removable",
+            s,
+        ));
+    }
+
     c = c.child(h_divider()).child(
         row()
             .w_full()
@@ -163,17 +173,17 @@ fn update_options_section(s: &AppState, drive: &SelectedDrive) -> El {
             )
             .child(primary_button(
                 "reconf-apply-btn",
-                if s.reconf_busy {
-                    "Updating..."
-                } else {
-                    "Apply In-Place Update"
+                match job.active {
+                    Some(DriveOp::Reconfigure) => "Updating...",
+                    Some(_) => "Drive busy...",
+                    None => "Apply In-Place Update",
                 },
-                s.reconf_busy,
+                job.active.is_some(),
                 |s: &mut AppState| s.start_reconfigure(),
             )),
     );
 
-    if let Some(err) = &s.reconf_error {
+    if let Some(err) = &job.reconf_error {
         c = c.child(wrapped_banner(
             Some("reconf-error-banner"),
             format!("Reconfigure failed: {err}"),
@@ -189,8 +199,8 @@ fn update_options_section(s: &AppState, drive: &SelectedDrive) -> El {
                 |s: &mut AppState| s.open_macos_privacy_settings(),
             )));
         }
-    } else if let Some(msg) = &s.reconf_status {
-        let (fg, bg) = if s.reconf_busy {
+    } else if let Some(msg) = &job.reconf_status {
+        let (fg, bg) = if updating {
             (warn(), warn_bg())
         } else {
             (success(), success_bg())
@@ -208,9 +218,12 @@ fn update_options_section(s: &AppState, drive: &SelectedDrive) -> El {
 }
 
 fn doctor_section(s: &AppState, drive: &SelectedDrive) -> El {
-    let badge = if s.doctor_error.is_some() {
+    let job = s.job(drive);
+    let badge = if job.is_running(DriveOp::Doctor) {
+        pill("RUNNING", warn(), warn_bg())
+    } else if job.doctor_error.is_some() {
         pill("FAIL", danger(), danger_bg())
-    } else if s.doctor_report.is_some() {
+    } else if job.doctor_report.is_some() {
         pill("HEALTHY", success(), success_bg())
     } else {
         pill("READY", accent(), bg_selected())
@@ -231,17 +244,17 @@ fn doctor_section(s: &AppState, drive: &SelectedDrive) -> El {
             .child(section_title("Doctor Validation", Some(&subtitle)).grow(1.0))
             .child(row().gap(8.0).center_y().child(badge).child(primary_button(
                 "reconf-run-doctor",
-                if s.doctor_busy {
-                    "Running..."
-                } else {
-                    "Run Doctor"
+                match job.active {
+                    Some(DriveOp::Doctor) => "Running...",
+                    Some(_) => "Drive busy...",
+                    None => "Run Doctor",
                 },
-                s.doctor_busy,
+                job.active.is_some(),
                 |s: &mut AppState| s.start_doctor(),
             ))),
     );
 
-    if let Some(err) = &s.doctor_error {
+    if let Some(err) = &job.doctor_error {
         c = c.child(wrapped_banner(
             Some("doctor-error-banner"),
             format!("Doctor check failed: {err}"),
@@ -259,7 +272,7 @@ fn doctor_section(s: &AppState, drive: &SelectedDrive) -> El {
         }
     }
 
-    let report_body = s.doctor_report.clone().unwrap_or_else(|| {
+    let report_body = job.doctor_report.clone().unwrap_or_else(|| {
         format!(
             "Click Run Doctor to inspect GPT headers, BURNBOOT EFI loaders, BURNLOG/burnstick.conf, and /extras/y-cruncher on {}.",
             drive.path
@@ -278,7 +291,7 @@ fn doctor_section(s: &AppState, drive: &SelectedDrive) -> El {
             .child(wrapped_text(
                 &report_body,
                 mono(12.0).lh(18.0),
-                if s.doctor_report.is_some() {
+                if job.doctor_report.is_some() {
                     text_primary()
                 } else {
                     text_secondary()
