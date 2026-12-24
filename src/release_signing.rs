@@ -1,42 +1,44 @@
-//! Offline signature verification for the release checksum manifest (`SHA256SUMS.txt`).
+//! Signature verification for the release checksum manifest (`SHA256SUMS.txt`).
 //!
 //! Releases are signed with [minisign](https://jedisct1.github.io/minisign/), which uses Ed25519.
-//! The private key stays on an offline machine and never enters CI.
 //!
 //! # State
 //!
-//! [`RELEASE_PUBLIC_KEYS`] is empty because the release key does not exist yet. Until a key is
-//! added, updates are checked against the SHA-256 manifest only, and Burnstick says so. After a key
-//! is added, a missing or invalid signature stops the update.
+//! [`RELEASE_PUBLIC_KEYS`] holds the Burnstick release key, so a missing or invalid signature stops
+//! an update or an image download. Releases made before signing began have no signature, so this
+//! build refuses them.
 //!
-//! # Create the key (once, on an offline machine)
+//! # How a release is signed
 //!
-//! ```text
-//! minisign -G -E -p burnstick-release.pub -s burnstick-release.key
-//! ```
+//! The `publish` job in `.github/workflows/release.yml` signs `SHA256SUMS.txt` automatically. It
+//! runs in the protected `release` environment, which holds the two signing secrets:
 //!
-//! `-E` selects Ed25519. minisign 2 otherwise creates a key type that Burnstick cannot verify.
+//! - `BURNSTICK_MINISIGN_SECRET_KEY_BASE64`: the whole minisign secret key file, in base64.
+//! - `BURNSTICK_MINISIGN_PASSWORD`: the password of that key file.
 //!
-//! Keep `burnstick-release.key` and its password offline. Copy the second line of
-//! `burnstick-release.pub` (it starts with `RW`) into [`RELEASE_PUBLIC_KEYS`]. To rotate the key,
-//! ship a release that lists both keys before you sign with the new one.
-//!
-//! # Sign a release
-//!
-//! ```text
-//! gh release download v1.2.3 --pattern SHA256SUMS.txt
-//! minisign -S -s burnstick-release.key -m SHA256SUMS.txt -t "burnstick tag:v1.2.3"
-//! gh release upload v1.2.3 SHA256SUMS.txt.minisig
-//! ```
+//! Both are backed up in Cloudwarden. The job verifies the new signature against the public key
+//! before it uploads anything, then publishes `SHA256SUMS.txt.minisig` beside the manifest.
 //!
 //! The trusted comment must contain `tag:<release tag>`. It stops an attacker who can edit releases
 //! from reusing an old signed manifest under a newer tag.
+//!
+//! # Rotate the key
+//!
+//! ```text
+//! minisign -G -p burnstick-release.pub -s burnstick-release.key
+//! ```
+//!
+//! Add the second line of `burnstick-release.pub` (it starts with `RW`) to [`RELEASE_PUBLIC_KEYS`].
+//! Ship a release that lists both keys and is signed with the old one. Then replace the two secrets
+//! and the public key in `release.yml`. Do not sign with `minisign -l`, because Burnstick refuses
+//! legacy signatures.
 
 use anyhow::{anyhow, bail, Context, Result};
 use minisign_verify::{PublicKey, Signature};
 
 /// Trusted minisign public keys (base64, as in line 2 of the `.pub` file).
-pub const RELEASE_PUBLIC_KEYS: &[&str] = &[];
+pub const RELEASE_PUBLIC_KEYS: &[&str] =
+    &["RWTEEt3P0st3/H0U63hEafAUNxQuKuANhv1UtjbX0FhaEB/X7CEJ6XbJ"];
 
 /// Suffix of the detached signature that sits beside `SHA256SUMS.txt`.
 pub const SIGNATURE_SUFFIX: &str = ".minisig";
@@ -44,7 +46,7 @@ pub const SIGNATURE_SUFFIX: &str = ".minisig";
 /// How far the authenticity of a checksum manifest was proven.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestTrust {
-    /// A trusted offline key signed the manifest.
+    /// A trusted release key signed the manifest.
     Signed,
     /// This build has no release key, so only the SHA-256 digests protect the download.
     ChecksumOnly,
