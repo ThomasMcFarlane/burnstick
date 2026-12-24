@@ -265,11 +265,13 @@ jobs:
           path: burnstick-x86_64.img.zst
           if-no-files-found: error
 
+  # Holds the minisign release key. It must not compile code or run the build artifacts.
   publish:
     name: Publish GitHub Release
     needs: [build-cli, sign-macos, build-gui, build-image]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment: release
     permissions:
       contents: write
       id-token: write
@@ -333,6 +335,42 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: release-files
         run: sha256sum -- * > SHA256SUMS.txt
+      - name: Install minisign
+        env:
+          VERSION: "0.12"
+          SHA256: 9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73
+        run: |
+          set -euo pipefail
+          curl -sSfL --proto '=https' -o "${RUNNER_TEMP}/minisign.tgz" \
+            "https://github.com/jedisct1/minisign/releases/download/${VERSION}/minisign-${VERSION}-linux.tar.gz"
+          echo "${SHA256}  ${RUNNER_TEMP}/minisign.tgz" | sha256sum --check --strict
+          mkdir -p "${RUNNER_TEMP}/bin"
+          tar -xzf "${RUNNER_TEMP}/minisign.tgz" -C "${RUNNER_TEMP}/bin" --strip-components=2 \
+            minisign-linux/x86_64/minisign
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+      - name: Sign SHA256SUMS.txt
+        env:
+          BURNSTICK_MINISIGN_SECRET_KEY_BASE64: ${{ secrets.BURNSTICK_MINISIGN_SECRET_KEY_BASE64 }}
+          BURNSTICK_MINISIGN_PASSWORD: ${{ secrets.BURNSTICK_MINISIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${BURNSTICK_MINISIGN_SECRET_KEY_BASE64:?secret is not set}"
+          : "${BURNSTICK_MINISIGN_PASSWORD:?secret is not set}"
+          # mktemp creates the file with mode 0600.
+          KEY_FILE="$(mktemp "${RUNNER_TEMP}/minisign-key.XXXXXXXX")"
+          trap 'rm -f -- "${KEY_FILE}"' EXIT
+          base64 --decode <<< "${BURNSTICK_MINISIGN_SECRET_KEY_BASE64}" > "${KEY_FILE}"
+          minisign -S -s "${KEY_FILE}" -m release-files/SHA256SUMS.txt \
+            -t "burnstick tag:${GITHUB_REF_NAME}" <<< "${BURNSTICK_MINISIGN_PASSWORD}"
+      # The key must match RELEASE_PUBLIC_KEYS in src/release_signing.rs. A bad signature stops the
+      # release before anything is uploaded.
+      - name: Verify the SHA256SUMS.txt signature
+        run: |
+          set -euo pipefail
+          COMMENT="$(minisign -V -H -Q \
+            -P "RWTEEt3P0st3/H0U63hEafAUNxQuKuANhv1UtjbX0FhaEB/X7CEJ6XbJ" \
+            -m release-files/SHA256SUMS.txt)"
+          test "${COMMENT}" = "burnstick tag:${GITHUB_REF_NAME}"
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

@@ -79,15 +79,34 @@ fn only_publish_can_write() {
 fn signing_secrets_stay_out_of_build_jobs() {
     let (_, jobs) = split_jobs(&workflow("release.yml"));
     for (name, job) in &jobs {
-        assert_eq!(job.contains("${{ secrets."), name == "sign-macos", "{name}");
+        let holds_secrets = matches!(name.as_str(), "sign-macos" | "publish");
+        assert_eq!(job.contains("${{ secrets."), holds_secrets, "{name}");
+        if holds_secrets {
+            assert!(job.contains("environment: release"), "{name}");
+            for forbidden in ["cargo", "rust-toolchain", "npm", "pip ", "brew "] {
+                assert!(!job.contains(forbidden), "{name} runs {forbidden}");
+            }
+        }
     }
-    let sign = &jobs["sign-macos"];
-    assert!(sign.contains("environment: release"));
-    assert!(sign.contains("helper.requirement"));
-    for forbidden in ["cargo", "rust-toolchain", "npm", "pip ", "brew "] {
-        assert!(!sign.contains(forbidden), "sign-macos runs {forbidden}");
-    }
+    assert!(jobs["sign-macos"].contains("helper.requirement"));
     assert!(!workflow("ci.yml").contains("${{ secrets."));
+}
+
+#[test]
+fn publish_verifies_with_an_embedded_release_key() {
+    let (_, jobs) = split_jobs(&workflow("release.yml"));
+    let publish = &jobs["publish"];
+    assert!(
+        !burnstick::release_signing::RELEASE_PUBLIC_KEYS.is_empty(),
+        "RELEASE_PUBLIC_KEYS must contain at least one release key"
+    );
+    let matches_embedded = burnstick::release_signing::RELEASE_PUBLIC_KEYS
+        .iter()
+        .any(|key| publish.contains(&format!("-P \"{key}\"")));
+    assert!(
+        matches_embedded,
+        "publish must verify SHA256SUMS.txt against a key in RELEASE_PUBLIC_KEYS"
+    );
 }
 
 #[test]
