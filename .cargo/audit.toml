@@ -1,0 +1,9 @@
+# cargo-audit configuration (read automatically by `cargo-audit audit` from repo root)
+
+[advisories]
+ignore = [
+    # Transitive dependency of pinned `rune` (rev 89c91cda, `rune-accesskit-unix` -> `zbus 5.19.0`).
+    # Medium-severity Linux D-Bus disconnect DoS on unknown header fields; `zbus 6.9.0` is a breaking
+    # major upgrade requiring a full `rune` framework upgrade. Remove this entry when `rune` is upgraded.
+    "RUSTSEC-2026-0724",
+]
