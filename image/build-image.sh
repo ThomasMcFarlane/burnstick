@@ -44,6 +44,7 @@ stage_compile() {
         "$MEMTEST_SHA256" "${WORK_DIR}/memtest.tar.gz"
     tar -xzf "${WORK_DIR}/memtest.tar.gz" --strip-components=1 -C "${WORK_DIR}/memtest"
     patch -d "${WORK_DIR}/memtest" -p1 < "${SCRIPT_DIR}/patches/memtest86plus-auto-reboot.patch"
+    patch -d "${WORK_DIR}/memtest" -p1 < "${SCRIPT_DIR}/patches/memtest86plus-screen-scaling.patch"
     make -C "${WORK_DIR}/memtest/build64" -j"$(nproc)" memtest.efi
     test -f "${WORK_DIR}/memtest/build64/memtest.efi"
 
