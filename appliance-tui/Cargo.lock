@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "burnstick-tui"
-version = "0.5.0-canary.9"
+version = "0.5.0-canary.12"
 dependencies = [
  "crossterm",
  "fontdue",

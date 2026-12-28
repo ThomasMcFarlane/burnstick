@@ -30,7 +30,7 @@ fn build_agent(https_only: bool, connect: Duration, read: Duration) -> ureq::Age
         .timeout_connect(connect)
         .timeout_read(read)
         .timeout_write(read)
-        .user_agent(concat!("burnstick/", env!("CARGO_PKG_VERSION")))
+        .user_agent(&format!("burnstick/{}", crate::APP_VERSION))
         .build()
 }
 

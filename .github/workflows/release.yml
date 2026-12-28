@@ -2,8 +2,14 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -13,23 +19,47 @@ jobs:
     name: Check tag and dependency advisories
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      should_release: ${{ steps.version.outputs.should_release }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
     steps:
-      - name: Require the tag commit to be on main
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq .status)"
-          case "${status}" in
-            identical | behind) echo "Tag commit is on main (${status})." ;;
-            *)
-              echo "::error::Tag commit ${GITHUB_SHA} is not on main (${status})."
-              exit 1
-              ;;
-          esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify Cargo.toml version sync and release tag
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 scripts/sync-version.py --check)"
+          TAG="v${VERSION}"
+          echo "release_tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            python3 scripts/sync-version.py --check --tag "${GITHUB_REF_NAME}" >/dev/null
+            status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq .status)"
+            case "${status}" in
+              identical | behind) echo "Tag ${TAG} matches Cargo.toml and is on main (${status})." ;;
+              *)
+                echo "::error::Tag commit ${GITHUB_SHA} is not on main (${status})."
+                exit 1
+                ;;
+            esac
+            echo "should_release=true" >> "${GITHUB_OUTPUT}"
+          else
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>"${RUNNER_TEMP}/tag-check.err"; then
+              echo "Tag ${TAG} already exists; skipping automated release."
+              echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            elif grep -q "HTTP 404" "${RUNNER_TEMP}/tag-check.err"; then
+              echo "New Cargo.toml version ${VERSION} detected without tag ${TAG}; starting automated release."
+              echo "should_release=true" >> "${GITHUB_OUTPUT}"
+            else
+              cat "${RUNNER_TEMP}/tag-check.err" >&2
+              exit 1
+            fi
+          fi
       - name: Install cargo-audit
+        if: steps.version.outputs.should_release == 'true'
         env:
           VERSION: "0.23.0"
           SHA256: b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59
@@ -41,6 +71,7 @@ jobs:
           tar -xzf "${RUNNER_TEMP}/cargo-audit.tgz" -C "${RUNNER_TEMP}/bin" --strip-components=1
           echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
       - name: Audit locked dependencies
+        if: steps.version.outputs.should_release == 'true'
         run: |
           cargo-audit audit --deny unsound --deny yanked --file Cargo.lock
           cargo-audit audit --deny unsound --deny yanked --file desktop-gui/Cargo.lock
@@ -49,6 +80,7 @@ jobs:
   build-cli:
     name: Build CLI (${{ matrix.target }})
     needs: preflight
+    if: needs.preflight.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -82,10 +114,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
       - name: Build release binary
+        shell: bash
         env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-        run: cargo build --locked --release --target ${{ matrix.target }}
+        run: BURNSTICK_RELEASE_VERSION="${RELEASE_TAG#v}" cargo build --locked --release --target ${{ matrix.target }}
       - name: Stage release artifact
         shell: bash
         run: |
@@ -101,6 +135,7 @@ jobs:
   build-macos:
     name: Build unsigned macOS binaries (${{ matrix.target }})
     needs: preflight
+    if: needs.preflight.outputs.should_release == 'true'
     runs-on: macos-latest
     timeout-minutes: 60
     strategy:
@@ -116,9 +151,11 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       - name: Build CLI and desktop GUI release binaries
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
         run: |
-          cargo build --locked --release --target ${{ matrix.target }}
-          cargo build --locked --release --manifest-path desktop-gui/Cargo.toml --target ${{ matrix.target }}
+          BURNSTICK_RELEASE_VERSION="${RELEASE_TAG#v}" cargo build --locked --release --target ${{ matrix.target }}
+          BURNSTICK_RELEASE_VERSION="${RELEASE_TAG#v}" cargo build --locked --release --manifest-path desktop-gui/Cargo.toml --target ${{ matrix.target }}
       - name: Stage unsigned binaries
         run: |
           mkdir -p unsigned
@@ -134,7 +171,8 @@ jobs:
   # Holds the Apple signing secrets. It must not compile or run third-party code.
   sign-macos:
     name: Sign and notarise macOS CLI + App (${{ matrix.target }})
-    needs: build-macos
+    needs: [preflight, build-macos]
+    if: needs.preflight.outputs.should_release == 'true'
     runs-on: macos-latest
     timeout-minutes: 60
     environment: release
@@ -157,6 +195,8 @@ jobs:
           name: unsigned-macos-${{ matrix.target }}
           path: unsigned
       - name: Assemble the CLI and app bundle
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
         run: |
           mkdir -p dist
           chmod 755 unsigned/burnstick unsigned/burnstick-gui
@@ -165,7 +205,7 @@ jobs:
             unsigned/burnstick-gui \
             unsigned/burnstick \
             dist/Burnstick.app \
-            "${GITHUB_REF_NAME#v}"
+            "${RELEASE_TAG#v}"
       - name: Sign and notarise macOS CLI binary and .app/.dmg bundle
         env:
           DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64 }}
@@ -192,6 +232,7 @@ jobs:
   build-gui:
     name: Build Desktop GUI (${{ matrix.target }})
     needs: preflight
+    if: needs.preflight.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -215,7 +256,10 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       - name: Build desktop GUI release binary
-        run: cargo build --locked --release --manifest-path desktop-gui/Cargo.toml --target ${{ matrix.target }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+        run: BURNSTICK_RELEASE_VERSION="${RELEASE_TAG#v}" cargo build --locked --release --manifest-path desktop-gui/Cargo.toml --target ${{ matrix.target }}
       - name: Stage Linux or Windows GUI binary
         shell: bash
         run: |
@@ -230,6 +274,7 @@ jobs:
   build-image:
     name: Build USB appliance image
     needs: preflight
+    if: needs.preflight.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -268,7 +313,8 @@ jobs:
   # Holds the minisign release key. It must not compile code or run the build artifacts.
   publish:
     name: Publish GitHub Release
-    needs: [build-cli, sign-macos, build-gui, build-image]
+    needs: [preflight, build-cli, sign-macos, build-gui, build-image]
+    if: needs.preflight.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release
@@ -350,6 +396,7 @@ jobs:
           echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
       - name: Sign SHA256SUMS.txt
         env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
           BURNSTICK_MINISIGN_SECRET_KEY_BASE64: ${{ secrets.BURNSTICK_MINISIGN_SECRET_KEY_BASE64 }}
           BURNSTICK_MINISIGN_PASSWORD: ${{ secrets.BURNSTICK_MINISIGN_PASSWORD }}
         run: |
@@ -361,16 +408,18 @@ jobs:
           trap 'rm -f -- "${KEY_FILE}"' EXIT
           base64 --decode <<< "${BURNSTICK_MINISIGN_SECRET_KEY_BASE64}" > "${KEY_FILE}"
           minisign -S -s "${KEY_FILE}" -m release-files/SHA256SUMS.txt \
-            -t "burnstick tag:${GITHUB_REF_NAME}" <<< "${BURNSTICK_MINISIGN_PASSWORD}"
+            -t "burnstick tag:${RELEASE_TAG}" <<< "${BURNSTICK_MINISIGN_PASSWORD}"
       # The key must match RELEASE_PUBLIC_KEYS in src/release_signing.rs. A bad signature stops the
       # release before anything is uploaded.
       - name: Verify the SHA256SUMS.txt signature
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
         run: |
           set -euo pipefail
           COMMENT="$(minisign -V -H -Q \
             -P "RWTEEt3P0st3/H0U63hEafAUNxQuKuANhv1UtjbX0FhaEB/X7CEJ6XbJ" \
             -m release-files/SHA256SUMS.txt)"
-          test "${COMMENT}" = "burnstick tag:${GITHUB_REF_NAME}"
+          test "${COMMENT}" = "burnstick tag:${RELEASE_TAG}"
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -378,14 +427,36 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
         run: |
+          set -euo pipefail
+          if TAG_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" 2>"${RUNNER_TEMP}/tag-check.err")"; then
+            TAG_OBJ_TYPE="$(printf '%s' "${TAG_JSON}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["type"])')"
+            TAG_OBJ_SHA="$(printf '%s' "${TAG_JSON}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["sha"])')"
+            if [[ "${TAG_OBJ_TYPE}" == "tag" ]]; then
+              TAG_COMMIT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_OBJ_SHA}" --jq .object.sha)"
+            else
+              TAG_COMMIT_SHA="${TAG_OBJ_SHA}"
+            fi
+            if [[ "${TAG_COMMIT_SHA}" != "${GITHUB_SHA}" ]]; then
+              echo "::error::Tag ${RELEASE_TAG} points to ${TAG_COMMIT_SHA}, expected ${GITHUB_SHA}."
+              exit 1
+            fi
+          elif grep -q "HTTP 404" "${RUNNER_TEMP}/tag-check.err"; then
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref="refs/tags/${RELEASE_TAG}" \
+              -f sha="${GITHUB_SHA}"
+          else
+            cat "${RUNNER_TEMP}/tag-check.err" >&2
+            exit 1
+          fi
           RELEASE_ARGS=(
             --repo "${GITHUB_REPOSITORY}"
-            --title "burnstick ${GITHUB_REF_NAME}"
+            --title "burnstick ${RELEASE_TAG}"
             --generate-notes
             --verify-tag
           )
-          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+          if [[ "${RELEASE_TAG}" == *-* ]]; then
             RELEASE_ARGS+=(--prerelease)
           fi
-          gh release create "${GITHUB_REF_NAME}" release-files/* "${RELEASE_ARGS[@]}"
+          gh release create "${RELEASE_TAG}" release-files/* "${RELEASE_ARGS[@]}"

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 #[derive(Debug, Parser)]
 #[command(
     name = "burnstick",
-    version,
+    version = crate::APP_VERSION,
     about = "Flash, inspect, and read logs from the burnstick USB hardware burn-in appliance"
 )]
 pub struct Cli {

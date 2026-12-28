@@ -114,7 +114,7 @@ fn publish_accepts_only_the_expected_assets() {
     let (_, jobs) = split_jobs(&workflow("release.yml"));
     let publish = &jobs["publish"];
     assert!(!publish.contains("merge-multiple") && !publish.contains("pattern:"));
-    assert!(publish.contains("needs: [build-cli, sign-macos, build-gui, build-image]"));
+    assert!(publish.contains("needs: [preflight, build-cli, sign-macos, build-gui, build-image]"));
     assert!(publish.contains("diff -u expected.txt actual.txt"));
 
     let assets: Vec<&str> = publish
@@ -164,4 +164,54 @@ fn releases_are_locked_audited_and_attested() {
     let attest = publish.find("actions/attest-build-provenance@").unwrap();
     assert!(attest < publish.find("gh release create").unwrap());
     assert!(publish.contains("subject-path: release-files/*"));
+}
+
+#[test]
+fn crate_manifest_versions_stay_in_sync() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let read_ver = |rel: &str| {
+        let text = fs::read_to_string(root.join(rel)).expect("manifest");
+        let mut in_pkg = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_pkg = trimmed == "[package]";
+                continue;
+            }
+            if in_pkg {
+                if let Some(rest) = trimmed.strip_prefix("version = \"") {
+                    if let Some(ver) = rest.strip_suffix('"') {
+                        return ver.to_string();
+                    }
+                }
+            }
+        }
+        panic!("missing [package] version in {rel}");
+    };
+    let canonical = read_ver("Cargo.toml");
+    assert_eq!(read_ver("desktop-gui/Cargo.toml"), canonical);
+    assert_eq!(read_ver("appliance-tui/Cargo.toml"), canonical);
+}
+
+#[test]
+fn release_builds_embed_git_tag_version() {
+    let (header, jobs) = split_jobs(&workflow("release.yml"));
+    assert!(
+        header.contains("branches:\n      - main"),
+        "release.yml must auto-release on main pushes when Cargo.toml version bumps"
+    );
+    let preflight = &jobs["preflight"];
+    assert!(preflight.contains("python3 scripts/sync-version.py --check"));
+    assert!(preflight.contains("python3 scripts/sync-version.py --check --tag"));
+    for name in ["build-cli", "build-macos", "build-gui"] {
+        let job = &jobs[name];
+        let build_lines: Vec<&str> = job.lines().filter(|l| l.contains("cargo build")).collect();
+        assert!(!build_lines.is_empty(), "{name} must run cargo build");
+        for line in build_lines {
+            assert!(
+                line.contains(r#"BURNSTICK_RELEASE_VERSION="${RELEASE_TAG#v}""#),
+                "{name} cargo build must embed release tag version: {line}"
+            );
+        }
+    }
 }

@@ -495,7 +495,7 @@ fn stage_image(source: &ImageSource) -> Result<NamedTempFile> {
             download_image(url, digest, staged.as_file_mut())?;
         }
         ImageSource::LatestRelease => {
-            let version = env!("CARGO_PKG_VERSION");
+            let version = crate::APP_VERSION;
             let (base, tag) = if version.contains('-') {
                 let tag = format!("v{version}");
                 (

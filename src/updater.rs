@@ -712,7 +712,7 @@ pub fn check_for_updates_on_channel(
     channel: ReleaseChannel,
 ) -> Result<UpdateInfo> {
     check_for_updates_with_fetchers(
-        env!("CARGO_PKG_VERSION"),
+        crate::APP_VERSION,
         target,
         channel,
         std::env::consts::OS,
@@ -727,7 +727,7 @@ pub fn check_for_updates_on_channel(
 pub fn check_for_updates(target: TargetKind) -> Result<UpdateInfo> {
     check_for_updates_on_channel(
         target,
-        ReleaseChannel::default_for_version(env!("CARGO_PKG_VERSION")),
+        ReleaseChannel::default_for_version(crate::APP_VERSION),
     )
 }
 
