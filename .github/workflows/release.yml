@@ -12,6 +12,10 @@ on:
         required: false
         default: false
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -56,6 +60,7 @@ jobs:
   build-cli:
     name: Build CLI (${{ matrix.target }})
     needs: preflight
+    if: github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -108,6 +113,7 @@ jobs:
   build-macos:
     name: Build unsigned macOS binaries (${{ matrix.target }})
     needs: preflight
+    if: github.event_name == 'push'
     runs-on: macos-latest
     timeout-minutes: 60
     strategy:
@@ -147,15 +153,34 @@ jobs:
     needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check for local Apple SDK root
+        id: inix_root
+        run: |
+          set -euo pipefail
+          ROOT_DIR="${INIX_ROOT:-${HOME}/.inix}"
+          if [ -f "${ROOT_DIR}/env.sh" ] || [ -d "${ROOT_DIR}/xcode-inputs/sdks/MacOSX.platform/Developer/SDKs/MacOSX.sdk" ]; then
+            echo "available=true" >> "${GITHUB_OUTPUT}"
+            echo "path=${ROOT_DIR}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "available=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::iNIX local Apple SDK root not present at ${ROOT_DIR}. Skipping iNIX aarch64-apple-darwin build on public ubuntu-latest (native build-macos remains active for release signing)."
+          fi
+      - name: Check out repository
+        if: steps.inix_root.outputs.available == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: steps.inix_root.outputs.available == 'true'
         with:
           toolchain: stable
           targets: aarch64-apple-darwin
       - name: Install pinned iNIX CLI
+        if: steps.inix_root.outputs.available == 'true'
         env:
           INIX_VERSION: "v0.5.0"
           INIX_SHA256: f0979e7c313a79939e122ea9d167cde55360681bce93a07427c9177775bedc5e
@@ -166,20 +191,38 @@ jobs:
           echo "${INIX_SHA256}  ${RUNNER_TEMP}/inix.tgz" | sha256sum --check --strict
           mkdir -p "${RUNNER_TEMP}/inix-bin"
           tar -xzf "${RUNNER_TEMP}/inix.tgz" -C "${RUNNER_TEMP}/inix-bin"
-          echo "${RUNNER_TEMP}/inix-bin" >> "${GITHUB_PATH}"
-      - name: Check for local Apple SDK root
-        id: inix_root
-        run: |
-          set -euo pipefail
           "${RUNNER_TEMP}/inix-bin/inix" --version || true
-          ROOT_DIR="${INIX_ROOT:-${HOME}/.inix}"
-          if [ -f "${ROOT_DIR}/env.sh" ] || [ -d "${ROOT_DIR}/xcode-inputs/sdks/MacOSX.platform/Developer/SDKs/MacOSX.sdk" ]; then
-            echo "available=true" >> "${GITHUB_OUTPUT}"
-            echo "path=${ROOT_DIR}" >> "${GITHUB_OUTPUT}"
-          else
-            echo "available=false" >> "${GITHUB_OUTPUT}"
-            echo "::notice::iNIX local Apple SDK root not present at ${ROOT_DIR}. Skipping iNIX aarch64-apple-darwin build on public ubuntu-latest (native build-macos remains active for release signing)."
-          fi
+          echo "${RUNNER_TEMP}/inix-bin" >> "${GITHUB_PATH}"
+      - name: Set up sccache
+        if: steps.inix_root.outputs.available == 'true'
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Configure sccache directory
+        if: steps.inix_root.outputs.available == 'true'
+        shell: bash
+        run: echo "SCCACHE_DIR=${HOME}/.cache/sccache" >> "${GITHUB_ENV}"
+      - name: Restore Cargo cache
+        id: cargo-cache
+        if: steps.inix_root.outputs.available == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-${{ runner.os }}-release-inix-arm64-${{ hashFiles('Cargo.lock', 'desktop-gui/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-release-inix-arm64-
+      - name: Restore sccache cache
+        id: sccache-cache
+        if: steps.inix_root.outputs.available == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: sccache-${{ runner.os }}-release-inix-arm64-${{ hashFiles('Cargo.lock', 'desktop-gui/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            sccache-${{ runner.os }}-release-inix-arm64-${{ hashFiles('Cargo.lock', 'desktop-gui/Cargo.lock') }}-
+            sccache-${{ runner.os }}-release-inix-arm64-
       - name: Set up iNIX from local Apple SDK root
         if: steps.inix_root.outputs.available == 'true'
         uses: DynacomSolutions/iNIX/.github/actions/setup@b11d955293f5032ae17eba2086e16e04014b7d73 # main
@@ -201,6 +244,29 @@ jobs:
           mkdir -p unsigned-inix
           cp target/aarch64-apple-darwin/release/burnstick unsigned-inix/burnstick
           cp desktop-gui/target/aarch64-apple-darwin/release/burnstick-gui unsigned-inix/burnstick-gui
+      - name: Show sccache statistics
+        if: always() && steps.inix_root.outputs.available == 'true'
+        shell: bash
+        run: |
+          echo "cargo-cache hit: ${{ steps.cargo-cache.outputs.cache-hit }}"
+          echo "sccache-cache hit: ${{ steps.sccache-cache.outputs.cache-hit }}"
+          sccache --show-stats || true
+      - name: Save Cargo cache
+        if: github.ref == 'refs/heads/main' && steps.inix_root.outputs.available == 'true' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+      - name: Save sccache cache
+        if: github.ref == 'refs/heads/main' && steps.inix_root.outputs.available == 'true' && steps.sccache-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.inix_root.outputs.available == 'true'
         with:
@@ -216,6 +282,9 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.run_macos_parity
     runs-on: macos-latest
     timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -224,6 +293,32 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-apple-darwin
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Configure sccache directory
+        shell: bash
+        run: echo "SCCACHE_DIR=${HOME}/.cache/sccache" >> "${GITHUB_ENV}"
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-${{ runner.os }}-release-parity-${{ hashFiles('Cargo.lock', 'desktop-gui/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-release-parity-
+      - name: Restore sccache cache
+        id: sccache-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: sccache-${{ runner.os }}-release-parity-${{ hashFiles('Cargo.lock', 'desktop-gui/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            sccache-${{ runner.os }}-release-parity-${{ hashFiles('Cargo.lock', 'desktop-gui/Cargo.lock') }}-
+            sccache-${{ runner.os }}-release-parity-
       - name: Build CLI and desktop GUI release binaries
         run: |
           cargo build --locked --release --target aarch64-apple-darwin
@@ -233,6 +328,29 @@ jobs:
           mkdir -p unsigned-parity
           cp target/aarch64-apple-darwin/release/burnstick unsigned-parity/burnstick
           cp desktop-gui/target/aarch64-apple-darwin/release/burnstick-gui unsigned-parity/burnstick-gui
+      - name: Show sccache statistics
+        if: always()
+        shell: bash
+        run: |
+          echo "cargo-cache hit: ${{ steps.cargo-cache.outputs.cache-hit }}"
+          echo "sccache-cache hit: ${{ steps.sccache-cache.outputs.cache-hit }}"
+          sccache --show-stats || true
+      - name: Save Cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+      - name: Save sccache cache
+        if: github.ref == 'refs/heads/main' && steps.sccache-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-macos-parity-aarch64-apple-darwin
@@ -244,6 +362,7 @@ jobs:
   sign-macos:
     name: Sign and notarise macOS CLI + App (${{ matrix.target }})
     needs: build-macos
+    if: github.event_name == 'push'
     runs-on: macos-latest
     timeout-minutes: 60
     environment: release
@@ -301,6 +420,7 @@ jobs:
   build-gui:
     name: Build Desktop GUI (${{ matrix.target }})
     needs: preflight
+    if: github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -339,6 +459,7 @@ jobs:
   build-image:
     name: Build USB appliance image
     needs: preflight
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -378,6 +499,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [build-cli, sign-macos, build-gui, build-image]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release

@@ -21,10 +21,57 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      scripts: ${{ steps.filter.outputs.scripts }}
+      image: ${{ steps.filter.outputs.image }}
+      workflows: ${{ steps.filter.outputs.workflows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        if: github.event_name == 'pull_request'
+        id: filter
+        with:
+          filters: |
+            rust:
+              - 'src/**'
+              - 'desktop-gui/**'
+              - 'appliance-tui/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.cargo/**'
+              - '.github/workflows/**'
+            scripts:
+              - 'scripts/**'
+              - 'image/**'
+              - 'desktop-gui/macos/**'
+              - '.github/workflows/**'
+            image:
+              - 'src/**'
+              - 'appliance-tui/**'
+              - 'image/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.cargo/**'
+              - '.github/workflows/**'
+            workflows:
+              - '.github/workflows/**'
+
   rust:
     name: Rust (${{ matrix.os }})
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
     strategy:
       fail-fast: false
       matrix:
@@ -37,6 +84,32 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Configure sccache directory
+        shell: bash
+        run: echo "SCCACHE_DIR=${HOME}/.cache/sccache" >> "${GITHUB_ENV}"
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-${{ runner.os }}-rust-${{ hashFiles('Cargo.lock', 'desktop-gui/Cargo.lock', 'appliance-tui/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-rust-
+      - name: Restore sccache cache
+        id: sccache-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: sccache-${{ runner.os }}-rust-${{ hashFiles('Cargo.lock', 'desktop-gui/Cargo.lock', 'appliance-tui/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            sccache-${{ runner.os }}-rust-${{ hashFiles('Cargo.lock', 'desktop-gui/Cargo.lock', 'appliance-tui/Cargo.lock') }}-
+            sccache-${{ runner.os }}-rust-
       - name: Check formatting
         run: cargo fmt --check
       - name: Run clippy
@@ -55,23 +128,71 @@ jobs:
           cargo fmt --check --manifest-path appliance-tui/Cargo.toml
           cargo clippy --locked --manifest-path appliance-tui/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --manifest-path appliance-tui/Cargo.toml --verbose
+      - name: Show sccache statistics
+        if: always()
+        shell: bash
+        run: |
+          echo "cargo-cache hit: ${{ steps.cargo-cache.outputs.cache-hit }}"
+          echo "sccache-cache hit: ${{ steps.sccache-cache.outputs.cache-hit }}"
+          sccache --show-stats || true
+      - name: Save Cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+      - name: Save sccache cache
+        if: github.ref == 'refs/heads/main' && steps.sccache-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
 
   # Public GitHub-hosted runner: uses iNIX local-root mode only (no private registry).
   # x86_64-apple-darwin is unsupported by iNIX (10.INIX-919).
   # The Metal compiler for burnstick-gui/rune is not yet bundled in iNIX setup.
   inix-macos-arm64:
     name: iNIX macOS arm64 check (ubuntu-latest)
+    needs: [changes, audit, scripts]
+    if: >-
+      !cancelled() &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true') &&
+      (needs.audit.result == 'success' || needs.audit.result == 'skipped') &&
+      (needs.scripts.result == 'success' || needs.scripts.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check for local Apple SDK root
+        id: inix_root
+        run: |
+          set -euo pipefail
+          ROOT_DIR="${INIX_ROOT:-${HOME}/.inix}"
+          if [ -f "${ROOT_DIR}/env.sh" ] || [ -d "${ROOT_DIR}/xcode-inputs/sdks/MacOSX.platform/Developer/SDKs/MacOSX.sdk" ]; then
+            echo "available=true" >> "${GITHUB_OUTPUT}"
+            echo "path=${ROOT_DIR}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "available=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::iNIX local Apple SDK root not present at ${ROOT_DIR}. Skipping aarch64-apple-darwin cross-build on public ubuntu-latest (iNIX ships no Apple SDKs; populate via 'inix pull' or run workflow_dispatch with run_macos_parity=true)."
+          fi
+      - name: Check out repository
+        if: steps.inix_root.outputs.available == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: steps.inix_root.outputs.available == 'true'
         with:
           toolchain: stable
           targets: aarch64-apple-darwin
       - name: Install pinned iNIX CLI
+        if: steps.inix_root.outputs.available == 'true'
         env:
           INIX_VERSION: "v0.5.0"
           INIX_SHA256: f0979e7c313a79939e122ea9d167cde55360681bce93a07427c9177775bedc5e
@@ -82,21 +203,38 @@ jobs:
           echo "${INIX_SHA256}  ${RUNNER_TEMP}/inix.tgz" | sha256sum --check --strict
           mkdir -p "${RUNNER_TEMP}/inix-bin"
           tar -xzf "${RUNNER_TEMP}/inix.tgz" -C "${RUNNER_TEMP}/inix-bin"
+          "${RUNNER_TEMP}/inix-bin/inix" --version || true
           echo "${RUNNER_TEMP}/inix-bin" >> "${GITHUB_PATH}"
-      - name: Check for local Apple SDK root
-        id: inix_root
-        run: |
-          set -euo pipefail
-          INIX_BIN="${RUNNER_TEMP}/inix-bin/inix"
-          "${INIX_BIN}" --version || true
-          ROOT_DIR="${INIX_ROOT:-${HOME}/.inix}"
-          if [ -f "${ROOT_DIR}/env.sh" ] || [ -d "${ROOT_DIR}/xcode-inputs/sdks/MacOSX.platform/Developer/SDKs/MacOSX.sdk" ]; then
-            echo "available=true" >> "${GITHUB_OUTPUT}"
-            echo "path=${ROOT_DIR}" >> "${GITHUB_OUTPUT}"
-          else
-            echo "available=false" >> "${GITHUB_OUTPUT}"
-            echo "::notice::iNIX local Apple SDK root not present at ${ROOT_DIR}. Skipping aarch64-apple-darwin cross-build on public ubuntu-latest (iNIX ships no Apple SDKs; populate via 'inix pull' or run workflow_dispatch with run_macos_parity=true)."
-          fi
+      - name: Set up sccache
+        if: steps.inix_root.outputs.available == 'true'
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Configure sccache directory
+        if: steps.inix_root.outputs.available == 'true'
+        shell: bash
+        run: echo "SCCACHE_DIR=${HOME}/.cache/sccache" >> "${GITHUB_ENV}"
+      - name: Restore Cargo cache
+        id: cargo-cache
+        if: steps.inix_root.outputs.available == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-${{ runner.os }}-inix-arm64-${{ hashFiles('Cargo.lock', 'desktop-gui/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-inix-arm64-
+      - name: Restore sccache cache
+        id: sccache-cache
+        if: steps.inix_root.outputs.available == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: sccache-${{ runner.os }}-inix-arm64-${{ hashFiles('Cargo.lock', 'desktop-gui/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            sccache-${{ runner.os }}-inix-arm64-${{ hashFiles('Cargo.lock', 'desktop-gui/Cargo.lock') }}-
+            sccache-${{ runner.os }}-inix-arm64-
       - name: Set up iNIX from local Apple SDK root
         if: steps.inix_root.outputs.available == 'true'
         uses: DynacomSolutions/iNIX/.github/actions/setup@b11d955293f5032ae17eba2086e16e04014b7d73 # main
@@ -115,13 +253,45 @@ jobs:
           eval "$(sh "${RUNNER_TEMP}/inix-src/scripts/cargo-apple/env.sh")"
           cargo build --locked --release --target aarch64-apple-darwin
           cargo build --locked --release --manifest-path desktop-gui/Cargo.toml --target aarch64-apple-darwin
+      - name: Show sccache statistics
+        if: always() && steps.inix_root.outputs.available == 'true'
+        shell: bash
+        run: |
+          echo "cargo-cache hit: ${{ steps.cargo-cache.outputs.cache-hit }}"
+          echo "sccache-cache hit: ${{ steps.sccache-cache.outputs.cache-hit }}"
+          sccache --show-stats || true
+      - name: Save Cargo cache
+        if: github.ref == 'refs/heads/main' && steps.inix_root.outputs.available == 'true' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+      - name: Save sccache cache
+        if: github.ref == 'refs/heads/main' && steps.inix_root.outputs.available == 'true' && steps.sccache-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
 
   # Manual parity check on native macOS hardware.
   rust-macos-parity:
     name: Rust (macos-latest parity)
-    if: github.event_name == 'workflow_dispatch' && inputs.run_macos_parity
+    needs: [changes, audit, scripts]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.run_macos_parity &&
+      (needs.audit.result == 'success' || needs.audit.result == 'skipped') &&
+      (needs.scripts.result == 'success' || needs.scripts.result == 'skipped')
     runs-on: macos-latest
     timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -130,6 +300,32 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Configure sccache directory
+        shell: bash
+        run: echo "SCCACHE_DIR=${HOME}/.cache/sccache" >> "${GITHUB_ENV}"
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-${{ runner.os }}-parity-${{ hashFiles('Cargo.lock', 'desktop-gui/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-parity-
+      - name: Restore sccache cache
+        id: sccache-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: sccache-${{ runner.os }}-parity-${{ hashFiles('Cargo.lock', 'desktop-gui/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            sccache-${{ runner.os }}-parity-${{ hashFiles('Cargo.lock', 'desktop-gui/Cargo.lock') }}-
+            sccache-${{ runner.os }}-parity-
       - name: Check formatting
         run: cargo fmt --check
       - name: Run clippy
@@ -142,9 +338,34 @@ jobs:
           cargo fmt --check --manifest-path desktop-gui/Cargo.toml
           cargo clippy --locked --manifest-path desktop-gui/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --manifest-path desktop-gui/Cargo.toml --verbose
+      - name: Show sccache statistics
+        if: always()
+        shell: bash
+        run: |
+          echo "cargo-cache hit: ${{ steps.cargo-cache.outputs.cache-hit }}"
+          echo "sccache-cache hit: ${{ steps.sccache-cache.outputs.cache-hit }}"
+          sccache --show-stats || true
+      - name: Save Cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+      - name: Save sccache cache
+        if: github.ref == 'refs/heads/main' && steps.sccache-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
 
   audit:
     name: Dependency advisories
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -170,6 +391,8 @@ jobs:
 
   scripts:
     name: Shellcheck, Python syntax, and runner tests
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.scripts == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -192,6 +415,8 @@ jobs:
 
   image-qemu-smoke:
     name: Image build and QEMU/OVMF smoke test
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.image == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -323,3 +548,43 @@ jobs:
 
           ./target/release/burnstick doctor ventoy-test.img
           sgdisk --verify ventoy-test.img
+
+  ci-gate:
+    name: CI gate
+    needs: [changes, rust, audit, scripts, image-qemu-smoke, inix-macos-arm64, rust-macos-parity]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify required job results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUST_RESULT: ${{ needs.rust.result }}
+          AUDIT_RESULT: ${{ needs.audit.result }}
+          SCRIPTS_RESULT: ${{ needs.scripts.result }}
+          IMAGE_RESULT: ${{ needs.image-qemu-smoke.result }}
+          INIX_RESULT: ${{ needs.inix-macos-arm64.result }}
+          PARITY_RESULT: ${{ needs.rust-macos-parity.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for entry in \
+            "changes=${CHANGES_RESULT}" \
+            "rust=${RUST_RESULT}" \
+            "audit=${AUDIT_RESULT}" \
+            "scripts=${SCRIPTS_RESULT}" \
+            "image-qemu-smoke=${IMAGE_RESULT}" \
+            "inix-macos-arm64=${INIX_RESULT}" \
+            "rust-macos-parity=${PARITY_RESULT}"; do
+            name="${entry%%=*}"
+            result="${entry#*=}"
+            echo "${name}: ${result}"
+            case "${result}" in
+              success | skipped) ;;
+              *)
+                echo "::error::Job '${name}' finished with status '${result}'."
+                failed=1
+                ;;
+            esac
+          done
+          exit "${failed}"
