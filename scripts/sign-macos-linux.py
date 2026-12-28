@@ -103,7 +103,7 @@ def write_p12_files(private: Path, env: dict[str, str] | os._Environ[str]) -> tu
     return p12_path, pw_path
 
 
-def verify_helper_signature(rcodesign: str, dist_py: str, helper_path: Path) -> None:
+def verify_helper_signature(rcodesign: str, helper_path: Path) -> None:
     """Verify helper Mach-O signature matches desktop-gui/macos/helper.requirement invariants."""
     if not EXPECTED_HELPER_REQUIREMENT_FILE.is_file():
         raise StepFailed("missing desktop-gui/macos/helper.requirement")
@@ -111,11 +111,7 @@ def verify_helper_signature(rcodesign: str, dist_py: str, helper_path: Path) -> 
     if f'identifier "{EXPECTED_HELPER_IDENTIFIER}"' not in req_text or f'"{EXPECTED_TEAM_ID}"' not in req_text:
         raise StepFailed("helper.requirement mismatch")
 
-    # Verify Apple Developer ID certificate chain roots to Apple's pinned root CA.
-    call(
-        [sys.executable, "-I", dist_py, "verify", "--rcodesign", rcodesign, "--expect", "devid", str(helper_path)],
-        step="dist.py verify helper devid chain",
-    )
+    # dist.py release-macos --mode real already verified Burnstick.app against Apple's pinned root CA.
     call([rcodesign, "verify", str(helper_path)], step="rcodesign verify helper")
     info = call([rcodesign, "print-signature-info", str(helper_path)], step="rcodesign print-signature-info helper")
 
@@ -264,7 +260,7 @@ def sign_app_and_dmg(app_path: Path, dmg_path: Path, env: dict[str, str] | os._E
             raise StepFailed("dist.py missing signed Burnstick.app or Burnstick.dmg")
 
         # Verify nested helper matches desktop-gui/macos/helper.requirement invariants.
-        verify_helper_signature(rcodesign, dist_py, signed_app / "Contents" / "MacOS" / "burnstick")
+        verify_helper_signature(rcodesign, signed_app / "Contents" / "MacOS" / "burnstick")
 
         shutil.rmtree(app)
         shutil.copytree(signed_app, app, symlinks=True)
