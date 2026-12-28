@@ -94,8 +94,10 @@ if [ "$(uname -s)" = "Darwin" ] && command -v sips >/dev/null 2>&1 && command -v
   sips -z 1024 1024 "${FAVICON}" --out "${TMP_ICONSET}/icon_512x512@2x.png" >/dev/null
 
   iconutil -c icns "${TMP_ICONSET}" -o "${APP_DIR}/Contents/Resources/AppIcon.icns"
+elif command -v python3 >/dev/null 2>&1 && [ -f "${REPO_ROOT}/scripts/make-icns.py" ]; then
+  python3 "${REPO_ROOT}/scripts/make-icns.py" "${FAVICON}" "${APP_DIR}/Contents/Resources/AppIcon.icns"
 else
-  echo "WARNING: sips/iconutil unavailable; copying favicon.png as fallback resource." >&2
+  echo "WARNING: sips/iconutil and make-icns.py unavailable; copying favicon.png as fallback resource." >&2
   cp "${FAVICON}" "${APP_DIR}/Contents/Resources/favicon.png"
 fi
 
