@@ -68,12 +68,19 @@ def dist_env(env: dict[str, str] | os._Environ[str]) -> dict[str, str]:
 
 def write_asc_api_key_json(private: Path, env: dict[str, str] | os._Environ[str]) -> Path:
     """Write an rcodesign-compatible App Store Connect API key JSON file (mode 0600)."""
-    p8_bytes = base64.b64decode(env["DYNACOM_APPLE_ASC_KEY_P8_BASE64"].strip(), validate=False)
+    p8_bytes = base64.b64decode("".join(env["DYNACOM_APPLE_ASC_KEY_P8_BASE64"].split()), validate=True)
     p8_text = p8_bytes.decode("utf-8")
+    p8_body = "".join(
+        line.strip()
+        for line in p8_text.splitlines()
+        if line.strip() and not line.strip().startswith("-----")
+    )
+    if not p8_body:
+        raise StepFailed("empty ASC private key body")
     payload = {
         "key_id": env["DYNACOM_APPLE_ASC_KEY_ID"].strip(),
         "issuer_id": env["DYNACOM_APPLE_ASC_ISSUER_ID"].strip(),
-        "private_key": p8_text,
+        "private_key": p8_body,
     }
     key_path = private / "asc-api-key.json"
     fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -83,7 +90,7 @@ def write_asc_api_key_json(private: Path, env: dict[str, str] | os._Environ[str]
 
 
 def write_p12_files(private: Path, env: dict[str, str] | os._Environ[str]) -> tuple[Path, Path]:
-    p12_bytes = base64.b64decode(env["DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64"].strip(), validate=False)
+    p12_bytes = base64.b64decode("".join(env["DYNACOM_APPLE_DEVELOPER_ID_P12_BASE64"].split()), validate=True)
     p12_path = private / "developer-id.p12"
     fd = os.open(str(p12_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as fh:
@@ -96,7 +103,7 @@ def write_p12_files(private: Path, env: dict[str, str] | os._Environ[str]) -> tu
     return p12_path, pw_path
 
 
-def verify_helper_signature(rcodesign: str, helper_path: Path) -> None:
+def verify_helper_signature(rcodesign: str, dist_py: str, helper_path: Path) -> None:
     """Verify helper Mach-O signature matches desktop-gui/macos/helper.requirement invariants."""
     if not EXPECTED_HELPER_REQUIREMENT_FILE.is_file():
         raise StepFailed("missing desktop-gui/macos/helper.requirement")
@@ -104,16 +111,32 @@ def verify_helper_signature(rcodesign: str, helper_path: Path) -> None:
     if f'identifier "{EXPECTED_HELPER_IDENTIFIER}"' not in req_text or f'"{EXPECTED_TEAM_ID}"' not in req_text:
         raise StepFailed("helper.requirement mismatch")
 
+    # Verify Apple Developer ID certificate chain roots to Apple's pinned root CA.
+    call(
+        [sys.executable, "-I", dist_py, "verify", "--rcodesign", rcodesign, "--expect", "devid", str(helper_path)],
+        step="dist.py verify helper devid chain",
+    )
     call([rcodesign, "verify", str(helper_path)], step="rcodesign verify helper")
     info = call([rcodesign, "print-signature-info", str(helper_path)], step="rcodesign print-signature-info helper")
 
-    if "RUNTIME" not in info:
-        raise StepFailed("helper missing hardened runtime flag")
-    if f'"{EXPECTED_HELPER_IDENTIFIER}"' not in info and f"identifier: {EXPECTED_HELPER_IDENTIFIER}" not in info:
+    id_matches = re.findall(r'^\s*identifier:\s*"?([^"\r\n]+?)"?\s*$', info, flags=re.MULTILINE)
+    if not id_matches or any(val != EXPECTED_HELPER_IDENTIFIER for val in id_matches):
         raise StepFailed("helper identifier mismatch")
-    if EXPECTED_TEAM_ID not in info:
-        raise StepFailed("helper team id mismatch")
-    if "Developer ID Application" not in info:
+
+    team_matches = re.findall(r'^\s*team_name:\s*"?([^"\r\n]+?)"?\s*$', info, flags=re.MULTILINE)
+    ou_matches = re.findall(r'organizationalUnitName:\s*"?([^"\r\n]+?)"?\s*$', info, flags=re.MULTILINE)
+    if not team_matches and not ou_matches:
+        if not re.search(rf'\b{re.escape(EXPECTED_TEAM_ID)}\b', info):
+            raise StepFailed("helper team id mismatch")
+    else:
+        if team_matches and any(val != EXPECTED_TEAM_ID for val in team_matches):
+            raise StepFailed("helper team_name mismatch")
+        if ou_matches and EXPECTED_TEAM_ID not in ou_matches:
+            raise StepFailed("helper certificate OU mismatch")
+
+    if not re.search(r'\bRUNTIME\b', info):
+        raise StepFailed("helper missing hardened runtime flag")
+    if not re.search(r'Developer ID Application:', info):
         raise StepFailed("helper missing Developer ID Application authority")
 
 
@@ -163,6 +186,8 @@ def sign_binary(binary_path: Path, env: dict[str, str] | os._Environ[str]) -> No
                 rcodesign,
                 "sign",
                 "--for-notarization",
+                "--binary-identifier",
+                EXPECTED_HELPER_IDENTIFIER,
                 "--p12-file",
                 str(p12_path),
                 "--p12-password-file",
@@ -228,7 +253,7 @@ def sign_app_and_dmg(app_path: Path, dmg_path: Path, env: dict[str, str] | os._E
             env=dist_env(env),
             capture_output=True,
             text=True,
-            timeout=2400,
+            timeout=3600,
         )
         if result.returncode != 0:
             raise StepFailed("inix dist.py release-macos")
@@ -239,7 +264,7 @@ def sign_app_and_dmg(app_path: Path, dmg_path: Path, env: dict[str, str] | os._E
             raise StepFailed("dist.py missing signed Burnstick.app or Burnstick.dmg")
 
         # Verify nested helper matches desktop-gui/macos/helper.requirement invariants.
-        verify_helper_signature(rcodesign, signed_app / "Contents" / "MacOS" / "burnstick")
+        verify_helper_signature(rcodesign, dist_py, signed_app / "Contents" / "MacOS" / "burnstick")
 
         shutil.rmtree(app)
         shutil.copytree(signed_app, app, symlinks=True)

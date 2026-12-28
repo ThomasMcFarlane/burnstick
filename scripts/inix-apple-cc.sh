@@ -51,7 +51,7 @@ for arg in "$@"; do
       target_args=()
       ;;
     -m*-version-min=* | -mtargetos=*)
-      unversioned="${base_target%%[0-9.]*}"
+      unversioned="${base_target%%macos*}macos"
       target_args=("--target=${unversioned}")
       ;;
   esac

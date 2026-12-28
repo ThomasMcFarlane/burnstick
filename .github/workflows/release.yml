@@ -269,11 +269,19 @@ jobs:
         run: |
           BURNSTICK_RELEASE_VERSION="${RELEASE_TAG#v}" cargo build --locked --release --target ${{ matrix.target }}
           BURNSTICK_RELEASE_VERSION="${RELEASE_TAG#v}" cargo build --locked --release --manifest-path desktop-gui/Cargo.toml --target ${{ matrix.target }}
+      - name: Build pinned HFS+ DMG tools (Linux, secret-free)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          python3 -I .inix/scripts/distribute/dist.py hfs-tools --work "${RUNNER_TEMP}/hfs-tools"
       - name: Stage unsigned binaries
         run: |
           mkdir -p unsigned
           cp "target/${{ matrix.target }}/release/burnstick" unsigned/burnstick
           cp "desktop-gui/target/${{ matrix.target }}/release/burnstick-gui" unsigned/burnstick-gui
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            cp -R "${RUNNER_TEMP}/hfs-tools" unsigned/hfs-tools
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-macos-${{ matrix.target }}
@@ -327,12 +335,6 @@ jobs:
             unsigned/burnstick \
             dist/Burnstick.app \
             "${RELEASE_TAG#v}"
-      - name: Install signing dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends build-essential cmake libssl-dev zlib1g-dev libbz2-dev uuid-dev
       - name: Install pinned rcodesign 0.29.0 (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -346,13 +348,9 @@ jobs:
           chmod +x "${work}/rcodesign"
           printf '%s  %s\n' "${RCS_BIN_SHA}" "${work}/rcodesign" | sha256sum -c -
           echo "INIX_RCODESIGN=${work}/rcodesign" >> "${GITHUB_ENV}"
-      - name: Build pinned HFS+ DMG tools (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          python3 -I .inix/scripts/distribute/dist.py hfs-tools --work "${RUNNER_TEMP}/hfs-tools"
           echo "INIX_DIR=${PWD}/.inix" >> "${GITHUB_ENV}"
-          echo "INIX_HFS_TOOLS=${RUNNER_TEMP}/hfs-tools" >> "${GITHUB_ENV}"
+          chmod -R u+rx unsigned/hfs-tools
+          echo "INIX_HFS_TOOLS=${PWD}/unsigned/hfs-tools" >> "${GITHUB_ENV}"
       - name: Sign and notarise macOS CLI binary and .app/.dmg bundle (Linux)
         if: runner.os == 'Linux'
         env:
