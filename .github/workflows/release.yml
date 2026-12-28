@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      run_macos_parity:
+        description: Run the native macos-latest parity build for side-by-side comparison
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -128,6 +135,108 @@ jobs:
         with:
           name: unsigned-macos-${{ matrix.target }}
           path: unsigned/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Experimental iNIX arm64 build on public GitHub-hosted ubuntu-latest (no private registry, no secrets).
+  # x86_64-apple-darwin is unsupported by iNIX (10.INIX-919).
+  # Signing, notarisation, stapling, HFS+ DMG packaging, and Metal shader compilation are not yet
+  # available via a public iNIX workflow; sign-macos stays on macos-latest until supported.
+  build-macos-inix:
+    name: Build unsigned macOS arm64 via iNIX (ubuntu-latest)
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+      - name: Install pinned iNIX CLI
+        env:
+          INIX_VERSION: "v0.5.0"
+          INIX_SHA256: f0979e7c313a79939e122ea9d167cde55360681bce93a07427c9177775bedc5e
+        run: |
+          set -euo pipefail
+          curl -sSfL --proto '=https' -o "${RUNNER_TEMP}/inix.tgz" \
+            "https://github.com/DynacomSolutions/iNIX/releases/download/${INIX_VERSION}/inix-linux-amd64.tar.gz"
+          echo "${INIX_SHA256}  ${RUNNER_TEMP}/inix.tgz" | sha256sum --check --strict
+          mkdir -p "${RUNNER_TEMP}/inix-bin"
+          tar -xzf "${RUNNER_TEMP}/inix.tgz" -C "${RUNNER_TEMP}/inix-bin"
+          echo "${RUNNER_TEMP}/inix-bin" >> "${GITHUB_PATH}"
+      - name: Check for local Apple SDK root
+        id: inix_root
+        run: |
+          set -euo pipefail
+          "${RUNNER_TEMP}/inix-bin/inix" --version || true
+          ROOT_DIR="${INIX_ROOT:-${HOME}/.inix}"
+          if [ -f "${ROOT_DIR}/env.sh" ] || [ -d "${ROOT_DIR}/xcode-inputs/sdks/MacOSX.platform/Developer/SDKs/MacOSX.sdk" ]; then
+            echo "available=true" >> "${GITHUB_OUTPUT}"
+            echo "path=${ROOT_DIR}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "available=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::iNIX local Apple SDK root not present at ${ROOT_DIR}. Skipping iNIX aarch64-apple-darwin build on public ubuntu-latest (native build-macos remains active for release signing)."
+          fi
+      - name: Set up iNIX from local Apple SDK root
+        if: steps.inix_root.outputs.available == 'true'
+        uses: DynacomSolutions/iNIX/.github/actions/setup@b11d955293f5032ae17eba2086e16e04014b7d73 # main
+        with:
+          components: swift
+          root: ${{ steps.inix_root.outputs.path }}
+      - name: Build CLI and desktop GUI via iNIX cargo-apple
+        if: steps.inix_root.outputs.available == 'true'
+        env:
+          INIX_COMMIT: b11d955293f5032ae17eba2086e16e04014b7d73
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --filter=blob:none https://github.com/DynacomSolutions/iNIX.git "${RUNNER_TEMP}/inix-src"
+          git -C "${RUNNER_TEMP}/inix-src" fetch --depth 1 origin "${INIX_COMMIT}"
+          git -C "${RUNNER_TEMP}/inix-src" checkout "${INIX_COMMIT}"
+          eval "$(sh "${RUNNER_TEMP}/inix-src/scripts/cargo-apple/env.sh")"
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --manifest-path desktop-gui/Cargo.toml --target aarch64-apple-darwin
+          mkdir -p unsigned-inix
+          cp target/aarch64-apple-darwin/release/burnstick unsigned-inix/burnstick
+          cp desktop-gui/target/aarch64-apple-darwin/release/burnstick-gui unsigned-inix/burnstick-gui
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.inix_root.outputs.available == 'true'
+        with:
+          name: unsigned-macos-inix-aarch64-apple-darwin
+          path: unsigned-inix/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Manual workflow_dispatch parity check on native macOS hardware.
+  build-macos-parity:
+    name: Build unsigned macOS arm64 parity (macos-latest)
+    needs: preflight
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos_parity
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+      - name: Build CLI and desktop GUI release binaries
+        run: |
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --manifest-path desktop-gui/Cargo.toml --target aarch64-apple-darwin
+      - name: Stage unsigned parity binaries
+        run: |
+          mkdir -p unsigned-parity
+          cp target/aarch64-apple-darwin/release/burnstick unsigned-parity/burnstick
+          cp desktop-gui/target/aarch64-apple-darwin/release/burnstick-gui unsigned-parity/burnstick-gui
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-macos-parity-aarch64-apple-darwin
+          path: unsigned-parity/
           if-no-files-found: error
           retention-days: 1
 

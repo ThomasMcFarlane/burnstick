@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_macos_parity:
+        description: Run the native macos-latest parity job alongside iNIX
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -21,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,6 +55,93 @@ jobs:
           cargo fmt --check --manifest-path appliance-tui/Cargo.toml
           cargo clippy --locked --manifest-path appliance-tui/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --manifest-path appliance-tui/Cargo.toml --verbose
+
+  # Public GitHub-hosted runner: uses iNIX local-root mode only (no private registry).
+  # x86_64-apple-darwin is unsupported by iNIX (10.INIX-919).
+  # The Metal compiler for burnstick-gui/rune is not yet bundled in iNIX setup.
+  inix-macos-arm64:
+    name: iNIX macOS arm64 check (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+      - name: Install pinned iNIX CLI
+        env:
+          INIX_VERSION: "v0.5.0"
+          INIX_SHA256: f0979e7c313a79939e122ea9d167cde55360681bce93a07427c9177775bedc5e
+        run: |
+          set -euo pipefail
+          curl -sSfL --proto '=https' -o "${RUNNER_TEMP}/inix.tgz" \
+            "https://github.com/DynacomSolutions/iNIX/releases/download/${INIX_VERSION}/inix-linux-amd64.tar.gz"
+          echo "${INIX_SHA256}  ${RUNNER_TEMP}/inix.tgz" | sha256sum --check --strict
+          mkdir -p "${RUNNER_TEMP}/inix-bin"
+          tar -xzf "${RUNNER_TEMP}/inix.tgz" -C "${RUNNER_TEMP}/inix-bin"
+          echo "${RUNNER_TEMP}/inix-bin" >> "${GITHUB_PATH}"
+      - name: Check for local Apple SDK root
+        id: inix_root
+        run: |
+          set -euo pipefail
+          INIX_BIN="${RUNNER_TEMP}/inix-bin/inix"
+          "${INIX_BIN}" --version || true
+          ROOT_DIR="${INIX_ROOT:-${HOME}/.inix}"
+          if [ -f "${ROOT_DIR}/env.sh" ] || [ -d "${ROOT_DIR}/xcode-inputs/sdks/MacOSX.platform/Developer/SDKs/MacOSX.sdk" ]; then
+            echo "available=true" >> "${GITHUB_OUTPUT}"
+            echo "path=${ROOT_DIR}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "available=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::iNIX local Apple SDK root not present at ${ROOT_DIR}. Skipping aarch64-apple-darwin cross-build on public ubuntu-latest (iNIX ships no Apple SDKs; populate via 'inix pull' or run workflow_dispatch with run_macos_parity=true)."
+          fi
+      - name: Set up iNIX from local Apple SDK root
+        if: steps.inix_root.outputs.available == 'true'
+        uses: DynacomSolutions/iNIX/.github/actions/setup@b11d955293f5032ae17eba2086e16e04014b7d73 # main
+        with:
+          components: swift
+          root: ${{ steps.inix_root.outputs.path }}
+      - name: Configure iNIX cargo-apple environment and build CLI + GUI
+        if: steps.inix_root.outputs.available == 'true'
+        env:
+          INIX_COMMIT: b11d955293f5032ae17eba2086e16e04014b7d73
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --filter=blob:none https://github.com/DynacomSolutions/iNIX.git "${RUNNER_TEMP}/inix-src"
+          git -C "${RUNNER_TEMP}/inix-src" fetch --depth 1 origin "${INIX_COMMIT}"
+          git -C "${RUNNER_TEMP}/inix-src" checkout "${INIX_COMMIT}"
+          eval "$(sh "${RUNNER_TEMP}/inix-src/scripts/cargo-apple/env.sh")"
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --manifest-path desktop-gui/Cargo.toml --target aarch64-apple-darwin
+
+  # Manual parity check on native macOS hardware.
+  rust-macos-parity:
+    name: Rust (macos-latest parity)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos_parity
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run unit tests
+        run: cargo test --locked --verbose
+      - name: Check desktop-gui formatting, clippy, and tests
+        shell: bash
+        run: |
+          cargo fmt --check --manifest-path desktop-gui/Cargo.toml
+          cargo clippy --locked --manifest-path desktop-gui/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path desktop-gui/Cargo.toml --verbose
 
   audit:
     name: Dependency advisories
