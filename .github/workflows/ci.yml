@@ -211,6 +211,90 @@ jobs:
               print("Verified BURNLOG machine:", machine_info["machine_hash"], "run:", latest, "status:", summary["status"])
           PY
 
+      - name: Verify MemTest86+ UEFI NVRAM persistence in QEMU/OVMF
+        run: |
+          set -euo pipefail
+          OVMF_CODE=""
+          OVMF_VARS=""
+          if [ -f /usr/share/OVMF/OVMF_CODE_4M.fd ] && [ -f /usr/share/OVMF/OVMF_VARS_4M.fd ]; then
+            OVMF_CODE="/usr/share/OVMF/OVMF_CODE_4M.fd"
+            OVMF_VARS="/usr/share/OVMF/OVMF_VARS_4M.fd"
+          elif [ -f /usr/share/OVMF/OVMF_CODE.fd ] && [ -f /usr/share/OVMF/OVMF_VARS.fd ]; then
+            OVMF_CODE="/usr/share/OVMF/OVMF_CODE.fd"
+            OVMF_VARS="/usr/share/OVMF/OVMF_VARS.fd"
+          else
+            echo "ERROR: Matching OVMF CODE and VARS firmware files not found."
+            exit 1
+          fi
+
+          cp burnstick-smoke.img burnstick-memtest-nvram.img
+          cp "${OVMF_VARS}" ovmf_vars_mt.fd
+
+          # Arm BURNLOG/grubenv for a 1-pass MemTest86+ quicktest boot (Test 0 only),
+          # then verify MemTest86+ persists BurnstickMemtestResult into OVMF NVRAM and resets.
+          python3 - <<'PY'
+          import os, subprocess, tempfile
+
+          with tempfile.TemporaryDirectory() as td:
+              part = os.path.join(td, "burnlog.img")
+              grubenv = os.path.join(td, "grubenv")
+              subprocess.run(
+                  ["dd", "if=burnstick-memtest-nvram.img", f"of={part}", "bs=512", "skip=526336", "count=524288", "status=none"],
+                  check=True,
+              )
+              payload = b"# GRUB Environment Block\nnext_boot=memtest\nMEMTEST_PASSES=1\nMEMTEST_QUICKTEST=1\n"
+              payload = payload.ljust(1024, b"#")
+              with open(grubenv, "wb") as f:
+                  f.write(payload)
+              subprocess.run(["mcopy", "-o", "-i", part, grubenv, "::/grubenv"], check=True)
+              subprocess.run(
+                  ["dd", "if=" + part, "of=burnstick-memtest-nvram.img", "bs=512", "seek=526336", "count=524288", "conv=notrunc", "status=none"],
+                  check=True,
+              )
+          PY
+
+          echo "==> Booting MemTest86+ quicktest under QEMU/OVMF..."
+          timeout 240 qemu-system-x86_64 \
+            -machine q35 \
+            -cpu max \
+            -m 512 \
+            -smp 2 \
+            -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
+            -drive "if=pflash,format=raw,file=ovmf_vars_mt.fd" \
+            -drive "file=burnstick-memtest-nvram.img,format=raw,if=virtio" \
+            -display none \
+            -serial stdio \
+            -monitor none \
+            -no-reboot | tee qemu-memtest-serial.log
+
+          echo "==> Verifying BurnstickMemtestResult (BSMT v1, passes>=1, errors==0) in OVMF NVRAM..."
+          python3 - <<'PY'
+          import struct, sys
+
+          with open("ovmf_vars_mt.fd", "rb") as f:
+              data = f.read()
+
+          name_utf16 = "BurnstickMemtestResult\x00".encode("utf-16le")
+          magic = struct.pack("<I", 0x42534D54)  # "BSMT"
+
+          idx = data.find(name_utf16)
+          assert idx != -1, "BurnstickMemtestResult variable name not found in OVMF NVRAM!"
+
+          # Locate the 48-byte burnstick_memtest_result_t immediately after the variable name
+          search_window = data[idx + len(name_utf16) : idx + len(name_utf16) + 128]
+          m_off = search_window.find(magic)
+          assert m_off != -1, f"BSMT magic not found near BurnstickMemtestResult in OVMF NVRAM (window={search_window[:64].hex()})"
+
+          rec = search_window[m_off : m_off + 48]
+          assert len(rec) == 48, f"Truncated BSMT record: {len(rec)} bytes"
+          sig, version, passes, reserved, errors, elapsed, first_err, last_err = struct.unpack("<IIIIQQQQ", rec)
+          print(f"OVMF NVRAM BurnstickMemtestResult: magic=0x{sig:08x} version={version} passes={passes} errors={errors} elapsed={elapsed}s")
+          assert sig == 0x42534D54, f"Bad magic: 0x{sig:08x}"
+          assert version == 1, f"Unexpected version: {version}"
+          assert passes >= 1, f"Expected passes >= 1, got {passes}"
+          assert errors == 0, f"Expected 0 errors, got {errors}"
+          PY
+
       - name: Verify trailing-GPT-space auto-install on synthetic GPT disk
         run: |
           set -euo pipefail

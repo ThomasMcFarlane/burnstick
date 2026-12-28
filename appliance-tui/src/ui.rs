@@ -445,6 +445,12 @@ fn draw_setup_detail(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHit
                 Color::Cyan,
                 AppAction::StartEditSelected,
             ),
+            (
+                "[O] Only This",
+                Color::Black,
+                Color::Yellow,
+                AppAction::SoloSelected,
+            ),
         ],
         hits,
     );
@@ -483,6 +489,16 @@ fn draw_setup_detail(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHit
                     Color::DarkGray
                 },
                 AppAction::ApplyPreset("thorough"),
+            ),
+            (
+                "[4] MemTest Only",
+                Color::White,
+                if app.profile_name == "memtest" {
+                    Color::Blue
+                } else {
+                    Color::DarkGray
+                },
+                AppAction::ApplyPreset("memtest"),
             ),
         ],
         hits,
