@@ -125,10 +125,18 @@ index 7662518..259760e 100644
   * Initialises the error records.
   */
 diff --git a/app/main.c b/app/main.c
-index 7a2634f..6bce6c0 100644
+index 7a2634f..9d4436c 100644
 --- a/app/main.c
 +++ b/app/main.c
-@@ -264,6 +264,12 @@ static void global_init(void)
+@@ -24,6 +24,7 @@
+ #include "cpuinfo.h"
+ #include "heap.h"
+ #include "hwctrl.h"
++#include "efi.h"
+ #include "hwquirks.h"
+ #include "io.h"
+ #include "keyboard.h"
+@@ -264,6 +265,12 @@ static void global_init(void)
  
      initial_config();
  
@@ -141,7 +149,7 @@ index 7a2634f..6bce6c0 100644
      clear_message_area();
  
      if (!smp_enabled) {
-@@ -732,6 +738,35 @@ void main(void)
+@@ -732,6 +739,45 @@ void main(void)
              } else {
                  display_big_status(false);
              }
@@ -157,8 +165,10 @@ index 7a2634f..6bce6c0 100644
 +                    reboot();
 +                }
 +                uint64_t nvram_status = 0;
++                uint32_t res_flags = quick_test ? BURNSTICK_FLAG_QUICKTEST : 0;
 +                if (!efi_save_burnstick_result_and_bootnext(
 +                    (uint32_t)pass_num,
++                    res_flags,
 +                    error_count,
 +                    display_get_elapsed_secs(),
 +                    first_err_addr,
@@ -166,10 +176,18 @@ index 7a2634f..6bce6c0 100644
 +                    &nvram_status
 +                )) {
 +                    if (error_count > 0) {
-+                        display_notice("Errors found, but UEFI SetVariable failed. Not rebooting.");
++                        display_notice_with_args(
++                            68,
++                            "Errors found, SetVariable failed (0x%016x). Not rebooting.",
++                            (uintptr_t)nvram_status
++                        );
 +                        continue;
 +                    }
-+                    display_notice("Pass, but UEFI SetVariable failed. Result not saved.");
++                    display_notice_with_args(
++                        64,
++                        "Pass, SetVariable failed (0x%016x). Result not saved.",
++                        (uintptr_t)nvram_status
++                    );
 +                    sleep(15);
 +                }
 +                reboot();
@@ -191,10 +209,10 @@ index 8f7103f..0aff739 100644
  #define AP_STACK_SIZE	2048		/* Stack size for each AP */
  #else
 diff --git a/boot/efi.h b/boot/efi.h
-index 8cacd76..c3a423c 100644
+index 8cacd76..ac3ddbc 100644
 --- a/boot/efi.h
 +++ b/boot/efi.h
-@@ -58,6 +58,13 @@
+@@ -58,6 +58,26 @@
  #define EFI_RESET_WARM          1
  #define EFI_RESET_SHUTDOWN      2
  
@@ -205,10 +223,23 @@ index 8cacd76..c3a423c 100644
 +#define EFI_VARIABLE_BOOTSERVICE_ACCESS 0x00000002
 +#define EFI_VARIABLE_RUNTIME_ACCESS     0x00000004
 +
++/**
++ * EFI_MEMORY attribute bits.
++ */
++#define EFI_MEMORY_RUNTIME              UINT64_C(0x8000000000000000)
++
++/**
++ * Burnstick NVRAM result flags stored in burnstick_memtest_result_t.reserved.
++ */
++#define BURNSTICK_FLAG_STARTED          0x00000001u
++#define BURNSTICK_FLAG_RUNTIME_OK       0x00000002u
++#define BURNSTICK_FLAG_COMPLETED        0x00000004u
++#define BURNSTICK_FLAG_QUICKTEST        0x00000008u
++
  /**
   * EFI_GRAPHICS_PIXEL_FORMAT values.
   */
-@@ -67,7 +74,8 @@
+@@ -67,7 +87,8 @@
  #define PIXEL_BLT_ONLY                      3
  
  #define EFI_SYSTEM_TABLE_SIGNATURE      UINT64_C(0x5453595320494249)
@@ -218,9 +249,12 @@ index 8cacd76..c3a423c 100644
  
  #if defined(__x86_64__) || defined(__i386__)
  #define efiapi __attribute__((ms_abi))
-@@ -216,11 +224,11 @@ typedef struct {
+@@ -214,13 +235,13 @@ typedef struct {
+     unsigned long       set_time;
+     unsigned long       get_wakeup_time;
      unsigned long       set_wakeup_time;
-     unsigned long       set_virtual_address_map;
+-    unsigned long       set_virtual_address_map;
++    efi_status_t        (efiapi *set_virtual_address_map)(uintn_t, uintn_t, uint32_t, efi_memory_desc_t *);
      unsigned long       convert_pointer;
 -    unsigned long       get_variable;
 +    efi_status_t        (efiapi *get_variable)(efi_char16_t *, efi_guid_t *, uint32_t *, uintn_t *, void *);
@@ -233,24 +267,121 @@ index 8cacd76..c3a423c 100644
      unsigned long       update_capsule;
      unsigned long       query_capsule_caps;
      unsigned long       query_variable_info;
-diff --git a/boot/startup64.S b/boot/startup64.S
-index 1e25a77..9ff9102 100644
---- a/boot/startup64.S
-+++ b/boot/startup64.S
-@@ -508,10 +508,7 @@ pml4:
- 	.align	4096
- 	.globl	pdp
- pdp:
--	.quad	0			# filled in at run time
--	.quad	0			# filled in at run time
--	.quad	0			# filled in at run time
--	.quad	0			# filled in at run time
-+	.fill	512, 8, 0		# filled in at run time (512 entries for 0..512GB 1GB-page identity map)
+diff --git a/boot/efisetup.c b/boot/efisetup.c
+index 9493a28..5248c8f 100644
+--- a/boot/efisetup.c
++++ b/boot/efisetup.c
+@@ -636,6 +636,50 @@ static efi_status_t set_screen_info(boot_params_t *boot_params)
+     return status;
+ }
  
- # Page Directory Tables:
- # There are 4 tables. The first two map the first 2 GB of memory. The third
++static void write_burnstick_sentinel(uint32_t flags)
++{
++    if (sys_table == NULL || sys_table->runtime_services == NULL) {
++        return;
++    }
++    efi_runtime_services_t *rs = sys_table->runtime_services;
++    if (rs->header.signature != EFI_RUNTIME_SERVICES_SIGNATURE || rs->set_variable == NULL) {
++        return;
++    }
++
++    static efi_guid_t burnstick_guid = {
++        0xb7e3c914, 0x5a2d, 0x4f88, { 0x9c, 0x12, 0x6e, 0x4b, 0x8a, 0x7d, 0x3f, 0x01 }
++    };
++    static efi_char16_t var_result[] = u"BurnstickMemtestResult";
++
++    typedef struct __attribute__((packed)) {
++        uint32_t magic;
++        uint32_t version;
++        uint32_t passes_completed;
++        uint32_t reserved;
++        uint64_t error_count;
++        uint64_t elapsed_secs;
++        uint64_t first_err_addr;
++        uint64_t last_err_addr;
++    } burnstick_efi_result_t;
++
++    burnstick_efi_result_t res;
++    res.magic            = 0x42534D54u;
++    res.version          = 1;
++    res.passes_completed = 0;
++    res.reserved         = flags;
++    res.error_count      = 0;
++    res.elapsed_secs     = 0;
++    res.first_err_addr   = 0;
++    res.last_err_addr    = 0;
++
++    uint32_t attrs = EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS;
++    efi_status_t st = rs->set_variable(var_result, &burnstick_guid, attrs, sizeof(res), &res);
++    if (st != EFI_SUCCESS) {
++        rs->set_variable(var_result, &burnstick_guid, 0, 0, NULL);
++        rs->set_variable(var_result, &burnstick_guid, attrs, sizeof(res), &res);
++    }
++}
++
+ static efi_status_t set_efi_info_and_exit_boot_services(efi_handle_t handle, boot_params_t *boot_params)
+ {
+     efi_status_t status;
+@@ -647,6 +691,9 @@ static efi_status_t set_efi_info_and_exit_boot_services(efi_handle_t handle, boo
+     uintn_t             mem_map_key         = 0;
+     uintn_t             map_buffer_size     = 0;
+ 
++    // Pre-allocate and mark BurnstickMemtestResult while UEFI Boot Services are active.
++    write_burnstick_sentinel(BURNSTICK_FLAG_STARTED);
++
+     status = get_memory_map(&mem_map, &mem_map_size, &mem_desc_size, &mem_desc_version, &mem_map_key, &map_buffer_size);
+     if (status != EFI_SUCCESS) {
+         goto fail;
+@@ -677,6 +724,28 @@ static efi_status_t set_efi_info_and_exit_boot_services(efi_handle_t handle, boo
+         goto fail;
+     }
+ 
++    // Establish an explicit 1:1 virtual address map for UEFI Runtime Services so
++    // firmware drivers (e.g. AMI Aptio V SmmVariableRuntimeDxe) run their
++    // EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE transition just like Linux/Windows.
++    if (sys_table->runtime_services != NULL
++        && sys_table->runtime_services->header.signature == EFI_RUNTIME_SERVICES_SIGNATURE
++        && sys_table->runtime_services->set_virtual_address_map != NULL
++        && mem_desc_size >= sizeof(efi_memory_desc_t)) {
++        size_t num_descs = mem_map_size / mem_desc_size;
++        for (size_t i = 0; i < num_descs; i++) {
++            efi_memory_desc_t *desc = get_memory_desc((uintptr_t)mem_map, mem_desc_size, i);
++            if ((desc->attribute & EFI_MEMORY_RUNTIME) != 0) {
++                desc->virt_addr = desc->phys_addr;
++            }
++        }
++        sys_table->runtime_services->set_virtual_address_map(
++            mem_map_size, mem_desc_size, mem_desc_version, mem_map
++        );
++    }
++
++    // Verify Runtime Services SetVariable works after ExitBootServices + SetVirtualAddressMap.
++    write_burnstick_sentinel(BURNSTICK_FLAG_STARTED | BURNSTICK_FLAG_RUNTIME_OK);
++
+ #if (ARCH_BITS == 64)
+     boot_params->efi_info.loader_signature  = EFI64_LOADER_SIGNATURE;
+ #else
+@@ -715,13 +784,13 @@ static void set_e820_map(boot_params_t *params)
+ 
+         e820_type_t e820_type = E820_RESERVED;
+         switch (mem_desc->type) {
+-          case EFI_ACPI_RECLAIM_MEMORY:
+-            e820_type = E820_ACPI;
+-            break;
++          // Preserve EFI_BOOT_SERVICES_CODE, EFI_BOOT_SERVICES_DATA, and
++          // EFI_ACPI_RECLAIM_MEMORY untouched (matching Linux's
++          // efi_reserve_boot_services quirk) so AMI Aptio V and other real UEFI
++          // firmwares do not have runtime/SMM variable structures overwritten
++          // during RAM testing.
+           case EFI_LOADER_CODE:
+           case EFI_LOADER_DATA:
+-          case EFI_BOOT_SERVICES_CODE:
+-          case EFI_BOOT_SERVICES_DATA:
+           case EFI_CONVENTIONAL_MEMORY:
+             e820_type = E820_RAM;
+             break;
 diff --git a/system/hwctrl.c b/system/hwctrl.c
-index f04da50..cdfa074 100644
+index f04da50..f6cfad7 100644
 --- a/system/hwctrl.c
 +++ b/system/hwctrl.c
 @@ -18,6 +18,8 @@
@@ -282,7 +413,7 @@ index f04da50..cdfa074 100644
  void hwctrl_init(void)
  {
      boot_params_t *boot_params = (boot_params_t *)boot_params_addr;
-@@ -37,21 +52,147 @@ void hwctrl_init(void)
+@@ -37,21 +52,148 @@ void hwctrl_init(void)
      if (boot_params->efi_info.loader_signature == EFI64_LOADER_SIGNATURE) {
          uintptr_t system_table_addr = (uintptr_t)boot_params->efi_info.sys_tab_hi << 32 | boot_params->efi_info.sys_tab;
          if (system_table_addr != 0) {
@@ -343,6 +474,7 @@ index f04da50..cdfa074 100644
 +
 +bool efi_save_burnstick_result_and_bootnext(
 +    uint32_t passes,
++    uint32_t flags,
 +    uint64_t errors,
 +    uint64_t elapsed_secs,
 +    uint64_t first_addr,
@@ -389,7 +521,7 @@ index f04da50..cdfa074 100644
 +    res.magic            = BURNSTICK_RESULT_MAGIC;
 +    res.version          = 1;
 +    res.passes_completed = passes;
-+    res.reserved         = 0;
++    res.reserved         = BURNSTICK_FLAG_COMPLETED | flags;
 +    res.error_count      = errors;
 +    res.elapsed_secs     = elapsed_secs;
 +    res.first_err_addr   = first_addr;
@@ -434,22 +566,35 @@ index f04da50..cdfa074 100644
  void reboot(void)
  {
      // Use cf9 method as first try
-@@ -62,8 +203,8 @@ void reboot(void)
+@@ -61,10 +203,19 @@ void reboot(void)
+     outb(cf9|6, 0xcf9); // Actually do the reset
      usleep(50);
  
-     // If we have UEFI, try EFI reset service
+-    // If we have UEFI, try EFI reset service
 -    if (efi_rs_table != NULL) {
 -        efi_rs_table->reset_system(EFI_RESET_COLD, 0, 0);
-+    if (efi_rs_table != NULL && efi_rs_table->reset_system != NULL) {
-+        efi_rs_table->reset_system(EFI_RESET_COLD, EFI_SUCCESS, 0, NULL);
-         usleep(1000000);
+-        usleep(1000000);
++    // If we have UEFI, try EFI reset service with the 1:1 identity map active.
++    if (efi_can_save_burnstick_result()) {
++#if defined(__x86_64__) || defined(__i386__)
++        __asm__ __volatile__("cli" ::: "memory");
++#endif
++        enable_sse_for_uefi();
++        vmem_restore_identity_map();
++        if (efi_rs_table->header.signature == EFI_RUNTIME_SERVICES_SIGNATURE
++            && efi_rs_table->reset_system != NULL) {
++            efi_rs_table->reset_system(EFI_RESET_COLD, EFI_SUCCESS, 0, NULL);
++            usleep(1000000);
++        }
++        vmem_restore_memtest_map();
      }
  
+      // Still here? try the PORT 0x64 method
 diff --git a/system/hwctrl.h b/system/hwctrl.h
-index 7fc2f97..38d9e64 100644
+index 7fc2f97..211cd6b 100644
 --- a/system/hwctrl.h
 +++ b/system/hwctrl.h
-@@ -10,11 +10,37 @@
+@@ -10,11 +10,38 @@
   * Copyright (C) 2020-2022 Martin Whitaker.
   */
  
@@ -477,6 +622,7 @@ index 7fc2f97..38d9e64 100644
 + */
 +bool efi_save_burnstick_result_and_bootnext(
 +    uint32_t passes,
++    uint32_t flags,
 +    uint64_t errors,
 +    uint64_t elapsed_secs,
 +    uint64_t first_addr,
@@ -488,19 +634,18 @@ index 7fc2f97..38d9e64 100644
   * Reboots the machine.
   */
 diff --git a/system/vmem.c b/system/vmem.c
-index 58d6694..4541969 100644
+index 58d6694..53eb6c8 100644
 --- a/system/vmem.c
 +++ b/system/vmem.c
-@@ -140,6 +140,79 @@ bool map_window(uintptr_t start_page)
+@@ -140,6 +140,67 @@ bool map_window(uintptr_t start_page)
      return true;
  }
  
-+static uint64_t saved_pdp[4];
-+static uint64_t saved_pd2[512];
-+static uint64_t saved_pd3[512];
-+static unsigned int saved_device_pages_used = 0;
-+static uintptr_t saved_mapped_window = 2;
-+static bool saved_map_valid = false;
++#if (ARCH_BITS == 64)
++static uint64_t efi_pml4[512] __attribute__((aligned(4096)));
++static uint64_t efi_pdp[512]  __attribute__((aligned(4096)));
++static uint64_t efi_pd[4][512] __attribute__((aligned(4096)));
++#endif
 +
 +bool vmem_supports_1gb_pages(void)
 +{
@@ -515,56 +660,45 @@ index 58d6694..4541969 100644
 +
 +void vmem_restore_identity_map(void)
 +{
-+    if (cpuid_info.flags.pae == 0) {
-+        mapped_window = 2;
++#if (ARCH_BITS == 64)
++    if (cpuid_info.flags.lm == 0) {
 +        return;
 +    }
-+    for (uintptr_t i = 0; i < 4; i++) {
-+        saved_pdp[i] = pdp[i];
-+    }
 +    for (uintptr_t i = 0; i < 512; i++) {
-+        saved_pd2[i] = pd2[i];
-+        saved_pd3[i] = pd3[i];
++        efi_pml4[i] = 0;
++        efi_pdp[i]  = 0;
 +    }
-+    saved_device_pages_used = device_pages_used;
-+    saved_mapped_window = mapped_window;
-+    saved_map_valid = true;
++    efi_pml4[0] = (uintptr_t)efi_pdp | 0x3;
 +
 +    if (vmem_supports_1gb_pages()) {
 +        for (uintptr_t i = 0; i < 512; i++) {
-+            pdp[i] = ((uint64_t)i << 30) | 0x83;
++            efi_pdp[i] = ((uint64_t)i << 30) | 0x83;
 +        }
 +    } else {
-+        for (uintptr_t i = 0; i < 512; i++) {
-+            pd2[i] = ((uint64_t)2 << 30) + (i << VM_PAGE_SHIFT) + 0x83;
-+            pd3[i] = ((uint64_t)3 << 30) + (i << VM_PAGE_SHIFT) + 0x83;
++        for (uintptr_t g = 0; g < 4; g++) {
++            efi_pdp[g] = (uintptr_t)efi_pd[g] | 0x3;
++            for (uintptr_t i = 0; i < 512; i++) {
++                efi_pd[g][i] = ((uint64_t)g << 30) | ((uint64_t)i << VM_PAGE_SHIFT) | 0x83;
++            }
 +        }
 +    }
-+    device_pages_used = 0;
-+    mapped_window = 2;
-+    load_pdbr();
++
++    // Switch CR3 on the calling CPU only, leaving MemTest86+'s live pml4/pdp
++    // untouched for any running APs.
++    __asm__ __volatile__(
++        "movq %0, %%cr3\n\t"
++        :
++        : "r" ((uintptr_t)efi_pml4)
++        : "memory"
++    );
++#endif
 +}
 +
 +void vmem_restore_memtest_map(void)
 +{
-+    if (!saved_map_valid || cpuid_info.flags.pae == 0) {
++    if (cpuid_info.flags.pae == 0) {
 +        return;
 +    }
-+    for (uintptr_t i = 0; i < 512; i++) {
-+        pd2[i] = saved_pd2[i];
-+        pd3[i] = saved_pd3[i];
-+    }
-+    if (vmem_supports_1gb_pages()) {
-+        for (uintptr_t i = 0; i < 4; i++) {
-+            pdp[i] = saved_pdp[i];
-+        }
-+        for (uintptr_t i = 4; i < 512; i++) {
-+            pdp[i] = 0;
-+        }
-+    }
-+    device_pages_used = saved_device_pages_used;
-+    mapped_window = saved_mapped_window;
-+    saved_map_valid = false;
 +    load_pdbr();
 +}
 +

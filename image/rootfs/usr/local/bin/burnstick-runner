@@ -676,7 +676,7 @@ parse_memtest_nvram_var() {
         return 1
     fi
 
-    local magic version passes errors elapsed first_hex last_hex
+    local magic version passes flags errors elapsed first_hex last_hex
     magic="$(od -An -j 4 -N 4 -tx4 "$var_path" 2>/dev/null | tr -d '[:space:]')"
     if [ "$magic" != "42534d54" ]; then
         log_msg "WARNING: ${MEMTEST_RESULT_VAR_NAME} invalid magic: 0x${magic}."
@@ -688,16 +688,32 @@ parse_memtest_nvram_var() {
         return 1
     fi
     passes="$(od -An -j 12 -N 4 -tu4 "$var_path" 2>/dev/null | tr -d '[:space:]')"
+    flags="$(od -An -j 16 -N 4 -tu4 "$var_path" 2>/dev/null | tr -d '[:space:]')"
     errors="$(od -An -j 20 -N 8 -tu8 "$var_path" 2>/dev/null | tr -d '[:space:]')"
     elapsed="$(od -An -j 28 -N 8 -tu8 "$var_path" 2>/dev/null | tr -d '[:space:]')"
     first_hex="$(od -An -j 36 -N 8 -tx8 "$var_path" 2>/dev/null | tr -d '[:space:]' | sed 's/^0*//')"
     last_hex="$(od -An -j 44 -N 8 -tx8 "$var_path" 2>/dev/null | tr -d '[:space:]' | sed 's/^0*//')"
     first_hex="${first_hex:-0}"
     last_hex="${last_hex:-0}"
+    flags="${flags:-0}"
 
     local mt_status="PASS"
-    if [ "${errors:-0}" -gt 0 ] || [ "${passes:-0}" -eq 0 ]; then
+    local mt_source="uefi_nvram"
+    local mt_detail=""
+    if [ "${errors:-0}" -gt 0 ]; then
         mt_status="FAIL"
+    elif [ "${passes:-0}" -eq 0 ]; then
+        if [ $((flags & 4)) -eq 0 ] && [ "$flags" -ne 0 ]; then
+            mt_status="INCONCLUSIVE"
+            mt_source="uefi_nvram_incomplete"
+            if [ $((flags & 2)) -ne 0 ]; then
+                mt_detail="MemTest86+ started and runtime UEFI NVRAM succeeded (flags=${flags}), but completion was not recorded"
+            else
+                mt_detail="MemTest86+ started (pre-ExitBootServices NVRAM OK, flags=${flags}), but runtime UEFI SetVariable failed"
+            fi
+        else
+            mt_status="FAIL"
+        fi
     fi
 
     cat > "$out_json" <<EOF
@@ -708,8 +724,8 @@ parse_memtest_nvram_var() {
   "elapsed_secs": ${elapsed:-0},
   "first_err_addr": "0x${first_hex}",
   "last_err_addr": "0x${last_hex}",
-  "source": "uefi_nvram",
-  "detail": ""
+  "source": "${mt_source}",
+  "detail": "${mt_detail}"
 }
 EOF
     return 0

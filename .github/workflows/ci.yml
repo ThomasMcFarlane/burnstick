@@ -269,7 +269,7 @@ jobs:
 
           echo "==> Verifying BurnstickMemtestResult (BSMT v1, passes>=1, errors==0) in OVMF NVRAM..."
           python3 - <<'PY'
-          import struct, sys
+          import struct
 
           with open("ovmf_vars_mt.fd", "rb") as f:
               data = f.read()
@@ -277,7 +277,8 @@ jobs:
           name_utf16 = "BurnstickMemtestResult\x00".encode("utf-16le")
           magic = struct.pack("<I", 0x42534D54)  # "BSMT"
 
-          idx = data.find(name_utf16)
+          # OVMF NVRAM is append-only; use the last (newest) BurnstickMemtestResult record.
+          idx = data.rfind(name_utf16)
           assert idx != -1, "BurnstickMemtestResult variable name not found in OVMF NVRAM!"
 
           # Locate the 48-byte burnstick_memtest_result_t immediately after the variable name
@@ -288,10 +289,11 @@ jobs:
           rec = search_window[m_off : m_off + 48]
           assert len(rec) == 48, f"Truncated BSMT record: {len(rec)} bytes"
           sig, version, passes, reserved, errors, elapsed, first_err, last_err = struct.unpack("<IIIIQQQQ", rec)
-          print(f"OVMF NVRAM BurnstickMemtestResult: magic=0x{sig:08x} version={version} passes={passes} errors={errors} elapsed={elapsed}s")
+          print(f"OVMF NVRAM BurnstickMemtestResult: magic=0x{sig:08x} version={version} passes={passes} flags=0x{reserved:x} errors={errors} elapsed={elapsed}s")
           assert sig == 0x42534D54, f"Bad magic: 0x{sig:08x}"
           assert version == 1, f"Unexpected version: {version}"
           assert passes >= 1, f"Expected passes >= 1, got {passes}"
+          assert (reserved & 0x4) != 0, f"Expected COMPLETED flag (0x4) in flags=0x{reserved:x}"
           assert errors == 0, f"Expected 0 errors, got {errors}"
           PY
 
