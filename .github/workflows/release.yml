@@ -20,15 +20,10 @@ concurrency:
 
 env:
   INIX_REF: 7b885a28402211a1a30eda275c3fd1017b6de87a
-  LLVM_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.3/LLVM-23.1.3-Linux-X64.tar.xz
-  LLVM_SHA: ca9fe385a5d9e2d88132dc0e23a00e9f87f38fa75f67207b5e457d208e71d013
+  INIX_MACOS_CI_IMAGE_DEFAULT: ghcr.io/dynacomsolutions/inix-macos-ci@sha256:e49cd0558b7141731e2124aecbd44d345e9494152d6700be696643fa8f6ac2ff
   RCS_URL: https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz
   RCS_SHA: dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
   RCS_BIN_SHA: dab9a7465f96aba3c81e793775510f745b91a46b6418e89f7317b5d8fc7bcea2
-  LZFSE_URL: https://github.com/lzfse/lzfse/archive/refs/tags/lzfse-1.0.tar.gz
-  LZFSE_SHA: cf85f373f09e9177c0b21dbfbb427efaedc02d035d2aade65eb58a3cbf9ad267
-  PIP_URL: https://bootstrap.pypa.io/pip/zipapp/pip-26.2.2.pyz
-  PIP_SHA: e5ef64ef63ff89a746014ad81658b76c1940385fdcdbc4fcbfa6e3ef1887352d
 
 permissions:
   contents: read
@@ -180,67 +175,24 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
-      - name: Install build dependencies (Linux)
+      - name: Pull pre-baked private macOS SDK CI image (Linux)
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends build-essential cmake libssl-dev zlib1g-dev libbz2-dev uuid-dev
-      - name: Compute MacOSX SDK cache key
-        if: runner.os == 'Linux'
-        id: tc-cache-key
+        id: private-sdk
         shell: bash
+        env:
+          INIX_GHCR_READ_TOKEN: ${{ secrets.INIX_GHCR_READ_TOKEN }}
+          INIX_SDK_IMAGE: ${{ vars.INIX_MACOS_CI_IMAGE || env.INIX_MACOS_CI_IMAGE_DEFAULT }}
         run: |
           set -euo pipefail
-          pin="$(python3 -I -c 'import sys; sys.path.insert(0, ".inix/scripts/sdk"); import xcode_images as X; print(X.STABLE["pin"] + "-" + X.PINS[X.STABLE["pin"]]["manifest"].replace("sha256:", "")[:16])')"
-          echo "pin=${pin}" >> "${GITHUB_OUTPUT}"
-          echo "key=inix-macos-tc-${{ runner.os }}-${{ runner.arch }}-${pin}-${{ env.LLVM_SHA }}-${{ env.LZFSE_SHA }}-${{ env.PIP_SHA }}-${{ hashFiles('.inix/scripts/sdk/lazy_sdks.py', '.inix/scripts/sdk/tart_reassemble.py', '.inix/scripts/ci/pip-fsapfs.txt') }}" >> "${GITHUB_OUTPUT}"
-      - name: Restore LLVM 23.1.3 and MacOSX SDK cache
-        if: runner.os == 'Linux'
-        id: tc-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/tc
-          key: ${{ steps.tc-cache-key.outputs.key }}
-      - name: Prepare public LLVM 23.1.3 and MacOSX SDK
+          sh .inix/scripts/ci/use_private_sdk_image.sh
+      - name: Configure Apple cross-compilation wrappers (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          tc="${RUNNER_TEMP}/tc"
-          if [ "${{ steps.tc-cache.outputs.cache-hit }}" != "true" ]; then
-            mkdir -p "${tc}/dl" "${tc}/llvm" "${tc}/src" "${tc}/lib" "${tc}/xcode" "${tc}/layers"
-
-            curl -fsSL "${LLVM_URL}" -o "${tc}/dl/llvm.tar.xz"
-            printf '%s  %s\n' "${LLVM_SHA}" "${tc}/dl/llvm.tar.xz" | sha256sum -c -
-            tar -xJf "${tc}/dl/llvm.tar.xz" -C "${tc}/llvm"
-            rm -f "${tc}/dl/llvm.tar.xz"
-
-            curl -fsSL "${LZFSE_URL}" -o "${tc}/dl/lzfse.tgz"
-            printf '%s  %s\n' "${LZFSE_SHA}" "${tc}/dl/lzfse.tgz" | sha256sum -c -
-            tar -xzf "${tc}/dl/lzfse.tgz" -C "${tc}/src"
-            gcc -O2 -shared -fPIC -o "${tc}/lib/liblzfse.so" $(ls "${tc}"/src/lzfse-lzfse-1.0/src/*.c | grep -v lzfse_main)
-            rm -rf "${tc}/dl/lzfse.tgz" "${tc}/src"
-
-            curl -fsSL "${PIP_URL}" -o "${tc}/dl/pip.pyz"
-            printf '%s  %s\n' "${PIP_SHA}" "${tc}/dl/pip.pyz" | sha256sum -c -
-            python3 "${tc}/dl/pip.pyz" install --quiet --break-system-packages --target "${tc}/pydeps" --require-hashes -r .inix/scripts/ci/pip-fsapfs.txt
-            rm -f "${tc}/dl/pip.pyz"
-
-            export INIX_PYDEPS="${tc}/pydeps"
-            export INIX_LIBLZFSE="${tc}/lib/liblzfse.so"
-            export INIX_LAYER_CACHE="${tc}/layers"
-            export INIX_LAYER_CACHE_MAX_BYTES=12884901888
-            stable_args="$(python3 -I .inix/scripts/sdk/xcode_images.py stable-args)"
-            python3 -I .inix/scripts/sdk/lazy_sdks.py extract --out "${tc}/xcode" --platforms MacOSX ${stable_args} --layers 4 --stats "${tc}/lazy-stats.json"
-            rm -rf "${tc}/layers"
-          fi
-
-          mac_sdk="$(find "${tc}/xcode" -maxdepth 6 -type d -name 'MacOSX*.sdk' | sort | tail -n 1)"
-          test -n "${mac_sdk}"
-          test -x "${tc}/llvm/LLVM-23.1.3-Linux-X64/bin/clang"
-          echo "INIX_LLVM_BIN=${tc}/llvm/LLVM-23.1.3-Linux-X64/bin" >> "${GITHUB_ENV}"
-          echo "INIX_MACOS_SDK=${mac_sdk}" >> "${GITHUB_ENV}"
-
+          test -n "${INIX_LLVM_BIN:-}"
+          test -n "${INIX_MACOS_SDK:-}"
+          test -x "${INIX_LLVM_BIN}/clang"
           bin_dir="${RUNNER_TEMP}/apple-bin"
           mkdir -p "${bin_dir}"
           chmod +x scripts/inix-apple-cc.sh
@@ -253,17 +205,11 @@ jobs:
           echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=${bin_dir}/aarch64-apple-darwin-cc" >> "${GITHUB_ENV}"
           echo "CC_aarch64_apple_darwin=${bin_dir}/aarch64-apple-darwin-cc" >> "${GITHUB_ENV}"
           echo "CXX_aarch64_apple_darwin=${bin_dir}/aarch64-apple-darwin-c++" >> "${GITHUB_ENV}"
-          echo "AR_aarch64_apple_darwin=${tc}/llvm/LLVM-23.1.3-Linux-X64/bin/llvm-ar" >> "${GITHUB_ENV}"
+          echo "AR_aarch64_apple_darwin=${INIX_LLVM_BIN}/llvm-ar" >> "${GITHUB_ENV}"
           echo "CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=${bin_dir}/x86_64-apple-darwin-cc" >> "${GITHUB_ENV}"
           echo "CC_x86_64_apple_darwin=${bin_dir}/x86_64-apple-darwin-cc" >> "${GITHUB_ENV}"
           echo "CXX_x86_64_apple_darwin=${bin_dir}/x86_64-apple-darwin-c++" >> "${GITHUB_ENV}"
-          echo "AR_x86_64_apple_darwin=${tc}/llvm/LLVM-23.1.3-Linux-X64/bin/llvm-ar" >> "${GITHUB_ENV}"
-      - name: Save LLVM 23.1.3 and MacOSX SDK cache
-        if: runner.os == 'Linux' && github.ref == 'refs/heads/main' && steps.tc-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/tc
-          key: ${{ steps.tc-cache-key.outputs.key }}
+          echo "AR_x86_64_apple_darwin=${INIX_LLVM_BIN}/llvm-ar" >> "${GITHUB_ENV}"
       - name: Build CLI and desktop GUI release binaries
         env:
           RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
