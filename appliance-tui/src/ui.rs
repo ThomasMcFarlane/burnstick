@@ -607,9 +607,10 @@ fn draw_setup_detail(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHit
 }
 
 fn draw_run_or_report_detail(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMap) {
+    let header_h = if app.banner_expanded { 8 } else { 5 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(5), Constraint::Min(5)])
+        .constraints([Constraint::Length(header_h), Constraint::Min(5)])
         .split(area);
 
     let temp_str = match (app.max_temp_c, &app.telemetry.fallback_temp) {
@@ -683,13 +684,51 @@ fn draw_run_or_report_detail(frame: &mut Frame, app: &App, area: Rect, hits: &mu
     let telemetry = Paragraph::new(header_lines)
         .block(
             Block::default()
-                .title(" Live Telemetry & Status ")
+                .title(if app.banner_expanded {
+                    " Live Telemetry & Status ([E] Collapse) "
+                } else {
+                    " Live Telemetry & Status ([E] Expand) "
+                })
                 .borders(Borders::ALL),
         )
         .wrap(Wrap { trim: true });
     frame.render_widget(telemetry, chunks[0]);
+    hits.push(chunks[0], AppAction::ToggleBannerExpand);
 
     hits.log_area = Some(chunks[1]);
+
+    if app.show_report {
+        let visible_height = chunks[1].height.saturating_sub(2) as usize;
+        let text_width = chunks[1].width.saturating_sub(2) as usize;
+        let rows: Vec<&str> = app
+            .report_lines
+            .iter()
+            .flat_map(|line| wrap_log_line(line, text_width))
+            .collect();
+        let max_scroll = rows.len().saturating_sub(visible_height);
+        let start_row = (app.report_scroll as usize).min(max_scroll);
+        let report_lines: Vec<Line> = if app.report_lines.is_empty() {
+            vec![Line::from(Span::styled(
+                "(Report not generated yet)",
+                Style::default().fg(Color::DarkGray),
+            ))]
+        } else {
+            rows[start_row..]
+                .iter()
+                .take(visible_height)
+                .map(|row| Line::from(*row))
+                .collect()
+        };
+        let title = if let Some(ref rel) = app.run_dir_rel {
+            format!(" Burn-In Report (BURNLOG/{rel}/REPORT.txt) ")
+        } else {
+            " Burn-In Report (REPORT.txt) ".to_string()
+        };
+        let report_widget =
+            Paragraph::new(report_lines).block(Block::default().title(title).borders(Borders::ALL));
+        frame.render_widget(report_widget, chunks[1]);
+        return;
+    }
 
     let Some(item) = app.items.get(app.selected_index) else {
         return;
@@ -906,6 +945,16 @@ fn draw_bottom_bar(frame: &mut Frame, app: &App, area: Rect, hits: &mut TuiHitMa
             frame,
             inner,
             &[
+                (
+                    if app.show_report {
+                        "[F] Logs"
+                    } else {
+                        "[F] Report"
+                    },
+                    Color::Black,
+                    Color::Yellow,
+                    AppAction::ToggleReportView,
+                ),
                 ("[N] New Run", Color::Black, Color::Cyan, AppAction::NewRun),
                 (
                     "[S] Shut Down",

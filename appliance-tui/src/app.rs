@@ -6,7 +6,9 @@ use crate::hardware::{HardwareInfo, SystemTelemetry};
 use crate::iso_boot::{
     ensure_ventoy_mounted, scan_boot_images, write_ventoy_default_image, BootImageEntry,
 };
-use crate::runner::{should_power_off, write_crash_report, RunRequest, RunnerEvent, REPORT_HOLD};
+use crate::runner::{
+    format_report_text, should_power_off, write_crash_report, RunRequest, RunnerEvent, REPORT_HOLD,
+};
 use crate::time_util::utc_run_id_now;
 use crate::uefi::{
     clear_bootnext, clear_memtest_nvram_var, parse_memtest_nvram_file, set_bootnext_to_current,
@@ -124,6 +126,8 @@ pub enum AppAction {
     ScrollLogsX(i16),
     ToggleLogWrap,
     ToggleSensorsView,
+    ToggleReportView,
+    ToggleBannerExpand,
     ScrollLogsToBottom,
     OpenBootIsos,
     CloseBootIsos,
@@ -154,6 +158,10 @@ pub struct App {
     pub max_temp_c: Option<i32>,
     pub telemetry: SystemTelemetry,
     pub show_sensors: bool,
+    pub show_report: bool,
+    pub report_lines: Vec<String>,
+    pub report_scroll: u16,
+    pub banner_expanded: bool,
     pub edac_ce: u64,
     pub edac_ue: u64,
     pub mce_errors: u64,
@@ -200,6 +208,10 @@ impl App {
             max_temp_c: None,
             telemetry: SystemTelemetry::default(),
             show_sensors: false,
+            show_report: false,
+            report_lines: Vec::new(),
+            report_scroll: 0,
+            banner_expanded: false,
             edac_ce: 0,
             edac_ue: 0,
             mce_errors: 0,
@@ -241,8 +253,11 @@ impl App {
             }
         }
 
-        let mt = parse_memtest_nvram_file(&self.efivars_dir)
-            .unwrap_or_else(|_| MemtestResult::missing_nvram());
+        let mt = parse_memtest_nvram_file(&self.efivars_dir).unwrap_or_else(|err| {
+            MemtestResult::missing_nvram_with_reason(format!(
+                "MemTest86+ did not record a UEFI NVRAM result ({err})"
+            ))
+        });
 
         // Save the result before clearing NVRAM: from here on, a crash belongs to the Linux stages.
         plan.phase = RunPhase::RunningLinux;
@@ -334,6 +349,13 @@ impl App {
                 self.selected_index = idx;
             }
         }
+        self.report_lines = format_report_text(&summary, &fault_domain)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        self.report_scroll = 0;
+        self.show_report = false;
+        self.banner_expanded = false;
         self.overall_status = Some(summary.status);
         self.status_message = format!("{fault_domain}. The run was not restarted.");
         self.fault_domain = Some(fault_domain);
@@ -486,6 +508,10 @@ impl App {
         self.run_dir_rel = None;
         self.overall_status = None;
         self.fault_domain = None;
+        self.show_report = false;
+        self.report_lines.clear();
+        self.report_scroll = 0;
+        self.banner_expanded = false;
         self.stage_started_at = None;
         self.stage_target_secs = 0;
         for item in &mut self.items {
@@ -547,6 +573,13 @@ impl App {
                 run_dir_rel,
             } => {
                 let powers_off = should_power_off(self.poweroff_on_complete, &summary.status);
+                self.report_lines = format_report_text(&summary, &fault_domain)
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+                self.report_scroll = 0;
+                self.show_report = false;
+                self.banner_expanded = false;
                 self.overall_status = Some(summary.status);
                 self.fault_domain = Some(fault_domain);
                 self.run_dir_rel = Some(run_dir_rel.clone());
@@ -598,6 +631,10 @@ impl App {
                 // The edit applies to the selected stage, so it must not change under the edit.
                 if self.mode != AppMode::EditingValue && idx < self.items.len() {
                     self.selected_index = idx;
+                    if matches!(self.mode, AppMode::Running | AppMode::FinalReport) {
+                        self.show_report = false;
+                        self.show_sensors = false;
+                    }
                 }
                 AppCommand::None
             }
@@ -721,7 +758,15 @@ impl App {
             }
             AppAction::ScrollLogs(delta) => {
                 if matches!(self.mode, AppMode::Running | AppMode::FinalReport) {
-                    if let Some(item) = self.items.get_mut(self.selected_index) {
+                    if self.show_report {
+                        // Report scrolls from the top: Up (+delta) moves toward line 0, Down (-delta) moves further down.
+                        if delta >= 0 {
+                            self.report_scroll = self.report_scroll.saturating_sub(delta as u16);
+                        } else {
+                            self.report_scroll =
+                                self.report_scroll.saturating_add(delta.unsigned_abs());
+                        }
+                    } else if let Some(item) = self.items.get_mut(self.selected_index) {
                         if delta >= 0 {
                             item.scroll_offset = item.scroll_offset.saturating_add(delta as u16);
                         } else {
@@ -753,11 +798,40 @@ impl App {
             }
             AppAction::ToggleSensorsView => {
                 self.show_sensors = !self.show_sensors;
+                if self.show_sensors {
+                    self.show_report = false;
+                }
+                AppCommand::None
+            }
+            AppAction::ToggleReportView => {
+                if self.mode == AppMode::FinalReport || !self.report_lines.is_empty() {
+                    if self.report_lines.is_empty() {
+                        if let Some(ref rel) = self.run_dir_rel {
+                            let path = self.burnlog_dir.join(rel).join("REPORT.txt");
+                            if let Ok(content) = std::fs::read_to_string(&path) {
+                                self.report_lines = content.lines().map(str::to_string).collect();
+                            }
+                        }
+                    }
+                    self.show_report = !self.show_report;
+                    if self.show_report {
+                        self.show_sensors = false;
+                        self.report_scroll = 0;
+                    }
+                }
+                AppCommand::None
+            }
+            AppAction::ToggleBannerExpand => {
+                if matches!(self.mode, AppMode::Running | AppMode::FinalReport) {
+                    self.banner_expanded = !self.banner_expanded;
+                }
                 AppCommand::None
             }
             AppAction::ScrollLogsToBottom => {
                 if matches!(self.mode, AppMode::Running | AppMode::FinalReport) {
-                    if let Some(item) = self.items.get_mut(self.selected_index) {
+                    if self.show_report {
+                        self.report_scroll = 0;
+                    } else if let Some(item) = self.items.get_mut(self.selected_index) {
                         item.scroll_offset = 0;
                     }
                     self.log_scroll_x = 0;
@@ -900,6 +974,12 @@ impl App {
             KeyCode::Esc | KeyCode::Char('p') | KeyCode::Char('P') => {
                 self.handle_action(AppAction::ClosePowerMenu)
             }
+            KeyCode::Char('f') | KeyCode::Char('F') => {
+                self.handle_action(AppAction::ToggleReportView)
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                self.handle_action(AppAction::ToggleBannerExpand)
+            }
             KeyCode::Char('s') | KeyCode::Char('S') => {
                 self.handle_action(AppAction::ExecutePower(PowerAction::ShutDown))
             }
@@ -934,6 +1014,12 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.handle_action(AppAction::MoveSelection(1)),
             KeyCode::PageUp => self.handle_action(AppAction::ScrollLogs(10)),
             KeyCode::PageDown => self.handle_action(AppAction::ScrollLogs(-10)),
+            KeyCode::Char('f') | KeyCode::Char('F') => {
+                self.handle_action(AppAction::ToggleReportView)
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                self.handle_action(AppAction::ToggleBannerExpand)
+            }
             KeyCode::Char('s') | KeyCode::Char('S') => {
                 self.handle_action(AppAction::ExecutePower(PowerAction::ShutDown))
             }
@@ -1298,6 +1384,68 @@ mod tests {
         // The next run gets its own flag.
         app.reset_for_new_run();
         assert!(!app.build_run_request().abort.load(Ordering::Relaxed));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn final_report_toggles_report_view_and_expandable_banner() {
+        let dir = temp_dir("report-ui");
+        let cfg = BurnstickConfig::default();
+        let hw = sample_hw("aaaa00001111");
+        let mut app = App::new(hw, &cfg, dir.clone(), dir.clone());
+        let summary = RunSummary {
+            run_id: "2026-12-28_120000".into(),
+            machine_hash: "aaaa00001111".into(),
+            status: "INCONCLUSIVE".into(),
+            profile: "custom".into(),
+            after_memtest: true,
+            stages: vec![],
+            failed_cores: vec![],
+            edac_ce_count: 0,
+            edac_ue_count: 0,
+            mce_errors: 0,
+            kernel_hw_errors: 0,
+            memtest86plus: Some(MemtestResult::missing_nvram_with_reason("var missing")),
+            components: Default::default(),
+        };
+        app.apply_runner_event(RunnerEvent::RunFinished {
+            summary: Box::new(summary),
+            fault_domain: "NONE DETECTED (MemTest86+ result missing)".into(),
+            run_dir_rel: "machines/aaaa00001111/runs/2026-12-28_120000".into(),
+        });
+
+        assert_eq!(app.mode, AppMode::FinalReport);
+        assert!(!app.show_report);
+        assert!(!app.banner_expanded);
+        assert!(app
+            .report_lines
+            .iter()
+            .any(|l| l.contains("BURNSTICK HARDWARE BURN-IN REPORT")));
+        assert!(app.report_lines.iter().any(|l| l.contains("var missing")));
+
+        // [F] or ToggleReportView opens the report, scrolling works, and SelectStage returns to logs.
+        app.handle_key(key(KeyCode::Char('f')));
+        assert!(app.show_report);
+        app.handle_action(AppAction::ScrollLogs(-3));
+        assert_eq!(app.report_scroll, 3);
+        app.handle_action(AppAction::ScrollLogs(10));
+        assert_eq!(app.report_scroll, 0);
+        app.handle_action(AppAction::SelectStage(0));
+        assert!(!app.show_report);
+
+        // [E] or ToggleBannerExpand toggles the wrapped verdict/error banner.
+        app.handle_key(key(KeyCode::Char('e')));
+        assert!(app.banner_expanded);
+        app.handle_action(AppAction::ToggleBannerExpand);
+        assert!(!app.banner_expanded);
+
+        // Reset clears both UI toggles and cached report lines.
+        app.show_report = true;
+        app.banner_expanded = true;
+        app.reset_for_new_run();
+        assert!(!app.show_report);
+        assert!(!app.banner_expanded);
+        assert!(app.report_lines.is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 }

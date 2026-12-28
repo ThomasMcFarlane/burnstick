@@ -28,7 +28,14 @@ pub struct MemtestResult {
 }
 
 impl MemtestResult {
+    #[cfg(test)]
     pub fn missing_nvram() -> Self {
+        Self::missing_nvram_with_reason(
+            "MemTest86+ did not record a UEFI NVRAM result (possible crash/lockup or non-persistent NVRAM)",
+        )
+    }
+
+    pub fn missing_nvram_with_reason(reason: impl Into<String>) -> Self {
         Self {
             status: "INCONCLUSIVE".to_string(),
             passes_completed: 0,
@@ -37,7 +44,7 @@ impl MemtestResult {
             first_err_addr: "0x0".to_string(),
             last_err_addr: "0x0".to_string(),
             source: "missing_nvram_result".to_string(),
-            detail: "MemTest86+ did not record a UEFI NVRAM result (possible crash/lockup or non-persistent NVRAM)".to_string(),
+            detail: reason.into(),
         }
     }
 
