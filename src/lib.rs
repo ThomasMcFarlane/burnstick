@@ -32,7 +32,6 @@ mod version_tests {
     #[test]
     fn app_version_is_valid_semver() {
         assert!(!APP_VERSION.is_empty());
-        crate::updater::parse_semver(APP_VERSION)
-            .expect("APP_VERSION must parse as valid semver");
+        crate::updater::parse_semver(APP_VERSION).expect("APP_VERSION must parse as valid semver");
     }
 }

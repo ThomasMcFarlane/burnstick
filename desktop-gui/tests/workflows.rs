@@ -205,10 +205,7 @@ fn release_builds_embed_git_tag_version() {
     assert!(preflight.contains("python3 scripts/sync-version.py --check --tag"));
     for name in ["build-cli", "build-macos", "build-gui"] {
         let job = &jobs[name];
-        let build_lines: Vec<&str> = job
-            .lines()
-            .filter(|l| l.contains("cargo build"))
-            .collect();
+        let build_lines: Vec<&str> = job.lines().filter(|l| l.contains("cargo build")).collect();
         assert!(!build_lines.is_empty(), "{name} must run cargo build");
         for line in build_lines {
             assert!(

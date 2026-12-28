@@ -7,6 +7,10 @@ on:
     tags:
       - "v*"
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -426,10 +430,25 @@ jobs:
           RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
         run: |
           set -euo pipefail
-          if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+          if TAG_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" 2>"${RUNNER_TEMP}/tag-check.err")"; then
+            TAG_OBJ_TYPE="$(printf '%s' "${TAG_JSON}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["type"])')"
+            TAG_OBJ_SHA="$(printf '%s' "${TAG_JSON}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["sha"])')"
+            if [[ "${TAG_OBJ_TYPE}" == "tag" ]]; then
+              TAG_COMMIT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_OBJ_SHA}" --jq .object.sha)"
+            else
+              TAG_COMMIT_SHA="${TAG_OBJ_SHA}"
+            fi
+            if [[ "${TAG_COMMIT_SHA}" != "${GITHUB_SHA}" ]]; then
+              echo "::error::Tag ${RELEASE_TAG} points to ${TAG_COMMIT_SHA}, expected ${GITHUB_SHA}."
+              exit 1
+            fi
+          elif grep -q "HTTP 404" "${RUNNER_TEMP}/tag-check.err"; then
             gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
               -f ref="refs/tags/${RELEASE_TAG}" \
               -f sha="${GITHUB_SHA}"
+          else
+            cat "${RUNNER_TEMP}/tag-check.err" >&2
+            exit 1
           fi
           RELEASE_ARGS=(
             --repo "${GITHUB_REPOSITORY}"
