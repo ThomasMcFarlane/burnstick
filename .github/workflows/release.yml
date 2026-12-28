@@ -145,7 +145,8 @@ jobs:
           path: dist/${{ matrix.asset }}
           if-no-files-found: error
 
-  # Compiles third-party code, so this job must never see a secret.
+  # Compiles third-party code, so this job must never see signing or release secrets
+  # (only read-only INIX_GHCR_READ_TOKEN for pulling the private iNIX SDK image).
   build-macos:
     name: Build unsigned macOS binaries (${{ matrix.target }})
     needs: preflight
