@@ -605,21 +605,41 @@ impl GuiRenderer {
             DIVIDER,
         );
 
-        // Mode status tag on far right
+        // Mode status tag on far right (clickable in FinalReport to open/close REPORT.txt)
         let (mode_label, mode_fg, mode_bg) = match app.mode {
             AppMode::Setup | AppMode::EditingValue => ("SETUP", ACCENT, (56, 189, 248, 32)),
             AppMode::BootIsos => ("BOOT ISOS", ACCENT, (56, 189, 248, 32)),
             AppMode::PowerMenu => ("POWER", WARN, (245, 158, 11, 36)),
             AppMode::Running => ("RUNNING", WARN, (245, 158, 11, 40)),
-            AppMode::FinalReport => match app.overall_status.as_deref() {
-                Some("PASS") => ("PASS", SUCCESS, (16, 185, 129, 40)),
-                Some("FAIL") => ("FAIL", DANGER, (239, 68, 68, 40)),
-                _ => ("REPORT", WARN, (245, 158, 11, 36)),
-            },
+            AppMode::FinalReport => {
+                if app.show_report {
+                    ("LOGS", ACCENT, (56, 189, 248, 40))
+                } else {
+                    match app.overall_status.as_deref() {
+                        Some("PASS") => ("REPORT", SUCCESS, (16, 185, 129, 44)),
+                        Some("FAIL") => ("REPORT", DANGER, (239, 68, 68, 44)),
+                        _ => ("REPORT", WARN, (245, 158, 11, 44)),
+                    }
+                }
+            }
         };
-        let mode_w = 96.0 * s;
+        let mode_w = 104.0 * s;
         let mode_rect = RectF::new(rect.w - pad - mode_w, tag_y, mode_w, tag_h);
-        self.draw_tag(mode_rect, mode_label, 12.5 * s, mode_fg, mode_bg);
+        if app.mode == AppMode::FinalReport {
+            self.draw_button(
+                mode_rect,
+                mode_label,
+                12.5 * s,
+                (mode_bg.0, mode_bg.1, mode_bg.2),
+                BG_SURFACE_PRESS,
+                mode_fg,
+                Some((mode_fg.0, mode_fg.1, mode_fg.2, 140)),
+                4.0 * s,
+                AppAction::ToggleReportView,
+            );
+        } else {
+            self.draw_tag(mode_rect, mode_label, 12.5 * s, mode_fg, mode_bg);
+        }
 
         // Profile text left of mode tag
         let prof_label = format!("Profile: {}", app.profile_name);
@@ -1305,8 +1325,7 @@ impl GuiRenderer {
         }
         self.fill_rect(RectF::new(area.x, area.y + metric_h, area.w, 1.0), DIVIDER);
 
-        // Flat Status / Verdict strip
-        let banner = RectF::new(area.x, area.y + metric_h + 1.0, area.w, banner_h);
+        // Flat Status / Verdict strip (tap to expand/collapse long truncated text)
         let (b_text, b_fg, b_bg) =
             if let (Some(status), Some(fault)) = (&app.overall_status, &app.fault_domain) {
                 let text = if let Some(ref rel) = app.run_dir_rel {
@@ -1322,20 +1341,73 @@ impl GuiRenderer {
             } else {
                 (app.status_message.clone(), ACCENT, (56, 189, 248, 22))
             };
+        let banner_font_sz = 13.5 * s;
+        let banner_line_h = 19.0 * s;
+        let banner_text_w = (area.w - 110.0 * s).max(80.0);
+        let banner_wrapped =
+            self.wrap_text(FontKind::SansBold, &b_text, banner_font_sz, banner_text_w);
+        let banner_overflows = banner_wrapped.len() > 1;
+        let expanded_lines = if app.banner_expanded && !banner_wrapped.is_empty() {
+            banner_wrapped.len().min(6)
+        } else {
+            1
+        };
+        let actual_banner_h = if expanded_lines > 1 {
+            (expanded_lines as f32 * banner_line_h + 18.0 * s).max(banner_h)
+        } else {
+            banner_h
+        };
+        let banner = RectF::new(area.x, area.y + metric_h + 1.0, area.w, actual_banner_h);
+        let banner_id = self.alloc_id();
         self.fill_rect(banner, b_bg);
         self.fill_rect(
             RectF::new(banner.x, banner.y, 3.0 * s, banner.h),
             (b_fg.0, b_fg.1, b_fg.2, 220),
         );
-        self.draw_text(
-            FontKind::SansBold,
-            &b_text,
-            banner.x + 18.0 * s,
-            banner.y + (banner.h - 13.5 * s) * 0.5,
-            13.5 * s,
-            b_fg,
-            banner.w - 32.0 * s,
-        );
+        if expanded_lines > 1 {
+            for (row, line) in banner_wrapped.iter().take(expanded_lines).enumerate() {
+                self.draw_text_raw(
+                    FontKind::SansBold,
+                    line,
+                    banner.x + 18.0 * s,
+                    banner.y + 9.0 * s + row as f32 * banner_line_h,
+                    banner_font_sz,
+                    b_fg,
+                );
+            }
+        } else {
+            self.draw_text(
+                FontKind::SansBold,
+                &b_text,
+                banner.x + 18.0 * s,
+                banner.y + (banner.h - banner_font_sz) * 0.5,
+                banner_font_sz,
+                b_fg,
+                banner_text_w,
+            );
+        }
+        if banner_overflows || app.banner_expanded {
+            let hint = if app.banner_expanded {
+                "Collapse"
+            } else {
+                "Expand"
+            };
+            let hint_w = 70.0 * s;
+            self.draw_text(
+                FontKind::SansBold,
+                hint,
+                banner.x + banner.w - hint_w - 14.0 * s,
+                banner.y + 11.0 * s,
+                11.5 * s,
+                TEXT_PRIMARY,
+                hint_w,
+            );
+        }
+        self.hit_targets.push(HitTarget {
+            id: banner_id,
+            rect: banner,
+            action: AppAction::ToggleBannerExpand,
+        });
         self.fill_rect(
             RectF::new(area.x, banner.y + banner.h, area.w, 1.0),
             DIVIDER,
@@ -1357,11 +1429,15 @@ impl GuiRenderer {
         let lr_w = 34.0 * s;
         let mut cursor_x = area.x + area.w - 14.0 * s;
 
-        // Live button
+        // Live / Top button
         cursor_x -= btn_w;
         self.draw_button(
             RectF::new(cursor_x, btn_y, btn_w, btn_h),
-            if app.show_sensors { "Top" } else { "Live" },
+            if app.show_sensors || app.show_report {
+                "Top"
+            } else {
+                "Live"
+            },
             12.0 * s,
             BG_SURFACE_ALT,
             BG_SURFACE_PRESS,
@@ -1399,8 +1475,8 @@ impl GuiRenderer {
             AppAction::ScrollLogs(8),
         );
 
-        // Horizontal scroll buttons when Word Wrap is OFF
-        if !app.log_wrap && !app.show_sensors {
+        // Horizontal scroll buttons when Word Wrap is OFF (Logs only)
+        if !app.log_wrap && !app.show_sensors && !app.show_report {
             cursor_x -= lr_w + 6.0 * s;
             self.draw_button(
                 RectF::new(cursor_x, btn_y, lr_w, btn_h),
@@ -1428,7 +1504,7 @@ impl GuiRenderer {
         }
 
         // Word Wrap toggle button (only when viewing Logs)
-        if !app.show_sensors {
+        if !app.show_sensors && !app.show_report {
             cursor_x -= wrap_w + 8.0 * s;
             let wrap_lbl = if app.log_wrap {
                 "Wrap: ON"
@@ -1456,6 +1532,31 @@ impl GuiRenderer {
             );
         }
 
+        // Report toggle button (available in FinalReport mode)
+        if app.mode == AppMode::FinalReport || !app.report_lines.is_empty() {
+            let rep_w = 82.0 * s;
+            cursor_x -= rep_w + 8.0 * s;
+            self.draw_button(
+                RectF::new(cursor_x, btn_y, rep_w, btn_h),
+                if app.show_report { "Logs" } else { "Report" },
+                11.5 * s,
+                if app.show_report {
+                    (22, 54, 74)
+                } else {
+                    BG_SURFACE_ALT
+                },
+                BG_SURFACE_PRESS,
+                if app.show_report { ACCENT } else { WARN },
+                Some(if app.show_report {
+                    (ACCENT.0, ACCENT.1, ACCENT.2, 130)
+                } else {
+                    (WARN.0, WARN.1, WARN.2, 110)
+                }),
+                4.0 * s,
+                AppAction::ToggleReportView,
+            );
+        }
+
         // Sensors / Logs toggle button
         let sens_w = 82.0 * s;
         cursor_x -= sens_w + 8.0 * s;
@@ -1480,6 +1581,32 @@ impl GuiRenderer {
         );
 
         let title_w = (cursor_x - (area.x + 18.0 * s) - 10.0 * s).max(60.0);
+        if app.show_report {
+            let report_title = if let Some(ref rel) = app.run_dir_rel {
+                format!("Burn-In Report (BURNLOG/{rel}/REPORT.txt)")
+            } else {
+                "Burn-In Report (REPORT.txt)".to_string()
+            };
+            self.draw_text(
+                FontKind::SansBold,
+                &report_title,
+                area.x + 18.0 * s,
+                log_top + (head_h - 14.5 * s) * 0.5,
+                14.5 * s,
+                TEXT_PRIMARY,
+                title_w,
+            );
+            let well = RectF::new(
+                area.x,
+                log_top + head_h + 1.0,
+                area.w,
+                (area.y + area.h - (log_top + head_h + 1.0)).max(40.0),
+            );
+            self.log_area = Some(well);
+            self.fill_rect(well, (BG_INPUT.0, BG_INPUT.1, BG_INPUT.2, 255));
+            self.draw_report_well(app, well, s);
+            return;
+        }
         if app.show_sensors {
             self.draw_text(
                 FontKind::SansBold,
@@ -1589,6 +1716,57 @@ impl GuiRenderer {
                     );
                 }
             }
+        }
+    }
+
+    fn draw_report_well(&mut self, app: &App, well: RectF, s: f32) {
+        let font_sz = 13.0 * s;
+        let line_h = 19.0 * s;
+        let text_max_w = (well.w - 36.0 * s).max(40.0);
+        let visible = ((well.h - 20.0 * s) / line_h).floor().max(1.0) as usize;
+
+        if app.report_lines.is_empty() {
+            self.draw_text(
+                FontKind::MonoReg,
+                "(Report not generated yet)",
+                well.x + 18.0 * s,
+                well.y + 14.0 * s,
+                font_sz,
+                TEXT_MUTED,
+                text_max_w,
+            );
+            return;
+        }
+
+        let mut visual_lines: Vec<(String, (u8, u8, u8))> = Vec::new();
+        for line in &app.report_lines {
+            let col = if line.starts_with("===") {
+                ACCENT
+            } else {
+                log_line_color(line)
+            };
+            let wrapped = self.wrap_text(FontKind::MonoReg, line, font_sz, text_max_w);
+            if wrapped.is_empty() {
+                visual_lines.push((String::new(), col));
+            } else {
+                for wline in wrapped {
+                    visual_lines.push((wline, col));
+                }
+            }
+        }
+        let total = visual_lines.len();
+        let max_scroll = total.saturating_sub(visible);
+        let start = (app.report_scroll as usize).min(max_scroll);
+        let end = (start + visible).min(total);
+        for (row, (text, col)) in visual_lines[start..end].iter().enumerate() {
+            self.draw_text_raw(
+                FontKind::MonoReg,
+                text,
+                well.x + 18.0 * s,
+                well.y + 12.0 * s + row as f32 * line_h,
+                font_sz,
+                *col,
+            );
         }
     }
 

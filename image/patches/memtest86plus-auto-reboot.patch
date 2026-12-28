@@ -151,7 +151,7 @@ index 7a2634f..448c06d 100644
      }
  }
 diff --git a/boot/efi.h b/boot/efi.h
-index 8cacd76..5035811 100644
+index 8cacd76..ba23515 100644
 --- a/boot/efi.h
 +++ b/boot/efi.h
 @@ -58,6 +58,13 @@
@@ -168,7 +168,7 @@ index 8cacd76..5035811 100644
  /**
   * EFI_GRAPHICS_PIXEL_FORMAT values.
   */
-@@ -216,9 +223,9 @@ typedef struct {
+@@ -216,11 +223,11 @@ typedef struct {
      unsigned long       set_wakeup_time;
      unsigned long       set_virtual_address_map;
      unsigned long       convert_pointer;
@@ -178,10 +178,13 @@ index 8cacd76..5035811 100644
 -    unsigned long       set_variable;
 +    efi_status_t        (efiapi *set_variable)(efi_char16_t *, efi_guid_t *, uint32_t, uintn_t, void *);
      unsigned long       get_next_high_mono_count;
-     efi_status_t        (efiapi *reset_system)(int, int, int);
+-    efi_status_t        (efiapi *reset_system)(int, int, int);
++    void                (efiapi *reset_system)(int, efi_status_t, uintn_t, void *);
      unsigned long       update_capsule;
+     unsigned long       query_capsule_caps;
+     unsigned long       query_variable_info;
 diff --git a/system/hwctrl.c b/system/hwctrl.c
-index f04da50..0b9b741 100644
+index f04da50..3499f70 100644
 --- a/system/hwctrl.c
 +++ b/system/hwctrl.c
 @@ -18,6 +18,7 @@
@@ -212,7 +215,7 @@ index f04da50..0b9b741 100644
  void hwctrl_init(void)
  {
      boot_params_t *boot_params = (boot_params_t *)boot_params_addr;
-@@ -37,21 +51,96 @@ void hwctrl_init(void)
+@@ -37,21 +51,109 @@ void hwctrl_init(void)
      if (boot_params->efi_info.loader_signature == EFI64_LOADER_SIGNATURE) {
          uintptr_t system_table_addr = (uintptr_t)boot_params->efi_info.sys_tab_hi << 32 | boot_params->efi_info.sys_tab;
          if (system_table_addr != 0) {
@@ -297,7 +300,13 @@ index f04da50..0b9b741 100644
 +    res.last_err_addr    = last_addr;
 +
 +    if (efi_rs_table->set_variable != NULL) {
-+        efi_rs_table->set_variable(var_result, &burnstick_guid, attrs, sizeof(res), &res);
++        efi_status_t st = efi_rs_table->set_variable(var_result, &burnstick_guid, attrs, sizeof(res), &res);
++        if (st != EFI_SUCCESS) {
++            // Some UEFI firmwares reject overwriting a variable with differing attributes;
++            // delete any stale copy first and retry once.
++            efi_rs_table->set_variable(var_result, &burnstick_guid, 0, 0, NULL);
++            efi_rs_table->set_variable(var_result, &burnstick_guid, attrs, sizeof(res), &res);
++        }
 +    }
 +
 +    if (efi_rs_table->get_variable != NULL && efi_rs_table->set_variable != NULL) {
@@ -308,11 +317,29 @@ index f04da50..0b9b741 100644
 +            efi_rs_table->set_variable(var_boot_nxt, &efi_global_guid, attrs, sizeof(boot_cur), &boot_cur);
 +        }
 +    }
++
++    // Prefer UEFI ResetSystem(EFI_RESET_WARM) while the 0..4GB identity map is active so
++    // firmware flushes NVRAM and honours BootNext cleanly, instead of a hard 0xCF9 reset.
++    if (efi_rs_table->reset_system != NULL) {
++        efi_rs_table->reset_system(EFI_RESET_WARM, EFI_SUCCESS, 0, NULL);
++        usleep(1000000);
++    }
 +}
 +
  void reboot(void)
  {
      // Use cf9 method as first try
+@@ -62,8 +164,8 @@ void reboot(void)
+     usleep(50);
+ 
+     // If we have UEFI, try EFI reset service
+-    if (efi_rs_table != NULL) {
+-        efi_rs_table->reset_system(EFI_RESET_COLD, 0, 0);
++    if (efi_rs_table != NULL && efi_rs_table->reset_system != NULL) {
++        efi_rs_table->reset_system(EFI_RESET_COLD, EFI_SUCCESS, 0, NULL);
+         usleep(1000000);
+     }
+ 
 diff --git a/system/hwctrl.h b/system/hwctrl.h
 index 7fc2f97..36620b0 100644
 --- a/system/hwctrl.h

@@ -1232,18 +1232,7 @@ pub fn write_crash_report(
     Some((summary, fault_domain, run_dir_rel))
 }
 
-pub fn write_summary_files(
-    run_dir: &Path,
-    summary: &RunSummary,
-    fault_domain: &str,
-) -> std::io::Result<()> {
-    let summary_json = serde_json::to_string_pretty(summary)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let mut sf = File::create(run_dir.join("summary.json"))?;
-    sf.write_all(summary_json.as_bytes())?;
-    sf.write_all(b"\n")?;
-    sf.sync_all()?;
-
+pub fn format_report_text(summary: &RunSummary, fault_domain: &str) -> String {
     let failed_cores_str = if summary.failed_cores.is_empty() {
         "none".to_string()
     } else {
@@ -1283,6 +1272,23 @@ pub fn write_summary_files(
         failed_cores_str,
     );
 
+    if !summary.stages.is_empty() {
+        report.push_str("\n=== STAGE RESULTS ===\n");
+        for stage in &summary.stages {
+            if stage.detail.is_empty() {
+                report.push_str(&format!(
+                    "{:<18} {:<12} {}s\n",
+                    stage.name, stage.status, stage.duration_secs
+                ));
+            } else {
+                report.push_str(&format!(
+                    "{:<18} {:<12} {}s  ({})\n",
+                    stage.name, stage.status, stage.duration_secs, stage.detail
+                ));
+            }
+        }
+    }
+
     report.push_str(&format_component_serials_section(&summary.components));
 
     if let Some(ref mt) = summary.memtest86plus {
@@ -1295,7 +1301,27 @@ pub fn write_summary_files(
              Source:            {}\n",
             mt.status, mt.passes_completed, mt.error_count, mt.elapsed_secs, mt.source
         ));
+        if !mt.detail.is_empty() {
+            report.push_str(&format!("Detail:            {}\n", mt.detail));
+        }
     }
+
+    report
+}
+
+pub fn write_summary_files(
+    run_dir: &Path,
+    summary: &RunSummary,
+    fault_domain: &str,
+) -> std::io::Result<()> {
+    let summary_json = serde_json::to_string_pretty(summary)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut sf = File::create(run_dir.join("summary.json"))?;
+    sf.write_all(summary_json.as_bytes())?;
+    sf.write_all(b"\n")?;
+    sf.sync_all()?;
+
+    let report = format_report_text(summary, fault_domain);
 
     let mut rf = File::create(run_dir.join("REPORT.txt"))?;
     rf.write_all(report.as_bytes())?;
