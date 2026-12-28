@@ -14,6 +14,20 @@ pub const GITHUB_LATEST_RELEASE_API: &str =
 pub const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/ThomasMcFarlane/burnstick/releases?per_page=20";
 
+/// Non-API GitHub Atom feed listing recent releases (exempt from the 60 req/hr API rate limit).
+pub const GITHUB_RELEASES_ATOM: &str = "https://github.com/ThomasMcFarlane/burnstick/releases.atom";
+
+/// Non-API GitHub web URL that redirects to the latest stable release tag page.
+pub const GITHUB_LATEST_RELEASE_WEB: &str =
+    "https://github.com/ThomasMcFarlane/burnstick/releases/latest";
+
+const GITHUB_RELEASE_TAG_BASE: &str = "https://github.com/ThomasMcFarlane/burnstick/releases/tag/";
+
+const GITHUB_RELEASE_DOWNLOAD_BASE: &str =
+    "https://github.com/ThomasMcFarlane/burnstick/releases/download/";
+
+const MAX_FALLBACK_CANDIDATES: usize = 5;
+
 /// Asset filename containing SHA-256 digests for release artifacts.
 pub const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 
@@ -331,40 +345,382 @@ pub fn parse_releases_list_json(
     release_to_update_info(selected, current_version, channel, target, os, arch)
 }
 
-/// Query GitHub Releases for the latest Burnstick release on the given channel.
-pub fn check_for_updates_on_channel(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AtomReleaseEntry {
+    tag_name: String,
+    release_url: String,
+    is_prerelease: bool,
+    release_notes: String,
+}
+
+fn validate_release_tag(tag: &str) -> Result<()> {
+    if tag.is_empty()
+        || tag.contains("..")
+        || !tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+    {
+        bail!("invalid release tag '{tag}'");
+    }
+    parse_semver(tag)?;
+    Ok(())
+}
+
+fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix(GITHUB_RELEASE_TAG_BASE)?;
+    let tag = rest.split(['?', '#', '/']).next()?;
+    validate_release_tag(tag).ok()?;
+    Some(tag.to_string())
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(rel_end) = input[i..].find(';') {
+                let entity = &input[i + 1..i + rel_end];
+                let decoded = match entity {
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "amp" => Some('&'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                        u32::from_str_radix(&entity[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    _ if entity.starts_with('#') => {
+                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                    }
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i += rel_end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Convert GitHub's XML-escaped HTML `<content type="html">` block from `releases.atom`
+/// into clean Markdown so release notes look identical to the JSON API response.
+pub fn atom_html_to_markdown(raw_content: &str) -> String {
+    let html = decode_xml_entities(raw_content);
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html.as_str();
+
+    while !rest.is_empty() {
+        if let Some(tag_start) = rest.find('<') {
+            out.push_str(&rest[..tag_start]);
+            let after_lt = &rest[tag_start + 1..];
+            if let Some(tag_end) = after_lt.find('>') {
+                let raw_tag = after_lt[..tag_end].trim();
+                let lower = raw_tag.to_ascii_lowercase();
+                let tag_name = lower
+                    .trim_start_matches('/')
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("");
+                let is_closing = lower.starts_with('/');
+                match (is_closing, tag_name) {
+                    (false, "h1" | "h2" | "h3" | "h4") => {
+                        if !out.ends_with('\n') && !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str("## ");
+                    }
+                    (true, "h1" | "h2" | "h3" | "h4" | "p" | "div" | "ul" | "ol" | "li") => {
+                        if !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    }
+                    (false, "li") => {
+                        if !out.ends_with('\n') && !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str("- ");
+                    }
+                    (false, "br") => out.push('\n'),
+                    (false, "strong" | "b") | (true, "strong" | "b") => out.push_str("**"),
+                    (false, "code" | "tt") | (true, "code" | "tt") => out.push('`'),
+                    _ => {}
+                }
+                rest = &after_lt[tag_end + 1..];
+            } else {
+                out.push_str(&rest[tag_start..]);
+                break;
+            }
+        } else {
+            out.push_str(rest);
+            break;
+        }
+    }
+
+    // Normalise blank lines and trim per-line trailing whitespace.
+    let mut lines = Vec::new();
+    let mut prev_blank = true;
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !prev_blank {
+                lines.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            lines.push(trimmed.to_string());
+            prev_blank = false;
+        }
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn parse_releases_atom(atom_xml: &str) -> Vec<AtomReleaseEntry> {
+    let mut entries = Vec::new();
+    let mut rest = atom_xml;
+    while let Some(start) = rest.find("<entry>") {
+        let after_start = &rest[start + "<entry>".len()..];
+        let Some(end) = after_start.find("</entry>") else {
+            break;
+        };
+        let block = &after_start[..end];
+        rest = &after_start[end + "</entry>".len()..];
+
+        // Extract href="https://github.com/ThomasMcFarlane/burnstick/releases/tag/<tag>"
+        let mut release_url = None;
+        let mut search = block;
+        while let Some(href_pos) = search.find("href=\"") {
+            let after_href = &search[href_pos + 6..];
+            let Some(quote_end) = after_href.find('"') else {
+                break;
+            };
+            let href = &after_href[..quote_end];
+            if href.starts_with(GITHUB_RELEASE_TAG_BASE) {
+                release_url = Some(href.to_string());
+                break;
+            }
+            search = &after_href[quote_end + 1..];
+        }
+        let Some(release_url) = release_url else {
+            continue;
+        };
+        let Some(tag_name) = extract_tag_from_release_url(&release_url) else {
+            continue;
+        };
+
+        let release_notes = block
+            .find("<content")
+            .and_then(|pos| {
+                let after = &block[pos..];
+                let open_end = after.find('>')?;
+                let body = &after[open_end + 1..];
+                let close_pos = body.find("</content>")?;
+                Some(atom_html_to_markdown(&body[..close_pos]))
+            })
+            .unwrap_or_default();
+
+        let is_prerelease = split_prerelease(&tag_name).is_some();
+        entries.push(AtomReleaseEntry {
+            tag_name,
+            release_url,
+            is_prerelease,
+            release_notes,
+        });
+    }
+    entries
+}
+
+fn compare_release_tags(a: &str, b: &str) -> std::cmp::Ordering {
+    let sa = parse_semver(a).unwrap_or((0, 0, 0));
+    let sb = parse_semver(b).unwrap_or((0, 0, 0));
+    sa.cmp(&sb)
+        .then_with(|| compare_prerelease(&split_prerelease(a), &split_prerelease(b)))
+}
+
+fn build_fallback_update_info(
+    tag_name: &str,
+    release_notes: String,
+    current_version: &str,
+    channel: ReleaseChannel,
+    expected_name: &str,
+    fetch_text: &mut impl FnMut(&str) -> Result<String>,
+) -> Result<UpdateInfo> {
+    validate_release_tag(tag_name)?;
+    let checksums_url = format!("{GITHUB_RELEASE_DOWNLOAD_BASE}{tag_name}/{CHECKSUMS_ASSET_NAME}");
+    let sums = fetch_text(&checksums_url)?;
+    parse_sha256sums(&sums, expected_name)?;
+
+    Ok(UpdateInfo {
+        current_version: current_version.to_string(),
+        latest_version: normalize_version(tag_name),
+        tag_name: tag_name.to_string(),
+        update_available: is_newer_version(current_version, tag_name)?,
+        channel,
+        is_prerelease: split_prerelease(tag_name).is_some(),
+        release_notes,
+        release_url: format!("{GITHUB_RELEASE_TAG_BASE}{tag_name}"),
+        asset_name: expected_name.to_string(),
+        asset_url: format!("{GITHUB_RELEASE_DOWNLOAD_BASE}{tag_name}/{expected_name}"),
+        checksums_url: Some(checksums_url),
+    })
+}
+
+fn check_for_updates_fallback(
+    current_version: &str,
+    channel: ReleaseChannel,
+    target: TargetKind,
+    os: &str,
+    arch: &str,
+    resolve_latest_url: &mut impl FnMut(&str) -> Result<String>,
+    fetch_text: &mut impl FnMut(&str) -> Result<String>,
+) -> Result<UpdateInfo> {
+    let expected_name = expected_asset_name_for(target, os, arch)?;
+    let atom_entries = fetch_text(GITHUB_RELEASES_ATOM)
+        .map(|xml| parse_releases_atom(&xml))
+        .unwrap_or_default();
+
+    if channel == ReleaseChannel::Stable {
+        if let Ok(final_url) = resolve_latest_url(GITHUB_LATEST_RELEASE_WEB) {
+            if let Some(tag_name) = extract_tag_from_release_url(&final_url) {
+                let notes = atom_entries
+                    .iter()
+                    .find(|e| e.tag_name == tag_name)
+                    .map(|e| e.release_notes.clone())
+                    .unwrap_or_default();
+                if let Ok(info) = build_fallback_update_info(
+                    &tag_name,
+                    notes,
+                    current_version,
+                    ReleaseChannel::Stable,
+                    expected_name,
+                    fetch_text,
+                ) {
+                    return Ok(info);
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<AtomReleaseEntry> = match channel {
+        ReleaseChannel::Stable => atom_entries
+            .into_iter()
+            .filter(|e| !e.is_prerelease)
+            .collect(),
+        ReleaseChannel::Canary => atom_entries,
+    };
+    candidates.sort_by(|a, b| compare_release_tags(&b.tag_name, &a.tag_name));
+
+    let mut last_err = None;
+    for entry in candidates.into_iter().take(MAX_FALLBACK_CANDIDATES) {
+        match build_fallback_update_info(
+            &entry.tag_name,
+            entry.release_notes,
+            current_version,
+            channel,
+            expected_name,
+            fetch_text,
+        ) {
+            Ok(info) => return Ok(info),
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    match last_err {
+        Some(err) => Err(err),
+        None => bail!(
+            "no {} release found in GitHub releases feed",
+            channel.label()
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_for_updates_with_fetchers(
+    current_version: &str,
     target: TargetKind,
     channel: ReleaseChannel,
+    os: &str,
+    arch: &str,
+    mut fetch_api_json: impl FnMut(&str) -> Result<String>,
+    mut resolve_latest_url: impl FnMut(&str) -> Result<String>,
+    mut fetch_text: impl FnMut(&str) -> Result<String>,
 ) -> Result<UpdateInfo> {
-    let url = match channel {
+    let api_url = match channel {
         ReleaseChannel::Stable => GITHUB_LATEST_RELEASE_API,
         ReleaseChannel::Canary => GITHUB_RELEASES_API,
     };
 
-    let body = crate::net::get_github_json(url).with_context(|| {
-        format!(
-            "fetch {} Burnstick release metadata from GitHub",
-            channel.label()
-        )
-    })?;
+    let api_err = match fetch_api_json(api_url) {
+        Ok(body) => {
+            let parsed = match channel {
+                ReleaseChannel::Stable => {
+                    parse_release_json(&body, current_version, target, os, arch)
+                }
+                ReleaseChannel::Canary => parse_releases_list_json(
+                    &body,
+                    current_version,
+                    ReleaseChannel::Canary,
+                    target,
+                    os,
+                    arch,
+                ),
+            };
+            match parsed {
+                Ok(info) => return Ok(info),
+                Err(err) => err,
+            }
+        }
+        Err(err) => err,
+    };
 
-    match channel {
-        ReleaseChannel::Stable => parse_release_json(
-            &body,
-            env!("CARGO_PKG_VERSION"),
-            target,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-        ),
-        ReleaseChannel::Canary => parse_releases_list_json(
-            &body,
-            env!("CARGO_PKG_VERSION"),
-            ReleaseChannel::Canary,
-            target,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-        ),
+    match check_for_updates_fallback(
+        current_version,
+        channel,
+        target,
+        os,
+        arch,
+        &mut resolve_latest_url,
+        &mut fetch_text,
+    ) {
+        Ok(info) => Ok(info),
+        Err(fallback_err) => Err(anyhow!(
+            "Could not check GitHub for {} updates ({api_err}; web feed fallback also failed: {fallback_err})",
+            channel.label()
+        )),
     }
+}
+
+/// Query GitHub Releases for the latest Burnstick release on the given channel.
+///
+/// Uses the GitHub JSON API with `ETag` caching first, and automatically falls back
+/// to GitHub's non-API `releases.atom` feed and direct `SHA256SUMS.txt` download URLs
+/// when the unauthenticated API rate limit (HTTP 403/429) is reached.
+pub fn check_for_updates_on_channel(
+    target: TargetKind,
+    channel: ReleaseChannel,
+) -> Result<UpdateInfo> {
+    check_for_updates_with_fetchers(
+        env!("CARGO_PKG_VERSION"),
+        target,
+        channel,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        crate::net::get_github_json,
+        crate::net::resolve_final_url,
+        crate::net::get_text,
+    )
 }
 
 /// Query GitHub Releases using the default channel for the running version.
@@ -1037,5 +1393,136 @@ mod tests {
         let mode = fs::metadata(&current_exe).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
         assert!(!dir.path().join("burnstick.new").exists());
+    }
+
+    #[test]
+    fn converts_atom_html_release_notes_to_clean_markdown() {
+        let escaped = "&lt;h2&gt;What&#39;s Changed&lt;/h2&gt;\n\
+            &lt;ul&gt;\n\
+            &lt;li&gt;fix(appliance): persist &lt;code&gt;MemTest86+&lt;/code&gt; NVRAM by @ThomasMcFarlane in &lt;a href=&quot;https://github.com/ThomasMcFarlane/burnstick/pull/35&quot;&gt;#35&lt;/a&gt;&lt;/li&gt;\n\
+            &lt;/ul&gt;\n\
+            &lt;p&gt;&lt;strong&gt;Full Changelog&lt;/strong&gt;: &lt;a href=&quot;https://github.com/ThomasMcFarlane/burnstick/compare/v0.5.0-canary.7...v0.5.0-canary.8&quot;&gt;v0.5.0-canary.7...v0.5.0-canary.8&lt;/a&gt;&lt;/p&gt;";
+
+        let md = atom_html_to_markdown(escaped);
+        assert!(md.contains("## What's Changed"), "got: {md}");
+        assert!(
+            md.contains("- fix(appliance): persist `MemTest86+` NVRAM by @ThomasMcFarlane in #35"),
+            "got: {md}"
+        );
+        assert!(
+            md.contains("**Full Changelog**: v0.5.0-canary.7...v0.5.0-canary.8"),
+            "got: {md}"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_atom_feed_on_github_api_403_and_skips_unreleased_tags() {
+        let sample_atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/ThomasMcFarlane/burnstick/releases/tag/v0.5.0-canary.9"/>
+    <content type="html">&lt;p&gt;Tag without assets yet&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/ThomasMcFarlane/burnstick/releases/tag/v0.5.0-canary.8"/>
+    <content type="html">&lt;h2&gt;What&#39;s Changed&lt;/h2&gt;&lt;ul&gt;&lt;li&gt;Fix MemTest86+ NVRAM&lt;/li&gt;&lt;/ul&gt;</content>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/ThomasMcFarlane/burnstick/releases/tag/../../evil"/>
+    <content type="html">ignored</content>
+  </entry>
+</feed>"#;
+
+        let sums = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Burnstick-macos-aarch64.dmg\n";
+
+        let info = check_for_updates_with_fetchers(
+            "0.5.0-canary.6",
+            TargetKind::Gui,
+            ReleaseChannel::Canary,
+            "macos",
+            "aarch64",
+            |_| bail!("GitHub API rate limit exceeded (HTTP 403) for {GITHUB_RELEASES_API}"),
+            |_| bail!("unused for canary"),
+            |url| match url {
+                GITHUB_RELEASES_ATOM => Ok(sample_atom.to_string()),
+                "https://github.com/ThomasMcFarlane/burnstick/releases/download/v0.5.0-canary.9/SHA256SUMS.txt" => {
+                    bail!("HTTP 404 Not Found")
+                }
+                "https://github.com/ThomasMcFarlane/burnstick/releases/download/v0.5.0-canary.8/SHA256SUMS.txt" => {
+                    Ok(sums.to_string())
+                }
+                other => bail!("unexpected url: {other}"),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(info.tag_name, "v0.5.0-canary.8");
+        assert_eq!(info.latest_version, "0.5.0-canary.8");
+        assert!(info.update_available);
+        assert!(info.is_prerelease);
+        assert_eq!(info.asset_name, "Burnstick-macos-aarch64.dmg");
+        assert_eq!(
+            info.asset_url,
+            "https://github.com/ThomasMcFarlane/burnstick/releases/download/v0.5.0-canary.8/Burnstick-macos-aarch64.dmg"
+        );
+        assert_eq!(
+            info.checksums_url.as_deref(),
+            Some("https://github.com/ThomasMcFarlane/burnstick/releases/download/v0.5.0-canary.8/SHA256SUMS.txt")
+        );
+        assert!(info.release_notes.contains("## What's Changed"));
+        assert!(info.release_notes.contains("- Fix MemTest86+ NVRAM"));
+    }
+
+    #[test]
+    fn falls_back_to_latest_redirect_for_stable_on_api_403() {
+        let sums = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  burnstick-linux-x86_64\n";
+
+        let info = check_for_updates_with_fetchers(
+            "0.4.4",
+            TargetKind::Cli,
+            ReleaseChannel::Stable,
+            "linux",
+            "x86_64",
+            |_| bail!("GitHub API rate limit exceeded (HTTP 403)"),
+            |url| {
+                assert_eq!(url, GITHUB_LATEST_RELEASE_WEB);
+                Ok("https://github.com/ThomasMcFarlane/burnstick/releases/tag/v0.4.5".to_string())
+            },
+            |url| match url {
+                GITHUB_RELEASES_ATOM => Ok(String::new()),
+                "https://github.com/ThomasMcFarlane/burnstick/releases/download/v0.4.5/SHA256SUMS.txt" => {
+                    Ok(sums.to_string())
+                }
+                other => bail!("unexpected url: {other}"),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(info.tag_name, "v0.4.5");
+        assert_eq!(info.channel, ReleaseChannel::Stable);
+        assert!(!info.is_prerelease);
+        assert!(info.update_available);
+    }
+
+    #[test]
+    fn reports_clear_error_when_both_api_and_fallback_fail() {
+        let err = check_for_updates_with_fetchers(
+            "0.5.0-canary.6",
+            TargetKind::Gui,
+            ReleaseChannel::Canary,
+            "macos",
+            "aarch64",
+            |_| bail!("GitHub API rate limit exceeded (HTTP 403)"),
+            |_| bail!("offline"),
+            |_| bail!("DNS resolution failed"),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Could not check GitHub for Canary updates"),
+            "got: {msg}"
+        );
+        assert!(msg.contains("403"), "got: {msg}");
+        assert!(msg.contains("web feed fallback also failed"), "got: {msg}");
     }
 }
