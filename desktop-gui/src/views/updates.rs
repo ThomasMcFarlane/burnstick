@@ -8,6 +8,160 @@ use crate::theme::{
 use burnstick::updater::{expected_asset_name, ReleaseChannel, TargetKind};
 use rune::{col, row, text, El, ScrollSpec};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoteBlock {
+    Heading(String),
+    Bullet(String),
+    Labeled { label: String, value: String },
+    Paragraph(String),
+}
+
+fn clean_inline_markdown(input: &str) -> String {
+    // Expand [label](url) -> label (unless label is empty, then url).
+    let mut link_cleaned = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open_bracket) = rest.find('[') {
+        link_cleaned.push_str(&rest[..open_bracket]);
+        let after_open = &rest[open_bracket + 1..];
+        if let Some(close_bracket) = after_open.find("](") {
+            let label = &after_open[..close_bracket];
+            let after_mid = &after_open[close_bracket + 2..];
+            if let Some(close_paren) = after_mid.find(')') {
+                let url = &after_mid[..close_paren];
+                if label.trim().is_empty() {
+                    link_cleaned.push_str(url.trim());
+                } else {
+                    link_cleaned.push_str(label.trim());
+                }
+                rest = &after_mid[close_paren + 1..];
+                continue;
+            }
+        }
+        link_cleaned.push('[');
+        rest = after_open;
+    }
+    link_cleaned.push_str(rest);
+
+    // Strip paired bold/code/italic markers so raw ** / __ / ` do not leak into the UI.
+    let stripped = link_cleaned
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "");
+    stripped.trim().to_string()
+}
+
+fn parse_release_notes_blocks(markdown: &str) -> Vec<NoteBlock> {
+    let mut blocks = Vec::new();
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let heading = clean_inline_markdown(rest.trim_start_matches('#').trim());
+            if !heading.is_empty() {
+                blocks.push(NoteBlock::Heading(heading));
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+        {
+            let bullet = clean_inline_markdown(rest);
+            if !bullet.is_empty() {
+                blocks.push(NoteBlock::Bullet(bullet));
+            }
+            continue;
+        }
+        // Detect "**Label**: value" (such as "**Full Changelog**: https://...")
+        if let Some(after_open) = trimmed.strip_prefix("**") {
+            if let Some((label, after_close)) = after_open.split_once("**") {
+                if let Some(value) = after_close.trim_start().strip_prefix(':') {
+                    let clean_label = label.trim().to_string();
+                    let clean_value = clean_inline_markdown(value);
+                    if !clean_label.is_empty() && !clean_value.is_empty() {
+                        blocks.push(NoteBlock::Labeled {
+                            label: clean_label,
+                            value: clean_value,
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+        let para = clean_inline_markdown(trimmed);
+        if !para.is_empty() {
+            blocks.push(NoteBlock::Paragraph(para));
+        }
+    }
+    blocks
+}
+
+fn render_release_notes(markdown: &str) -> El {
+    let blocks = parse_release_notes_blocks(markdown);
+    if blocks.is_empty() {
+        return wrapped_text(
+            "No release notes were published for this release.",
+            sans(12.5).lh(18.0),
+            text_secondary(),
+        );
+    }
+
+    let mut list = col().w_full().min_w(0.0).clip_x().gap(6.0);
+    for block in blocks {
+        match block {
+            NoteBlock::Heading(title) => {
+                list = list.child(col().w_full().min_w(0.0).pt(4.0).child(wrapped_text(
+                    title,
+                    sans_semi(13.0).lh(18.0),
+                    text_primary(),
+                )));
+            }
+            NoteBlock::Bullet(item) => {
+                list = list.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .clip_x()
+                        .gap(8.0)
+                        .pl(4.0)
+                        .child(text("•").font(sans_semi(12.5)).color(accent()))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .clip_x()
+                                .child(wrapped_text(item, sans(12.5).lh(18.0), text_secondary())),
+                        ),
+                );
+            }
+            NoteBlock::Labeled { label, value } => {
+                list = list.child(
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .clip_x()
+                        .pt(4.0)
+                        .gap(2.0)
+                        .child(wrapped_text(
+                            format!("{label}:"),
+                            sans_semi(12.0).lh(16.0),
+                            text_primary(),
+                        ))
+                        .child(wrapped_text(value, mono(11.5).lh(17.0), text_secondary())),
+                );
+            }
+            NoteBlock::Paragraph(para) => {
+                list = list.child(wrapped_text(para, sans(12.5).lh(18.0), text_secondary()));
+            }
+        }
+    }
+    list
+}
+
 fn channel_tab(key: &'static str, label: &str, active: bool, channel: ReleaseChannel) -> El {
     row()
         .key(key)
@@ -239,23 +393,13 @@ pub fn view(s: &AppState) -> El {
                 )
         };
 
-        let notes_body = if info.release_notes.trim().is_empty() {
-            "No release notes were published for this release.".to_string()
-        } else {
-            info.release_notes.trim().to_string()
-        };
-
         let notes_section = col()
             .w_full()
             .min_w(0.0)
             .clip_x()
             .gap(8.0)
             .child(section_title("Release Notes", None))
-            .child(wrapped_text(
-                &notes_body,
-                sans(12.5).lh(18.0),
-                text_secondary(),
-            ));
+            .child(render_release_notes(&info.release_notes));
 
         let can_install = info.can_install();
         let install_disabled = !can_install || busy;
@@ -377,4 +521,34 @@ pub fn view(s: &AppState) -> El {
                 .justify_center()
                 .child(content),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_github_markdown_release_notes_without_raw_tokens() {
+        let md = "## What's Changed\n\
+            * fix(appliance): persist `MemTest86+` NVRAM by @ThomasMcFarlane in [#35](https://github.com/ThomasMcFarlane/burnstick/pull/35)\n\
+            - feat(gui): **clickable** report viewer\n\n\
+            **Full Changelog**: https://github.com/ThomasMcFarlane/burnstick/compare/v0.5.0-canary.7...v0.5.0-canary.8\n";
+
+        let blocks = parse_release_notes_blocks(md);
+        assert_eq!(
+            blocks,
+            vec![
+                NoteBlock::Heading("What's Changed".to_string()),
+                NoteBlock::Bullet(
+                    "fix(appliance): persist MemTest86+ NVRAM by @ThomasMcFarlane in #35"
+                        .to_string()
+                ),
+                NoteBlock::Bullet("feat(gui): clickable report viewer".to_string()),
+                NoteBlock::Labeled {
+                    label: "Full Changelog".to_string(),
+                    value: "https://github.com/ThomasMcFarlane/burnstick/compare/v0.5.0-canary.7...v0.5.0-canary.8".to_string(),
+                },
+            ]
+        );
+    }
 }
