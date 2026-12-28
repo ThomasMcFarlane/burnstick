@@ -12,6 +12,9 @@ pub const BOOT_CURRENT_VAR_NAME: &str = "BootCurrent-8be4df61-93ca-11d2-aa0d-00e
 pub const BOOT_NEXT_VAR_NAME: &str = "BootNext-8be4df61-93ca-11d2-aa0d-00e098032b8c";
 
 const MEMTEST_MAGIC: u32 = 0x4253_4D54; // "BSMT"
+const MEMTEST_FLAG_STARTED: u32 = 0x0000_0001;
+const MEMTEST_FLAG_RUNTIME_OK: u32 = 0x0000_0002;
+const MEMTEST_FLAG_COMPLETED: u32 = 0x0000_0004;
 const EFI_VAR_ATTRS_NV_BS_RT: u32 = 0x0000_0007;
 const EFI_OS_INDICATIONS_BOOT_TO_FW_UI: u64 = 0x0000_0000_0000_0001;
 
@@ -87,10 +90,35 @@ pub fn parse_memtest_nvram_bytes(bytes: &[u8]) -> Result<MemtestResult, String> 
     }
 
     let passes = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let flags = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
     let errors = u64::from_le_bytes(bytes[20..28].try_into().unwrap());
     let elapsed = u64::from_le_bytes(bytes[28..36].try_into().unwrap());
     let first_addr = u64::from_le_bytes(bytes[36..44].try_into().unwrap());
     let last_addr = u64::from_le_bytes(bytes[44..52].try_into().unwrap());
+
+    if passes == 0 && errors == 0 && (flags & MEMTEST_FLAG_COMPLETED) == 0 && flags != 0 {
+        let detail = if (flags & MEMTEST_FLAG_RUNTIME_OK) != 0 {
+            format!(
+                "MemTest86+ started and runtime UEFI NVRAM succeeded (flags=0x{flags:x}), but completion was not recorded (test interrupted or post-test SetVariable failed)"
+            )
+        } else if (flags & MEMTEST_FLAG_STARTED) != 0 {
+            format!(
+                "MemTest86+ started (pre-ExitBootServices NVRAM OK, flags=0x{flags:x}), but runtime UEFI SetVariable failed after ExitBootServices"
+            )
+        } else {
+            format!("MemTest86+ did not record completion (flags=0x{flags:x})")
+        };
+        return Ok(MemtestResult {
+            status: "INCONCLUSIVE".to_string(),
+            passes_completed: 0,
+            error_count: 0,
+            elapsed_secs: elapsed,
+            first_err_addr: format!("0x{first_addr:x}"),
+            last_err_addr: format!("0x{last_addr:x}"),
+            source: "uefi_nvram_incomplete".to_string(),
+            detail,
+        });
+    }
 
     let status = if errors > 0 || passes == 0 {
         "FAIL"
@@ -314,6 +342,24 @@ mod tests {
 
         let bad_magic = build_nvram_payload(0xDEADBEEF, 1, 1, 0, 10, 0, 0);
         assert!(parse_memtest_nvram_bytes(&bad_magic).is_err());
+
+        // Incomplete sentinel written before ExitBootServices (flags = STARTED)
+        let mut started_only = build_nvram_payload(MEMTEST_MAGIC, 1, 0, 0, 0, 0, 0);
+        started_only[16..20].copy_from_slice(&MEMTEST_FLAG_STARTED.to_le_bytes());
+        let started_res = parse_memtest_nvram_bytes(&started_only).unwrap();
+        assert_eq!(started_res.status, "INCONCLUSIVE");
+        assert!(started_res.inconclusive());
+        assert_eq!(started_res.source, "uefi_nvram_incomplete");
+        assert!(started_res.detail.contains("pre-ExitBootServices"));
+
+        // Incomplete sentinel written after SetVirtualAddressMap (flags = STARTED | RUNTIME_OK)
+        let mut runtime_ok = build_nvram_payload(MEMTEST_MAGIC, 1, 0, 0, 0, 0, 0);
+        runtime_ok[16..20]
+            .copy_from_slice(&(MEMTEST_FLAG_STARTED | MEMTEST_FLAG_RUNTIME_OK).to_le_bytes());
+        let runtime_res = parse_memtest_nvram_bytes(&runtime_ok).unwrap();
+        assert_eq!(runtime_res.status, "INCONCLUSIVE");
+        assert!(runtime_res.inconclusive());
+        assert!(runtime_res.detail.contains("runtime UEFI NVRAM succeeded"));
     }
 
     #[test]
