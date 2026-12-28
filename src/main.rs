@@ -120,7 +120,7 @@ fn run(cli: Cli) -> Result<()> {
             let selected_channel = match channel.as_deref() {
                 Some("stable") => updater::ReleaseChannel::Stable,
                 Some("canary") => updater::ReleaseChannel::Canary,
-                _ => updater::ReleaseChannel::default_for_version(env!("CARGO_PKG_VERSION")),
+                _ => updater::ReleaseChannel::default_for_version(burnstick::APP_VERSION),
             };
             let info = updater::check_for_updates_on_channel(TargetKind::Cli, selected_channel)?;
             println!("Current version: {}", info.current_version);

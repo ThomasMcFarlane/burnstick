@@ -427,7 +427,7 @@ impl Default for AppState {
             log_expanded: true,
             log_selection: LogSelection::ReportTxt,
             showing_updates: false,
-            update_channel: ReleaseChannel::default_for_version(env!("CARGO_PKG_VERSION")),
+            update_channel: ReleaseChannel::default_for_version(burnstick::APP_VERSION),
             update_checking: false,
             update_installing: false,
             update_info: None,
@@ -1098,7 +1098,7 @@ pub fn scene_updates(s: &mut AppState) {
     s.update_status = Some("Update v0.4.2 is available (current: v0.4.1).".into());
     s.update_channel = ReleaseChannel::Canary;
     s.update_info = Some(UpdateInfo {
-        current_version: env!("CARGO_PKG_VERSION").into(),
+        current_version: burnstick::APP_VERSION.into(),
         latest_version: "0.5.0-canary.1".into(),
         tag_name: "v0.5.0-canary.1".into(),
         update_available: true,

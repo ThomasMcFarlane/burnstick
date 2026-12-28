@@ -82,8 +82,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check Python signing script syntax
-        run: python3 -m py_compile scripts/sign-macos.py
+      - name: Check Python script syntax and crate version sync
+        run: |
+          python3 -m py_compile scripts/sign-macos.py scripts/sync-version.py
+          python3 scripts/sync-version.py --check
       - name: Run shellcheck
         run: |
           shellcheck -x \

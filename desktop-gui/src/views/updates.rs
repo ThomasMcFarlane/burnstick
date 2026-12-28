@@ -223,7 +223,7 @@ pub fn view(s: &AppState) -> El {
             |s: &mut AppState| s.showing_updates = false,
         ));
 
-    let current_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let current_ver = format!("v{}", burnstick::APP_VERSION);
     let target_asset = expected_asset_name(TargetKind::Gui).unwrap_or("Unsupported platform");
     let busy = s.update_checking || s.update_installing;
 

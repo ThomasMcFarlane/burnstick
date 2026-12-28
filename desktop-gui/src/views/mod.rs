@@ -112,7 +112,7 @@ fn header(s: &AppState, left_pad: f32, right_pad: f32) -> El {
                 .color(text_primary()),
         )
         .child(
-            text(format!("v{}", env!("CARGO_PKG_VERSION")))
+            text(format!("v{}", burnstick::APP_VERSION))
                 .font(mono(11.0))
                 .color(text_muted()),
         );
