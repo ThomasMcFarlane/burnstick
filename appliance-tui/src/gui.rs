@@ -1149,6 +1149,22 @@ impl GuiRenderer {
                 AppAction::StartEditSelected,
             );
 
+            // One-tap button to disable all other stages and run only the selected test
+            cur_y += ctrl_h + 14.0 * s;
+            let solo_w = 180.0 * s;
+            let solo_h = 42.0 * s;
+            self.draw_button(
+                RectF::new(inner_x, cur_y, solo_w, solo_h),
+                "Run Only This",
+                14.0 * s,
+                BG_SURFACE_ALT,
+                BG_SURFACE_PRESS,
+                WARN,
+                Some((WARN.0, WARN.1, WARN.2, 85)),
+                5.0 * s,
+                AppAction::SoloSelected,
+            );
+
             // Flat Presets section anchored near bottom of detail area
             let preset_section_h = 112.0 * s;
             let status_h = 38.0 * s;
@@ -1166,13 +1182,14 @@ impl GuiRenderer {
             );
 
             let presets = [
+                ("memtest", "MemTest Only", "1 pass · RAM only"),
                 ("quick", "Quick", "1 pass · 60s stages"),
-                ("standard", "Standard", "4 passes · 30m RAM / 20m CPU"),
-                ("thorough", "Thorough", "8 passes · 2h RAM / 1h CPU"),
+                ("standard", "Standard", "4 passes · 30m / 20m"),
+                ("thorough", "Thorough", "8 passes · 2h / 1h"),
             ];
             let seg_y = preset_top + 38.0 * s;
             let seg_h = 66.0 * s;
-            let seg_w = inner_w / 3.0;
+            let seg_w = inner_w / presets.len() as f32;
 
             for (i, (key, title, sub)) in presets.iter().enumerate() {
                 let pr = RectF::new(inner_x + i as f32 * seg_w, seg_y, seg_w, seg_h);

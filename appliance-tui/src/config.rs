@@ -256,6 +256,15 @@ impl BurnstickConfig {
 
     pub fn apply_profile(&mut self, name: &str) {
         match name {
+            "memtest" => {
+                self.profile = "memtest".to_string();
+                self.memtest_passes = 1;
+                self.stressapptest_secs = 0;
+                self.ycruncher_secs = 0;
+                self.stress_ng_mem_secs = 0;
+                self.cpu_stress_secs = 0;
+                self.per_core_secs = 0;
+            }
             "quick" => {
                 self.profile = "quick".to_string();
                 self.memtest_passes = 1;
@@ -623,5 +632,21 @@ mod tests {
             Some("smoke".to_string())
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn memtest_only_profile_disables_all_linux_stages() {
+        let mut cfg = BurnstickConfig::default();
+        cfg.apply_profile("memtest");
+        assert_eq!(cfg.profile, "memtest");
+        assert_eq!(cfg.memtest_passes, 1);
+        let tools = cfg.to_tool_configs();
+        assert!(
+            tools[0].enabled && tools[0].tool == TestTool::MemTest86Plus && tools[0].value == 1
+        );
+        for t in &tools[1..] {
+            assert!(!t.enabled, "{:?} should be disabled", t.tool);
+            assert_eq!(t.value, 0);
+        }
     }
 }

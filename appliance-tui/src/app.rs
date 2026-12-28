@@ -107,6 +107,7 @@ pub enum AppAction {
     SelectStage(usize),
     ToggleStage(usize),
     ToggleSelected,
+    SoloSelected,
     StepUpSelected,
     StepDownSelected,
     StartEditSelected,
@@ -651,6 +652,12 @@ impl App {
                 }
                 AppCommand::None
             }
+            AppAction::SoloSelected => {
+                if self.mode == AppMode::Setup {
+                    self.solo_selected_stage();
+                }
+                AppCommand::None
+            }
             AppAction::StepUpSelected => {
                 if self.mode == AppMode::Setup {
                     if let Some(item) = self.items.get_mut(self.selected_index) {
@@ -760,11 +767,14 @@ impl App {
                 if matches!(self.mode, AppMode::Running | AppMode::FinalReport) {
                     if self.show_report {
                         // Report scrolls from the top: Up (+delta) moves toward line 0, Down (-delta) moves further down.
+                        let max_scroll = self.report_lines.len().min(u16::MAX as usize) as u16;
                         if delta >= 0 {
                             self.report_scroll = self.report_scroll.saturating_sub(delta as u16);
                         } else {
-                            self.report_scroll =
-                                self.report_scroll.saturating_add(delta.unsigned_abs());
+                            self.report_scroll = self
+                                .report_scroll
+                                .saturating_add(delta.unsigned_abs())
+                                .min(max_scroll);
                         }
                     } else if let Some(item) = self.items.get_mut(self.selected_index) {
                         if delta >= 0 {
@@ -886,6 +896,31 @@ impl App {
         }
     }
 
+    fn solo_selected_stage(&mut self) {
+        let Some(selected_name) = self
+            .items
+            .get(self.selected_index)
+            .map(|it| it.config.tool.display_name())
+        else {
+            return;
+        };
+        for (idx, item) in self.items.iter_mut().enumerate() {
+            if idx == self.selected_index {
+                item.config.enabled = true;
+                if item.config.value == 0 {
+                    item.config.value = match item.config.tool {
+                        TestTool::MemTest86Plus => 1,
+                        _ => 60,
+                    };
+                }
+            } else {
+                item.config.enabled = false;
+            }
+        }
+        self.profile_name = "custom".to_string();
+        self.status_message = format!("Only {selected_name} enabled. Press Start Burn-In Run.");
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> AppCommand {
         match self.mode {
             AppMode::Setup => self.handle_setup_key(key),
@@ -947,6 +982,8 @@ impl App {
             KeyCode::Char('1') => self.handle_action(AppAction::ApplyPreset("quick")),
             KeyCode::Char('2') => self.handle_action(AppAction::ApplyPreset("standard")),
             KeyCode::Char('3') => self.handle_action(AppAction::ApplyPreset("thorough")),
+            KeyCode::Char('4') => self.handle_action(AppAction::ApplyPreset("memtest")),
+            KeyCode::Char('o') | KeyCode::Char('O') => self.handle_action(AppAction::SoloSelected),
             KeyCode::Enter | KeyCode::Char('s') | KeyCode::Char('S') => {
                 self.handle_action(AppAction::StartRun)
             }
@@ -1446,6 +1483,29 @@ mod tests {
         assert!(!app.show_report);
         assert!(!app.banner_expanded);
         assert!(app.report_lines.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn solo_selected_and_memtest_only_preset_disable_other_stages() {
+        let dir = temp_dir("solo");
+        let cfg = BurnstickConfig::default();
+        let mut app = App::new(sample_hw("aaaa00001111"), &cfg, dir.clone(), dir.clone());
+
+        // [4] applies the MemTest Only preset (1 pass MemTest86+, all Linux stages disabled).
+        app.handle_key(key(KeyCode::Char('4')));
+        assert_eq!(app.profile_name, "memtest");
+        assert!(app.items[0].config.enabled && app.items[0].config.value == 1);
+        assert!(app.items[1..].iter().all(|it| !it.config.enabled));
+
+        // Select a disabled Linux stage (PerCoreSweep) and press [O] (Run Only This).
+        let last = app.items.len() - 1;
+        app.handle_action(AppAction::SelectStage(last));
+        app.handle_key(key(KeyCode::Char('o')));
+        assert_eq!(app.profile_name, "custom");
+        assert!(app.items[last].config.enabled);
+        assert_eq!(app.items[last].config.value, 60);
+        assert!(app.items[..last].iter().all(|it| !it.config.enabled));
         let _ = fs::remove_dir_all(dir);
     }
 }

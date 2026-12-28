@@ -1,17 +1,18 @@
 diff --git a/app/config.c b/app/config.c
-index a182b75..ded968e 100644
+index a182b75..630dbdc 100644
 --- a/app/config.c
 +++ b/app/config.c
-@@ -104,6 +104,8 @@ bool            enable_ecc_polling = false;
+@@ -104,6 +104,9 @@ bool            enable_ecc_polling = false;
  
  bool            pause_at_start     = true;
  
 +int             max_passes         = 0;
++bool            quick_test         = false;
 +
  power_save_t    power_save         = POWER_SAVE_HIGH;
  
  bool            enable_tty         = false;
-@@ -270,6 +272,14 @@ static void parse_option(const char *option, const char *params)
+@@ -270,6 +273,16 @@ static void parse_option(const char *option, const char *params)
          } else if (strncmp(params, "3", 2) == 0) {
              usb_init_options |= USB_2_STEP_INIT|USB_EXTRA_RESET;
          }
@@ -23,18 +24,21 @@ index a182b75..ded968e 100644
 +        if (val > 0) {
 +            max_passes = val;
 +        }
++    } else if (strncmp(option, "quicktest", 10) == 0) {
++        quick_test = true;
      }
  }
  
 diff --git a/app/config.h b/app/config.h
-index 755b4cd..92bffa6 100644
+index 755b4cd..2ae042c 100644
 --- a/app/config.h
 +++ b/app/config.h
-@@ -64,6 +64,8 @@ extern bool         enable_numa;
+@@ -64,6 +64,9 @@ extern bool         enable_numa;
  
  extern bool         pause_at_start;
  
 +extern int          max_passes;
++extern bool         quick_test;
 +
  extern power_save_t power_save;
  
@@ -121,10 +125,23 @@ index 7662518..259760e 100644
   * Initialises the error records.
   */
 diff --git a/app/main.c b/app/main.c
-index 7a2634f..448c06d 100644
+index 7a2634f..6bce6c0 100644
 --- a/app/main.c
 +++ b/app/main.c
-@@ -732,6 +732,25 @@ void main(void)
+@@ -264,6 +264,12 @@ static void global_init(void)
+ 
+     initial_config();
+ 
++    if (quick_test) {
++        for (int i = 1; i < NUM_TEST_PATTERNS; i++) {
++            test_list[i].enabled = false;
++        }
++    }
++
+     clear_message_area();
+ 
+     if (!smp_enabled) {
+@@ -732,6 +738,35 @@ void main(void)
              } else {
                  display_big_status(false);
              }
@@ -136,22 +153,45 @@ index 7a2634f..448c06d 100644
 +                        continue;
 +                    }
 +                    display_notice("Pass, but UEFI NVRAM is out of reach. Result not saved.");
-+                    sleep(30);
++                    sleep(15);
++                    reboot();
 +                }
-+                efi_save_burnstick_result_and_bootnext(
++                uint64_t nvram_status = 0;
++                if (!efi_save_burnstick_result_and_bootnext(
 +                    (uint32_t)pass_num,
 +                    error_count,
 +                    display_get_elapsed_secs(),
 +                    first_err_addr,
-+                    last_err_addr
-+                );
++                    last_err_addr,
++                    &nvram_status
++                )) {
++                    if (error_count > 0) {
++                        display_notice("Errors found, but UEFI SetVariable failed. Not rebooting.");
++                        continue;
++                    }
++                    display_notice("Pass, but UEFI SetVariable failed. Result not saved.");
++                    sleep(15);
++                }
 +                reboot();
 +            }
          }
      }
  }
+diff --git a/boot/boot.h b/boot/boot.h
+index 8f7103f..0aff739 100644
+--- a/boot/boot.h
++++ b/boot/boot.h
+@@ -19,7 +19,7 @@
+  */
+ #define	MAX_APS		255		/* Maximum number of active APs */
+ 
+-#define BSP_STACK_SIZE	16384		/* Stack size for the BSP */
++#define BSP_STACK_SIZE	131072		/* 128 KiB stack for the BSP (UEFI x64 runtime services minimum) */
+ #ifdef __loongarch_lp64
+ #define AP_STACK_SIZE	2048		/* Stack size for each AP */
+ #else
 diff --git a/boot/efi.h b/boot/efi.h
-index 8cacd76..ba23515 100644
+index 8cacd76..c3a423c 100644
 --- a/boot/efi.h
 +++ b/boot/efi.h
 @@ -58,6 +58,13 @@
@@ -168,7 +208,17 @@ index 8cacd76..ba23515 100644
  /**
   * EFI_GRAPHICS_PIXEL_FORMAT values.
   */
-@@ -216,11 +223,11 @@ typedef struct {
+@@ -67,7 +74,8 @@
+ #define PIXEL_BLT_ONLY                      3
+ 
+ #define EFI_SYSTEM_TABLE_SIGNATURE      UINT64_C(0x5453595320494249)
+-#define EFI_RUNTIME_SERVICES_SIGNATURE  UINT64_C(0x5652453544e5552)
++// Upstream v7.20 typo had 15 hex digits (0x5652453544e5552), missing the '5' of 'S' (0x53) in "RUNTSERV".
++#define EFI_RUNTIME_SERVICES_SIGNATURE  UINT64_C(0x56524553544e5552)
+ 
+ #if defined(__x86_64__) || defined(__i386__)
+ #define efiapi __attribute__((ms_abi))
+@@ -216,11 +224,11 @@ typedef struct {
      unsigned long       set_wakeup_time;
      unsigned long       set_virtual_address_map;
      unsigned long       convert_pointer;
@@ -183,19 +233,36 @@ index 8cacd76..ba23515 100644
      unsigned long       update_capsule;
      unsigned long       query_capsule_caps;
      unsigned long       query_variable_info;
+diff --git a/boot/startup64.S b/boot/startup64.S
+index 1e25a77..9ff9102 100644
+--- a/boot/startup64.S
++++ b/boot/startup64.S
+@@ -508,10 +508,7 @@ pml4:
+ 	.align	4096
+ 	.globl	pdp
+ pdp:
+-	.quad	0			# filled in at run time
+-	.quad	0			# filled in at run time
+-	.quad	0			# filled in at run time
+-	.quad	0			# filled in at run time
++	.fill	512, 8, 0		# filled in at run time (512 entries for 0..512GB 1GB-page identity map)
+ 
+ # Page Directory Tables:
+ # There are 4 tables. The first two map the first 2 GB of memory. The third
 diff --git a/system/hwctrl.c b/system/hwctrl.c
-index f04da50..3499f70 100644
+index f04da50..cdfa074 100644
 --- a/system/hwctrl.c
 +++ b/system/hwctrl.c
-@@ -18,6 +18,7 @@
+@@ -18,6 +18,8 @@
  
  #include "unistd.h"
  
++#include "cpuid.h"
 +#include "vmem.h"
  #include "hwctrl.h"
  
  //------------------------------------------------------------------------------
-@@ -30,6 +31,19 @@ static efi_runtime_services_t   *efi_rs_table = NULL;
+@@ -30,6 +32,19 @@ static efi_runtime_services_t   *efi_rs_table = NULL;
  // Public Functions
  //------------------------------------------------------------------------------
  
@@ -215,7 +282,7 @@ index f04da50..3499f70 100644
  void hwctrl_init(void)
  {
      boot_params_t *boot_params = (boot_params_t *)boot_params_addr;
-@@ -37,21 +51,109 @@ void hwctrl_init(void)
+@@ -37,21 +52,147 @@ void hwctrl_init(void)
      if (boot_params->efi_info.loader_signature == EFI64_LOADER_SIGNATURE) {
          uintptr_t system_table_addr = (uintptr_t)boot_params->efi_info.sys_tab_hi << 32 | boot_params->efi_info.sys_tab;
          if (system_table_addr != 0) {
@@ -244,37 +311,66 @@ index f04da50..3499f70 100644
  #endif
  }
  
++static void enable_sse_for_uefi(void)
++{
++#if defined(__x86_64__)
++    if (cpuid_info.flags.fxsr) {
++        uint64_t cr0, cr4;
++        __asm__ __volatile__("movq %%cr0, %0" : "=r"(cr0));
++        cr0 &= ~UINT64_C(0x000c); // Clear EM (bit 2) and TS (bit 3)
++        cr0 |=  UINT64_C(0x0002); // Set MP (bit 1)
++        __asm__ __volatile__("movq %0, %%cr0" :: "r"(cr0) : "memory");
++
++        __asm__ __volatile__("movq %%cr4, %0" : "=r"(cr4));
++        cr4 |= UINT64_C(0x0600);  // Set OSFXSR (bit 9) and OSXMMEXCPT (bit 10)
++        __asm__ __volatile__("movq %0, %%cr4" :: "r"(cr4) : "memory");
++    }
++#endif
++}
++
 +bool efi_can_save_burnstick_result(void)
 +{
 +#if (ARCH_BITS == 64)
-+    // Only the first 4GB can be identity mapped for a UEFI runtime services call.
-+    return efi_rs_table != NULL && (uintptr_t)efi_rs_table < (UINT64_C(4) << 30);
++    if (efi_rs_table == NULL) {
++        return false;
++    }
++    uintptr_t limit = vmem_supports_1gb_pages() ? (UINT64_C(512) << 30) : (UINT64_C(4) << 30);
++    return (uintptr_t)efi_rs_table < limit;
 +#else
 +    return efi_rs_table != NULL;
 +#endif
 +}
 +
-+void efi_save_burnstick_result_and_bootnext(
++bool efi_save_burnstick_result_and_bootnext(
 +    uint32_t passes,
 +    uint64_t errors,
 +    uint64_t elapsed_secs,
 +    uint64_t first_addr,
-+    uint64_t last_addr
++    uint64_t last_addr,
++    uint64_t *out_status
 +)
 +{
++    if (out_status != NULL) {
++        *out_status = EFI_UNSUPPORTED;
++    }
 +    if (!efi_can_save_burnstick_result()) {
-+        return;
++        return false;
 +    }
 +
-+    // Disable interrupts and restore the 0..4GB identity map so UEFI Runtime
-+    // Services tables, code, data, and MMIO in 2..4GB are reachable.
++    // Disable interrupts, ensure SSE is enabled for UEFI Runtime Services, and
++    // restore a 1:1 identity map so UEFI tables, code, data, and MMIO are reachable.
 +#if defined(__x86_64__) || defined(__i386__)
 +    __asm__ __volatile__("cli" ::: "memory");
 +#endif
++    enable_sse_for_uefi();
 +    vmem_restore_identity_map();
 +
 +    if (efi_rs_table->header.signature != EFI_RUNTIME_SERVICES_SIGNATURE) {
-+        return;
++        if (out_status != NULL) {
++            *out_status = efi_rs_table->header.signature;
++        }
++        vmem_restore_memtest_map();
++        return false;
 +    }
 +
 +    static efi_guid_t burnstick_guid = {
@@ -299,14 +395,22 @@ index f04da50..3499f70 100644
 +    res.first_err_addr   = first_addr;
 +    res.last_err_addr    = last_addr;
 +
++    efi_status_t st = EFI_UNSUPPORTED;
 +    if (efi_rs_table->set_variable != NULL) {
-+        efi_status_t st = efi_rs_table->set_variable(var_result, &burnstick_guid, attrs, sizeof(res), &res);
++        st = efi_rs_table->set_variable(var_result, &burnstick_guid, attrs, sizeof(res), &res);
 +        if (st != EFI_SUCCESS) {
 +            // Some UEFI firmwares reject overwriting a variable with differing attributes;
 +            // delete any stale copy first and retry once.
 +            efi_rs_table->set_variable(var_result, &burnstick_guid, 0, 0, NULL);
-+            efi_rs_table->set_variable(var_result, &burnstick_guid, attrs, sizeof(res), &res);
++            st = efi_rs_table->set_variable(var_result, &burnstick_guid, attrs, sizeof(res), &res);
 +        }
++    }
++    if (out_status != NULL) {
++        *out_status = (uint64_t)st;
++    }
++    if (st != EFI_SUCCESS) {
++        vmem_restore_memtest_map();
++        return false;
 +    }
 +
 +    if (efi_rs_table->get_variable != NULL && efi_rs_table->set_variable != NULL) {
@@ -318,18 +422,19 @@ index f04da50..3499f70 100644
 +        }
 +    }
 +
-+    // Prefer UEFI ResetSystem(EFI_RESET_WARM) while the 0..4GB identity map is active so
++    // Prefer UEFI ResetSystem(EFI_RESET_WARM) while the 1:1 identity map is active so
 +    // firmware flushes NVRAM and honours BootNext cleanly, instead of a hard 0xCF9 reset.
 +    if (efi_rs_table->reset_system != NULL) {
 +        efi_rs_table->reset_system(EFI_RESET_WARM, EFI_SUCCESS, 0, NULL);
 +        usleep(1000000);
 +    }
++    return true;
 +}
 +
  void reboot(void)
  {
      // Use cf9 method as first try
-@@ -62,8 +164,8 @@ void reboot(void)
+@@ -62,8 +203,8 @@ void reboot(void)
      usleep(50);
  
      // If we have UEFI, try EFI reset service
@@ -341,10 +446,10 @@ index f04da50..3499f70 100644
      }
  
 diff --git a/system/hwctrl.h b/system/hwctrl.h
-index 7fc2f97..36620b0 100644
+index 7fc2f97..38d9e64 100644
 --- a/system/hwctrl.h
 +++ b/system/hwctrl.h
-@@ -10,11 +10,32 @@
+@@ -10,11 +10,37 @@
   * Copyright (C) 2020-2022 Martin Whitaker.
   */
  
@@ -364,39 +469,102 @@ index 7fc2f97..36620b0 100644
 +
 +/**
 + * Persists the burnstick MemTest86+ result struct to UEFI NVRAM and sets
-+ * BootNext to BootCurrent so the machine reboots straight back into burnstick.
++ * BootNext to BootCurrent, then triggers a UEFI warm reset.
++ * Returns true if the result was saved to UEFI NVRAM (only returns if
++ * ResetSystem did not immediately reset). Returns false if NVRAM persistence
++ * failed; on failure, MemTest86+ page tables are restored so callers can
++ * display a diagnostic notice.
 + */
-+void efi_save_burnstick_result_and_bootnext(
++bool efi_save_burnstick_result_and_bootnext(
 +    uint32_t passes,
 +    uint64_t errors,
 +    uint64_t elapsed_secs,
 +    uint64_t first_addr,
-+    uint64_t last_addr
++    uint64_t last_addr,
++    uint64_t *out_status
 +);
 +
  /**
   * Reboots the machine.
   */
 diff --git a/system/vmem.c b/system/vmem.c
-index 58d6694..cc6249b 100644
+index 58d6694..4541969 100644
 --- a/system/vmem.c
 +++ b/system/vmem.c
-@@ -140,6 +140,21 @@ bool map_window(uintptr_t start_page)
+@@ -140,6 +140,79 @@ bool map_window(uintptr_t start_page)
      return true;
  }
  
++static uint64_t saved_pdp[4];
++static uint64_t saved_pd2[512];
++static uint64_t saved_pd3[512];
++static unsigned int saved_device_pages_used = 0;
++static uintptr_t saved_mapped_window = 2;
++static bool saved_map_valid = false;
++
++bool vmem_supports_1gb_pages(void)
++{
++#if (ARCH_BITS == 64)
++    return cpuid_info.flags.lm == 1
++        && cpuid_info.max_xcpuid >= 0x80000001u
++        && (cpuid_info.flags.raw[2] & (1u << 26)) != 0;
++#else
++    return false;
++#endif
++}
++
 +void vmem_restore_identity_map(void)
 +{
 +    if (cpuid_info.flags.pae == 0) {
 +        mapped_window = 2;
 +        return;
 +    }
++    for (uintptr_t i = 0; i < 4; i++) {
++        saved_pdp[i] = pdp[i];
++    }
 +    for (uintptr_t i = 0; i < 512; i++) {
-+        pd2[i] = ((uint64_t)2 << 30) + (i << VM_PAGE_SHIFT) + 0x83;
-+        pd3[i] = ((uint64_t)3 << 30) + (i << VM_PAGE_SHIFT) + 0x83;
++        saved_pd2[i] = pd2[i];
++        saved_pd3[i] = pd3[i];
++    }
++    saved_device_pages_used = device_pages_used;
++    saved_mapped_window = mapped_window;
++    saved_map_valid = true;
++
++    if (vmem_supports_1gb_pages()) {
++        for (uintptr_t i = 0; i < 512; i++) {
++            pdp[i] = ((uint64_t)i << 30) | 0x83;
++        }
++    } else {
++        for (uintptr_t i = 0; i < 512; i++) {
++            pd2[i] = ((uint64_t)2 << 30) + (i << VM_PAGE_SHIFT) + 0x83;
++            pd3[i] = ((uint64_t)3 << 30) + (i << VM_PAGE_SHIFT) + 0x83;
++        }
 +    }
 +    device_pages_used = 0;
 +    mapped_window = 2;
++    load_pdbr();
++}
++
++void vmem_restore_memtest_map(void)
++{
++    if (!saved_map_valid || cpuid_info.flags.pae == 0) {
++        return;
++    }
++    for (uintptr_t i = 0; i < 512; i++) {
++        pd2[i] = saved_pd2[i];
++        pd3[i] = saved_pd3[i];
++    }
++    if (vmem_supports_1gb_pages()) {
++        for (uintptr_t i = 0; i < 4; i++) {
++            pdp[i] = saved_pdp[i];
++        }
++        for (uintptr_t i = 4; i < 512; i++) {
++            pdp[i] = 0;
++        }
++    }
++    device_pages_used = saved_device_pages_used;
++    mapped_window = saved_mapped_window;
++    saved_map_valid = false;
 +    load_pdbr();
 +}
 +
@@ -404,19 +572,30 @@ index 58d6694..cc6249b 100644
  {
      void *result;
 diff --git a/system/vmem.h b/system/vmem.h
-index f24b5be..90a8e48 100644
+index f24b5be..0cd2e42 100644
 --- a/system/vmem.h
 +++ b/system/vmem.h
-@@ -63,6 +63,13 @@ uintptr_t map_region(uintptr_t base_addr, size_t size, bool only_for_startup);
+@@ -63,6 +63,24 @@ uintptr_t map_region(uintptr_t base_addr, size_t size, bool only_for_startup);
   */
  bool map_window(uintptr_t start_page);
  
 +/**
-+ * Restores 1:1 identity mapping across the full 0..4GB virtual address space
-+ * (including the 2GB..4GB window and device-region area) before invoking UEFI
-+ * runtime services prior to reboot.
++ * Returns true if the CPU supports 1GB huge pages (PDPE1GB) in long mode.
++ */
++bool vmem_supports_1gb_pages(void);
++
++/**
++ * Restores 1:1 identity mapping across physical memory (0..512GB with 1GB pages
++ * when PDPE1GB is supported, else 0..4GB with 2MB pages) before invoking UEFI
++ * runtime services prior to reboot. Saves prior mappings so vmem_restore_memtest_map()
++ * can recover the framebuffer mapping if UEFI persistence fails.
 + */
 +void vmem_restore_identity_map(void);
++
++/**
++ * Restores the MemTest86+ page-table mappings saved by vmem_restore_identity_map().
++ */
++void vmem_restore_memtest_map(void);
 +
  /**
   * Returns a virtual memory pointer to the first word of the specified physical
