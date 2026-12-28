@@ -1,0 +1,328 @@
+--- a/boot/efisetup.c
++++ b/boot/efisetup.c
+@@ -447,8 +447,9 @@
+     }
+ 
+     efi_gop_mode_info_t best_info;
+-    best_info.h_resolution = UINT32_MAX;
+-    best_info.v_resolution = UINT32_MAX;
++    best_info.h_resolution = 0;
++    best_info.v_resolution = 0;
++    uint64_t best_pixels = 0;
+ 
+     uint32_t best_mode = UINT32_MAX;
+     if (use_current_mode) {
+@@ -465,21 +466,20 @@
+             if ((info->h_resolution == pref_h_resolution) && (info->v_resolution == pref_v_resolution)) {
+                 best_mode = mode_num;
+                 best_info = *info;
++                efi_call_bs(free_pool, info);
+                 break;
+             }
+-            if (rotate) {
+-                if (info->v_resolution >= MIN_H_RESOLUTION
+-                 && info->h_resolution >= MIN_V_RESOLUTION
+-                 && info->v_resolution < best_info.v_resolution) {
+-                    best_mode = mode_num;
+-                    best_info = *info;
+-                }
+-            } else {
+-                if (info->h_resolution >= MIN_H_RESOLUTION
+-                 && info->v_resolution >= MIN_V_RESOLUTION
+-                 && info->h_resolution < best_info.h_resolution) {
+-                    best_mode = mode_num;
+-                    best_info = *info;
++            if (info->pixel_format != PIXEL_BLT_ONLY
++             && info->h_resolution <= 3840
++             && info->v_resolution <= 2160) {
++                bool fits = rotate
++                    ? (info->v_resolution >= MIN_H_RESOLUTION && info->h_resolution >= MIN_V_RESOLUTION)
++                    : (info->h_resolution >= MIN_H_RESOLUTION && info->v_resolution >= MIN_V_RESOLUTION);
++                uint64_t pixels = (uint64_t)info->h_resolution * (uint64_t)info->v_resolution;
++                if (fits && pixels > best_pixels) {
++                    best_mode   = mode_num;
++                    best_info   = *info;
++                    best_pixels = pixels;
+                 }
+             }
+             efi_call_bs(free_pool, info);
+@@ -490,6 +490,16 @@
+         return EFI_NOT_FOUND;
+     }
+ 
++    if (!use_current_mode && best_mode != mode->mode) {
++        status = efi_call_proto(gop, set_mode, best_mode);
++        if (status != EFI_SUCCESS) {
++            print_string("Set GOP mode failed\n");
++            return status;
++        }
++        mode = efi_table_attr(gop, mode);
++        best_info = *mode->info;
++    }
++
+     efi_phys_addr_t  lfb_base = efi_table_attr(mode, frame_buffer_base);
+ 
+     si->orig_video_isVGA = VIDEO_TYPE_EFI;
+@@ -586,14 +596,6 @@
+         wait_for_key();
+     }
+ 
+-    if (!use_current_mode) {
+-        status = efi_call_proto(gop, set_mode, best_mode);
+-        if (status != EFI_SUCCESS) {
+-            print_string("Set GOP mode failed\n");
+-            return status;
+-        }
+-    }
+-
+     if (debug) {
+         test_frame_buffer(si);
+         print_string("Press any key to continue...\n");
+--- a/system/screen.c
++++ b/system/screen.c
+@@ -59,6 +59,7 @@
+ vga_buffer_t shadow_buffer;
+ 
+ static int lfb_bytes_per_pixel = 0;
++static int lfb_scale = 1;
+ 
+ static uintptr_t lfb_base;
+ static uintptr_t lfb_stride;
+@@ -126,13 +127,15 @@
+     }
+ }
+ 
+-static int lfb_offset(int row, int col, int x, int y, int bpp)
++static uintptr_t lfb_offset(int row, int col, int x, int y, int bpp)
+ {
+     switch (lfb_rotate) {
+       case LFB_RHS_UP:
+-        return (col * FONT_WIDTH  + x) * lfb_stride + ((SCREEN_HEIGHT - row) * FONT_HEIGHT - y - 1) * bpp;
++        return (uintptr_t)(col * FONT_WIDTH * lfb_scale + x) * lfb_stride
++             + (uintptr_t)((SCREEN_HEIGHT - row) * FONT_HEIGHT * lfb_scale - y - 1) * (uintptr_t)bpp;
+       case LFB_LHS_UP:
+-        return ((SCREEN_WIDTH - col) * FONT_WIDTH - x - 1) * lfb_stride + (row * FONT_HEIGHT + y) * bpp;
++        return (uintptr_t)((SCREEN_WIDTH - col) * FONT_WIDTH * lfb_scale - x - 1) * lfb_stride
++             + (uintptr_t)(row * FONT_HEIGHT * lfb_scale + y) * (uintptr_t)bpp;
+       default:
+         return 0;
+     }
+@@ -150,22 +153,34 @@
+         for (int y = 0; y < FONT_HEIGHT; y++) {
+             uint8_t font_row = font_data[ch][y];
+             for (int x = 0; x < FONT_WIDTH; x++) {
+-                uint8_t *pixel = (uint8_t *)lfb_base + lfb_offset(row, col, x, y, 1);
+-                *pixel = font_row & 0x80 ? fg_colour : bg_colour;
++                uint8_t colour = font_row & 0x80 ? fg_colour : bg_colour;
++                for (int sy = 0; sy < lfb_scale; sy++) {
++                    for (int sx = 0; sx < lfb_scale; sx++) {
++                        uint8_t *pixel = (uint8_t *)lfb_base + lfb_offset(row, col, x * lfb_scale + sx, y * lfb_scale + sy, 1);
++                        *pixel = colour;
++                    }
++                }
+                 font_row <<= 1;
+             }
+         }
+     } else {
+-        uint8_t *pixel_row = (uint8_t *)lfb_base + row * FONT_HEIGHT * lfb_stride + col * FONT_WIDTH;
++        uint8_t *pixel_row = (uint8_t *)lfb_base + (uintptr_t)(row * FONT_HEIGHT * lfb_scale) * lfb_stride + (uintptr_t)(col * FONT_WIDTH * lfb_scale);
+         for (int y = 0; y < FONT_HEIGHT; y++) {
+             uint8_t font_row = font_data[ch][y];
+-            for (int x = 0; x < FONT_WIDTH; x++) {
+-                pixel_row[x] = font_row & 0x80 ? fg_colour : bg_colour;
+-                font_row <<= 1;
++            for (int sy = 0; sy < lfb_scale; sy++) {
++                uint8_t bits = font_row;
++                int px = 0;
++                for (int x = 0; x < FONT_WIDTH; x++) {
++                    uint8_t colour = bits & 0x80 ? fg_colour : bg_colour;
++                    for (int sx = 0; sx < lfb_scale; sx++) {
++                        pixel_row[px++] = colour;
++                    }
++                    bits <<= 1;
++                }
++                pixel_row += lfb_stride;
+             }
+-            pixel_row += lfb_stride;
+         }
+-   }
++    }
+ }
+ 
+ static void lfb16_put_char(int row, int col, uint8_t ch, uint8_t attr)
+@@ -180,20 +195,32 @@
+         for (int y = 0; y < FONT_HEIGHT; y++) {
+             uint8_t font_row = font_data[ch][y];
+             for (int x = 0; x < FONT_WIDTH; x++) {
+-                uint16_t *pixel = (uint16_t *)lfb_base + lfb_offset(row, col, x, y, 1);
+-                *pixel = font_row & 0x80 ? fg_colour : bg_colour;
++                uint16_t colour = font_row & 0x80 ? fg_colour : bg_colour;
++                for (int sy = 0; sy < lfb_scale; sy++) {
++                    for (int sx = 0; sx < lfb_scale; sx++) {
++                        uint16_t *pixel = (uint16_t *)lfb_base + lfb_offset(row, col, x * lfb_scale + sx, y * lfb_scale + sy, 1);
++                        *pixel = colour;
++                    }
++                }
+                 font_row <<= 1;
+             }
+         }
+     } else {
+-        uint16_t *pixel_row = (uint16_t *)lfb_base + row * FONT_HEIGHT * lfb_stride + col * FONT_WIDTH;
++        uint16_t *pixel_row = (uint16_t *)lfb_base + (uintptr_t)(row * FONT_HEIGHT * lfb_scale) * lfb_stride + (uintptr_t)(col * FONT_WIDTH * lfb_scale);
+         for (int y = 0; y < FONT_HEIGHT; y++) {
+             uint8_t font_row = font_data[ch][y];
+-            for (int x = 0; x < FONT_WIDTH; x++) {
+-                pixel_row[x] = font_row & 0x80 ? fg_colour : bg_colour;
+-                font_row <<= 1;
++            for (int sy = 0; sy < lfb_scale; sy++) {
++                uint8_t bits = font_row;
++                int px = 0;
++                for (int x = 0; x < FONT_WIDTH; x++) {
++                    uint16_t colour = bits & 0x80 ? fg_colour : bg_colour;
++                    for (int sx = 0; sx < lfb_scale; sx++) {
++                        pixel_row[px++] = colour;
++                    }
++                    bits <<= 1;
++                }
++                pixel_row += lfb_stride;
+             }
+-            pixel_row += lfb_stride;
+         }
+     }
+ }
+@@ -210,26 +237,42 @@
+         for (int y = 0; y < FONT_HEIGHT; y++) {
+             uint8_t font_row = font_data[ch][y];
+             for (int x = 0; x < FONT_WIDTH; x++) {
+-                uint8_t *pixel = (uint8_t *)lfb_base + lfb_offset(row, col, x, y, 3);
+                 uint32_t colour = font_row & 0x80 ? fg_colour : bg_colour;
+-                pixel[0] = colour & 0xff; colour >>= 8;
+-                pixel[1] = colour & 0xff; colour >>= 8;
+-                pixel[2] = colour & 0xff;
++                uint8_t c0 = colour & 0xff;
++                uint8_t c1 = (colour >> 8) & 0xff;
++                uint8_t c2 = (colour >> 16) & 0xff;
++                for (int sy = 0; sy < lfb_scale; sy++) {
++                    for (int sx = 0; sx < lfb_scale; sx++) {
++                        uint8_t *pixel = (uint8_t *)lfb_base + lfb_offset(row, col, x * lfb_scale + sx, y * lfb_scale + sy, 3);
++                        pixel[0] = c0;
++                        pixel[1] = c1;
++                        pixel[2] = c2;
++                    }
++                }
+                 font_row <<= 1;
+             }
+         }
+     } else {
+-        uint8_t *pixel_row = (uint8_t *)lfb_base + row * FONT_HEIGHT * lfb_stride + col * FONT_WIDTH * 3;
++        uint8_t *pixel_row = (uint8_t *)lfb_base + (uintptr_t)(row * FONT_HEIGHT * lfb_scale) * lfb_stride + (uintptr_t)(col * FONT_WIDTH * lfb_scale) * 3;
+         for (int y = 0; y < FONT_HEIGHT; y++) {
+             uint8_t font_row = font_data[ch][y];
+-            for (int x = 0; x < FONT_WIDTH * 3; x += 3) {
+-                uint32_t colour = font_row & 0x80 ? fg_colour : bg_colour;
+-                pixel_row[x+0] = colour & 0xff; colour >>= 8;
+-                pixel_row[x+1] = colour & 0xff; colour >>= 8;
+-                pixel_row[x+2] = colour & 0xff;
+-                font_row <<= 1;
++            for (int sy = 0; sy < lfb_scale; sy++) {
++                uint8_t bits = font_row;
++                int px = 0;
++                for (int x = 0; x < FONT_WIDTH; x++) {
++                    uint32_t colour = bits & 0x80 ? fg_colour : bg_colour;
++                    uint8_t c0 = colour & 0xff;
++                    uint8_t c1 = (colour >> 8) & 0xff;
++                    uint8_t c2 = (colour >> 16) & 0xff;
++                    for (int sx = 0; sx < lfb_scale; sx++) {
++                        pixel_row[px++] = c0;
++                        pixel_row[px++] = c1;
++                        pixel_row[px++] = c2;
++                    }
++                    bits <<= 1;
++                }
++                pixel_row += lfb_stride;
+             }
+-            pixel_row += lfb_stride;
+         }
+     }
+ }
+@@ -246,20 +289,32 @@
+         for (int y = 0; y < FONT_HEIGHT; y++) {
+             uint8_t font_row = font_data[ch][y];
+             for (int x = 0; x < FONT_WIDTH; x++) {
+-                uint32_t *pixel = (uint32_t *)lfb_base + lfb_offset(row, col, x, y, 1);
+-                *pixel = font_row & 0x80 ? fg_colour : bg_colour;
++                uint32_t colour = font_row & 0x80 ? fg_colour : bg_colour;
++                for (int sy = 0; sy < lfb_scale; sy++) {
++                    for (int sx = 0; sx < lfb_scale; sx++) {
++                        uint32_t *pixel = (uint32_t *)lfb_base + lfb_offset(row, col, x * lfb_scale + sx, y * lfb_scale + sy, 1);
++                        *pixel = colour;
++                    }
++                }
+                 font_row <<= 1;
+             }
+         }
+     } else {
+-        uint32_t *pixel_row = (uint32_t *)lfb_base + row * FONT_HEIGHT * lfb_stride + col * FONT_WIDTH;
++        uint32_t *pixel_row = (uint32_t *)lfb_base + (uintptr_t)(row * FONT_HEIGHT * lfb_scale) * lfb_stride + (uintptr_t)(col * FONT_WIDTH * lfb_scale);
+         for (int y = 0; y < FONT_HEIGHT; y++) {
+             uint8_t font_row = font_data[ch][y];
+-            for (int x = 0; x < FONT_WIDTH; x++) {
+-                pixel_row[x] = font_row & 0x80 ? fg_colour : bg_colour;
+-                font_row <<= 1;
++            for (int sy = 0; sy < lfb_scale; sy++) {
++                uint8_t bits = font_row;
++                int px = 0;
++                for (int x = 0; x < FONT_WIDTH; x++) {
++                    uint32_t colour = bits & 0x80 ? fg_colour : bg_colour;
++                    for (int sx = 0; sx < lfb_scale; sx++) {
++                        pixel_row[px++] = colour;
++                    }
++                    bits <<= 1;
++                }
++                pixel_row += lfb_stride;
+             }
+-            pixel_row += lfb_stride;
+         }
+     }
+ }
+@@ -336,24 +391,22 @@
+             line += lfb_stride / sizeof(uint32_t);
+         }
+ 
+-        if (lfb_rotate) {
+-            int excess_width = lfb_width - (SCREEN_HEIGHT * FONT_HEIGHT);
+-            if (excess_width > 0) {
+-                lfb_base += (excess_width / 2) * lfb_bytes_per_pixel;
+-            }
+-            int excess_height = lfb_height - (SCREEN_WIDTH * FONT_WIDTH);
+-            if (excess_height > 0) {
+-                lfb_base += (excess_height / 2) * lfb_stride;
+-            }
+-        } else {
+-            int excess_width = lfb_width - (SCREEN_WIDTH * FONT_WIDTH);
+-            if (excess_width > 0) {
+-                lfb_base += (excess_width / 2) * lfb_bytes_per_pixel;
+-            }
+-            int excess_height = lfb_height - (SCREEN_HEIGHT * FONT_HEIGHT);
+-            if (excess_height > 0) {
+-                lfb_base += (excess_height / 2) * lfb_stride;
+-            }
++        int disp_w = lfb_rotate ? (SCREEN_HEIGHT * FONT_HEIGHT) : (SCREEN_WIDTH * FONT_WIDTH);
++        int disp_h = lfb_rotate ? (SCREEN_WIDTH * FONT_WIDTH)   : (SCREEN_HEIGHT * FONT_HEIGHT);
++        int scale_x = lfb_width / disp_w;
++        int scale_y = lfb_height / disp_h;
++        lfb_scale = scale_x < scale_y ? scale_x : scale_y;
++        if (lfb_scale < 1) {
++            lfb_scale = 1;
++        }
++
++        int excess_width  = lfb_width  - (disp_w * lfb_scale);
++        int excess_height = lfb_height - (disp_h * lfb_scale);
++        if (excess_width > 0) {
++            lfb_base += (uintptr_t)(excess_width / 2) * (uintptr_t)lfb_bytes_per_pixel;
++        }
++        if (excess_height > 0) {
++            lfb_base += (uintptr_t)(excess_height / 2) * lfb_stride;
+         }
+ 
+         if (lfb_bytes_per_pixel != 3) {
