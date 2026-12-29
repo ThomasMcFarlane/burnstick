@@ -75,21 +75,62 @@ fn only_publish_can_write() {
     assert!(jobs.values().all(|job| !job.contains("permissions:")));
 }
 
+/// Return every secret name referenced as `${{ secrets.<NAME> }}` in `text`.
+fn referenced_secrets(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once("${{ secrets.") {
+        let name: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        assert!(!name.is_empty(), "empty secret reference");
+        names.push(name);
+        rest = after;
+    }
+    names
+}
+
 #[test]
 fn signing_secrets_stay_out_of_build_jobs() {
     let (_, jobs) = split_jobs(&workflow("release.yml"));
     for (name, job) in &jobs {
-        let holds_secrets = matches!(name.as_str(), "sign-macos" | "publish");
-        assert_eq!(job.contains("${{ secrets."), holds_secrets, "{name}");
-        if holds_secrets {
+        let secrets = referenced_secrets(job);
+        let holds_signing_secrets = matches!(name.as_str(), "sign-macos" | "publish");
+        if holds_signing_secrets {
+            assert!(!secrets.is_empty(), "{name}");
             assert!(job.contains("environment: release"), "{name}");
             for forbidden in ["cargo", "rust-toolchain", "npm", "pip ", "brew "] {
                 assert!(!job.contains(forbidden), "{name} runs {forbidden}");
             }
+        } else if name == "build-macos" {
+            assert!(
+                secrets.iter().all(|s| s == "INIX_GHCR_READ_TOKEN"),
+                "{name} must only reference read-only INIX_GHCR_READ_TOKEN, got {secrets:?}"
+            );
+        } else {
+            assert!(
+                secrets.is_empty(),
+                "{name} must not reference secrets, got {secrets:?}"
+            );
         }
     }
     assert!(jobs["sign-macos"].contains("helper.requirement"));
-    assert!(!workflow("ci.yml").contains("${{ secrets."));
+    let (_, ci_jobs) = split_jobs(&workflow("ci.yml"));
+    for (name, job) in &ci_jobs {
+        let secrets = referenced_secrets(job);
+        if name == "rust-macos-inix" {
+            assert!(
+                secrets.iter().all(|s| s == "INIX_GHCR_READ_TOKEN"),
+                "ci.yml:{name} must only reference read-only INIX_GHCR_READ_TOKEN, got {secrets:?}"
+            );
+        } else {
+            assert!(
+                secrets.is_empty(),
+                "ci.yml:{name} must not reference secrets, got {secrets:?}"
+            );
+        }
+    }
 }
 
 #[test]
