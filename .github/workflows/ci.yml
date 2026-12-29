@@ -21,8 +21,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  INIX_REF: 7b885a28402211a1a30eda275c3fd1017b6de87a
-  INIX_MACOS_CI_IMAGE_DEFAULT: ghcr.io/dynacomsolutions/inix-macos-ci@sha256:e49cd0558b7141731e2124aecbd44d345e9494152d6700be696643fa8f6ac2ff
+  INIX_REF: e8b0a1c971801c5710188f15a2216c9ff3a3e05f
+  INIX_MACOS_CI_IMAGE_DEFAULT: ghcr.io/dynacomsolutions/inix-macos-ci@sha256:d03813d8837fb37b8e5a608419d53f8f7ef396ccb04f4787d780c305a16a8d97
+  LLVM_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.3/LLVM-23.1.3-Linux-X64.tar.xz
+  LLVM_SHA: ca9fe385a5d9e2d88132dc0e23a00e9f87f38fa75f67207b5e457d208e71d013
+  LZFSE_URL: https://github.com/lzfse/lzfse/archive/refs/tags/lzfse-1.0.tar.gz
+  LZFSE_SHA: cf85f373f09e9177c0b21dbfbb427efaedc02d035d2aade65eb58a3cbf9ad267
+  PIP_URL: https://bootstrap.pypa.io/pip/zipapp/pip-26.2.2.pyz
+  PIP_SHA: e5ef64ef63ff89a746014ad81658b76c1940385fdcdbc4fcbfa6e3ef1887352d
 
 jobs:
   rust:
@@ -63,7 +69,7 @@ jobs:
   rust-macos-inix:
     name: Rust macOS cross-build (${{ matrix.target }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -92,24 +98,80 @@ jobs:
         env:
           INIX_GHCR_READ_TOKEN: ${{ secrets.INIX_GHCR_READ_TOKEN }}
           INIX_SDK_IMAGE: ${{ vars.INIX_MACOS_CI_IMAGE || env.INIX_MACOS_CI_IMAGE_DEFAULT }}
-          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           set -euo pipefail
           rc=0
           sh .inix/scripts/ci/use_private_sdk_image.sh || rc=$?
-          if [ "$rc" -eq 10 ] && [ "${IS_FORK_PR}" = "true" ]; then
-            exit 0
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 10 ]; then
+            exit "$rc"
           fi
-          if [ "$rc" -eq 10 ]; then
-            echo "::error::INIX_GHCR_READ_TOKEN is required on trusted refs to pull the private macOS SDK CI image." >&2
-          fi
-          exit "$rc"
-      - name: Skip on untrusted fork PR without private SDK token
+      - name: Install build dependencies (public SDK fallback)
         if: steps.private-sdk.outputs.INIX_SDK_IMAGE_USED != 'true'
         run: |
-          echo "::notice::Skipping macOS cross-build: INIX_GHCR_READ_TOKEN is unavailable (untrusted fork PR)."
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential cmake libssl-dev zlib1g-dev libbz2-dev uuid-dev
+      - name: Compute MacOSX SDK cache key (public SDK fallback)
+        if: steps.private-sdk.outputs.INIX_SDK_IMAGE_USED != 'true'
+        id: tc-cache-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin="$(python3 -I -c 'import sys; sys.path.insert(0, ".inix/scripts/sdk"); import xcode_images as X; print(X.STABLE["pin"] + "-" + X.PINS[X.STABLE["pin"]]["manifest"].replace("sha256:", "")[:16])')"
+          echo "pin=${pin}" >> "${GITHUB_OUTPUT}"
+          echo "key=inix-macos-tc-${{ runner.os }}-${{ runner.arch }}-${pin}-${{ env.LLVM_SHA }}-${{ env.LZFSE_SHA }}-${{ env.PIP_SHA }}-${{ hashFiles('.inix/scripts/sdk/lazy_sdks.py', '.inix/scripts/sdk/tart_reassemble.py', '.inix/scripts/ci/pip-fsapfs.txt') }}" >> "${GITHUB_OUTPUT}"
+      - name: Restore LLVM 23.1.3 and MacOSX SDK cache (public SDK fallback)
+        if: steps.private-sdk.outputs.INIX_SDK_IMAGE_USED != 'true'
+        id: tc-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tc
+          key: ${{ steps.tc-cache-key.outputs.key }}
+      - name: Prepare public LLVM 23.1.3 and MacOSX SDK (fallback)
+        if: steps.private-sdk.outputs.INIX_SDK_IMAGE_USED != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tc="${RUNNER_TEMP}/tc"
+          if [ "${{ steps.tc-cache.outputs.cache-hit }}" != "true" ]; then
+            mkdir -p "${tc}/dl" "${tc}/llvm" "${tc}/src" "${tc}/lib" "${tc}/xcode" "${tc}/layers"
+
+            curl -fsSL "${LLVM_URL}" -o "${tc}/dl/llvm.tar.xz"
+            printf '%s  %s\n' "${LLVM_SHA}" "${tc}/dl/llvm.tar.xz" | sha256sum -c -
+            tar -xJf "${tc}/dl/llvm.tar.xz" -C "${tc}/llvm"
+            rm -f "${tc}/dl/llvm.tar.xz"
+
+            curl -fsSL "${LZFSE_URL}" -o "${tc}/dl/lzfse.tgz"
+            printf '%s  %s\n' "${LZFSE_SHA}" "${tc}/dl/lzfse.tgz" | sha256sum -c -
+            tar -xzf "${tc}/dl/lzfse.tgz" -C "${tc}/src"
+            gcc -O2 -shared -fPIC -o "${tc}/lib/liblzfse.so" $(ls "${tc}"/src/lzfse-lzfse-1.0/src/*.c | grep -v lzfse_main)
+            rm -rf "${tc}/dl/lzfse.tgz" "${tc}/src"
+
+            curl -fsSL "${PIP_URL}" -o "${tc}/dl/pip.pyz"
+            printf '%s  %s\n' "${PIP_SHA}" "${tc}/dl/pip.pyz" | sha256sum -c -
+            python3 "${tc}/dl/pip.pyz" install --quiet --break-system-packages --target "${tc}/pydeps" --require-hashes -r .inix/scripts/ci/pip-fsapfs.txt
+            rm -f "${tc}/dl/pip.pyz"
+
+            export INIX_PYDEPS="${tc}/pydeps"
+            export INIX_LIBLZFSE="${tc}/lib/liblzfse.so"
+            export INIX_LAYER_CACHE="${tc}/layers"
+            export INIX_LAYER_CACHE_MAX_BYTES=12884901888
+            stable_args="$(python3 -I .inix/scripts/sdk/xcode_images.py stable-args)"
+            python3 -I .inix/scripts/sdk/lazy_sdks.py extract --out "${tc}/xcode" --platforms MacOSX ${stable_args} --layers 4 --stats "${tc}/lazy-stats.json"
+            rm -rf "${tc}/layers"
+          fi
+
+          mac_sdk="$(find "${tc}/xcode" -maxdepth 6 -type d -name 'MacOSX*.sdk' | sort | tail -n 1)"
+          test -n "${mac_sdk}"
+          test -x "${tc}/llvm/LLVM-23.1.3-Linux-X64/bin/clang"
+          echo "INIX_LLVM_BIN=${tc}/llvm/LLVM-23.1.3-Linux-X64/bin" >> "${GITHUB_ENV}"
+          echo "INIX_MACOS_SDK=${mac_sdk}" >> "${GITHUB_ENV}"
+      - name: Save LLVM 23.1.3 and MacOSX SDK cache (public SDK fallback)
+        if: steps.private-sdk.outputs.INIX_SDK_IMAGE_USED != 'true' && github.ref == 'refs/heads/main' && steps.tc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tc
+          key: ${{ steps.tc-cache-key.outputs.key }}
       - name: Configure Apple cross-compilation wrappers
-        if: steps.private-sdk.outputs.INIX_SDK_IMAGE_USED == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -134,7 +196,6 @@ jobs:
           echo "CXX_x86_64_apple_darwin=${bin_dir}/x86_64-apple-darwin-c++" >> "${GITHUB_ENV}"
           echo "AR_x86_64_apple_darwin=${INIX_LLVM_BIN}/llvm-ar" >> "${GITHUB_ENV}"
       - name: Cross-compile burnstick CLI and desktop-gui for ${{ matrix.target }}
-        if: steps.private-sdk.outputs.INIX_SDK_IMAGE_USED == 'true'
         shell: bash
         run: |
           cargo build --locked --target ${{ matrix.target }}

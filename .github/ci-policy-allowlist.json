@@ -3,5 +3,9 @@
     "ci.yml",
     "release.yml"
   ],
-  "justification": "Default macOS CI and release builds run on ubuntu-latest using the pre-baked private ghcr.io/dynacomsolutions/inix-macos-ci image; macos-latest is retained strictly for opt-in workflow_dispatch parity checks (run_macos_parity=false by default) per owner approval."
+  "allow_cold_lazy_sdks": [
+    "ci.yml",
+    "release.yml"
+  ],
+  "justification": "Default macOS CI and release builds run on ubuntu-latest: they try the pre-baked private ghcr.io/dynacomsolutions/inix-macos-ci image first when INIX_GHCR_READ_TOKEN is configured, and otherwise fall back to cached extent-sorted lazy_sdks.py (mo-3skr14, 34m cold / ~1-2m cached) per owner 07:26 ICT directive so public runners work autonomously without manual PAT creation. macos-latest is retained strictly for opt-in workflow_dispatch parity checks (run_macos_parity=false by default)."
 }
